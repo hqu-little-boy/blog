@@ -1,6 +1,7 @@
 ---
 author: hqu-little-boy
 pubDatetime: 2026-11-30T11:00:00Z
+modDatetime: 2026-11-30T12:35:00Z
 title: 编译器数据流分析完全指南：从可达定义、Worklist 算法到单调性与 C++17 通用求解器实战
 featured: false
 draft: false
@@ -10,22 +11,24 @@ tags:
   - 数据流分析
   - 可达定义
   - SSA
+  - AI编译器
   - C++
   - 教程
-description: 面向初学者的编译器数据流分析系统教程（基于 Cornell CS6120 P5 与数据流可达定义深度剖析）。从局部优化的视野极限出发，手把手讲解 Definition/Use/Reach/Available/Kill 五大基础术语，结合 10 余张 Graphviz 与 Mermaid 可视化图表，深入拆解可达定义（Reaching Definitions）、通用数据流四步框架、Worklist 迭代求解算法、前向/后向分析与活跃变量、单调性与格论收敛保证、Meet-Over-All-Paths（MOP）解，以及它与 SSA、LLVM phi、MLIR Block Argument 和内存别名分析的内在联系。文末提供完整可编译运行的 C++17 通用求解器源码、实测输出与初学者自查题。
+description: 面向初学者的编译器数据流分析系统教程（基于 Cornell CS6120 P5、可达定义深度剖析与 18 种编译器优化全景映射）。从局部优化的视野极限出发，手把手讲解 Definition/Use/Reach/Available/Kill 五大基础术语，结合近 20 张 Graphviz 与 Mermaid 可视化图表，深入拆解可达定义、通用数据流四步框架、Worklist 迭代求解、前向/后向分析与活跃变量、单调性与格论收敛保证、MOP 解，以及它与 SSA/LLVM/MLIR 的内在联系；进一步从第一性原理出发系统串联 CP/CF/DCE/DSE/CSE/PRE/LICM/强度削弱/寄存器分配/指令调度/SCCP/值域分析等 18 类优化及 AI/NPU 编译器（SMEM/AG/DMA/Ping-Pong Buffer）实战映射，文末附完整 C++17 源码、开发者知识地图、四阶段学习路线与自查题。
 ---
 
 > **导读**：在上一篇[《编译器局部优化完全指南：从死代码消除（DCE）到局部值编号（LVN）》](/posts/local-optimization-dce-and-lvn-complete-tutorial/)中，我们把视线锁定在**单个基本块（Basic Block）**内部，靠线性扫描就能搞定死代码消除和公共子表达式消除。但真实程序里充满了 `if/else` 分支和 `while/for` 循环——**一旦跨出基本块，局部优化就“失明”了**。
 >
 > 为了让编译器在面对复杂控制流时依然能做出安全、精准的推理，我们需要一套贯穿整个函数控制流图的通用分析框架——**数据流分析（Data Flow Analysis）**。
 >
-> 本文将基于康奈尔大学经典课程 **CS6120（P5: Data Flow Analysis）**，并结合最符合直觉的**可达定义（Reaching Definitions）**入门视角，为你打通以下核心脉络：
+> 本文将基于康奈尔大学经典课程 **CS6120（P5: Data Flow Analysis）**，结合**可达定义（Reaching Definitions）**直觉入门与**编译器优化全局地图**，为你打通以下四大板块：
 >
-> 1. **从问题出发**：当程序来到某条指令时，读取的变量值究竟可能是哪一条赋值指令产生的？为什么分支和循环会让这件事变复杂？
-> 2. **通用四步框架与 Worklist 算法**：为什么无论是“可达定义”、“活跃变量”还是“常量传播”，都可以套进同一套 `域 + 方向 + 传输函数 + 合并函数` 配方里，用同一个 Worklist（工作表）循环求解？
-> 3. **数学收敛保证与现代 IR 桥梁**：为什么循环不会让编译器陷入死循环（单调性与有限格）？为什么它算出的结果等价于理论上的全路径合并解（MOP）？现代编译器采用 **SSA（静态单赋值，如 LLVM IR / MLIR）** 后，数据流分析还用得着吗？
+> 1. **核心直觉与通用框架**：当程序来到某条指令时，读取的变量值究竟来自哪条赋值指令？如何用“域 + 方向 + 传输函数 + 合并函数”四步配方与 Worklist 算法统一求解？
+> 2. **数学基石与现代 IR 桥梁**：为什么循环不会死循环（单调性与有限格）？为什么它等价于全路径合并解（MOP）？进入 **SSA（LLVM IR / MLIR）** 时代后，数据流分析还用得着吗？
+> 3. **第一性原理指导 18 大编译器优化与 AI/NPU 映射**：从数据来源、未来活跃性、重复计算、循环演化、数据依赖到值域约束，逐一拆解 CP/DCE/DSE/CSE/PRE/LICM/强度削弱/寄存器分配/指令调度/SCCP 等经典优化，并映射到 NPU 的 **SMEM Buffer 复用、AG 地址生成、DMA 流水线重叠**实战场景。
+> 4. **工程实战与学习路线**：提供完整可编译运行的 **C++17 通用求解器源码与实测输出**、编译器开发者视角的知识地图、四阶段进阶路线与自查题。
 >
-> 全文对**每一个首次出现的专业术语**都给出了通俗解释，配备 **10 张 Graphviz 与 Mermaid 可视化图表**、**完整可编译运行的 C++17 代码与实测输出**，以及 **5 道自查题**，帮助你从零彻底吃透数据流分析。
+> 全文对**每一个首次出现的专业术语**都给出了通俗解释，配备近 **20 张 Graphviz 与 Mermaid 可视化图表**，帮助你从零彻底吃透数据流分析与编译器优化体系。
 
 ---
 
@@ -60,27 +63,24 @@ description: 面向初学者的编译器数据流分析系统教程（基于 Cor
 
 ```mermaid
 flowchart TD
-    Root["P5: 数据流分析完全指南"] --> S1["一、为什么需要全局分析？<br/>局部视野极限与 CFG 全局视角"]
-    Root --> S2["二、核心术语与直观概念<br/>Def / Use / Reach / Available / Kill"]
-    Root --> S3["三、可达定义分析 (RD)<br/>分支 May Analysis | 循环回边与不动点"]
-    Root --> S4["四、通用数据流框架<br/>四步配方 + IN/OUT 方程视角"]
-    Root --> S5["五、统一求解引擎<br/>Worklist 工作表算法与三大性质"]
-    Root --> S6["六、方向反转：后向分析<br/>前向 vs 后向 | 活跃变量分析 (LV)"]
-    Root --> S7["七、数学基石<br/>偏序与格 | 单调性收敛 | MOP 解"]
-    Root --> S8["八、经典家族横向扩展<br/>可用表达式 | 常量传播 | 区间分析"]
+    Root["P5: 数据流分析与优化全景指南"] --> S1["一~三、基础与可达定义 (RD)<br/>CFG 全局视角 | Def/Use/Kill | 分支与循环不动点"]
+    Root --> S4["四~五、通用框架与求解引擎<br/>四步配方 + IN/OUT 方程 | Worklist 算法"]
+    Root --> S6["六~八、反向、收敛与家族<br/>活跃变量 | 单调性与 MOP | 可用表达式与值域"]
     Root --> S9["九、现代编译器桥梁<br/>Def-Use 链 | SSA / LLVM / MLIR | 内存别名"]
-    Root --> S10["十、C++17 工程实战<br/>可达定义 | 活跃变量 | 通用 Worklist 模板"]
+    Root --> S10["十~十一、第一性原理指导 18 大优化<br/>来源 / 活跃 / 冗余 / 循环 / 依赖 / AI-NPU 映射"]
+    Root --> S12["十二、C++17 工程实战<br/>可达定义 | 活跃变量 | 通用 Worklist 模板"]
+    Root --> S13["十三、开发者体系与学习路线<br/>知识地图 | 四阶段路线 | 自查题"]
 
-    S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7 --> S8 --> S9 --> S10
+    S1 --> S4 --> S6 --> S9 --> S10 --> S12 --> S13
 
     style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
-    style S3 fill:#f0fdf4,stroke:#16a34a
+    style S1 fill:#f0fdf4,stroke:#16a34a
     style S4 fill:#fefce8,stroke:#ca8a04
-    style S5 fill:#fff7ed,stroke:#ea580c
     style S6 fill:#f3e8ff,stroke:#9333ea
-    style S7 fill:#ecfeff,stroke:#0891b2
     style S9 fill:#fdf2f8,stroke:#db2777
-    style S10 fill:#fef2f2,stroke:#dc2626
+    style S10 fill:#fff7ed,stroke:#ea580c
+    style S12 fill:#fef2f2,stroke:#dc2626
+    style S13 fill:#ecfeff,stroke:#0891b2
 ```
 
 ---
@@ -1003,7 +1003,483 @@ u1: 计算单元读取 Buffer A
 
 ---
 
-## 十、C++17 完整实战：手写可达定义、活跃变量与通用 Worklist 求解器
+## 十、从第一性原理出发：数据流分析如何系统性指导 18 种编译器优化？
+
+学到这里，你可能会产生一个更大的问题：**我们费了这么大劲求出 `IN[B]`、`OUT[B]`、可达定义、活跃变量和可用表达式，究竟是怎么变成编译器里那些实打实的优化（比如 `-O2`、`-O3` 里的各种 Pass）的？**
+
+### 10.1 编译器优化的三个本质问题
+
+从**第一性原理（First Principles，即回归事物最底层、不可再分的基本出发点）**来看，编译器每想做一个优化动作，本质上都要回答三个问题：
+
+1. **能不能优化（Legality，合法性）？**—— 修改或重排程序后，外部可观测的运行结果（语义）是否 100% 与原程序等价？
+2. **在哪里优化（Opportunity，机会识别）？**—— 整张控制流图里，究竟哪条指令、哪个基本块或哪层循环存在浪费？
+3. **怎么优化（Transformation，代码变换）？**—— 具体是删除、常量替换、移动外提、合并计算，还是重新分配寄存器与片上内存？
+
+**数据流分析主要解决第 1 和第 2 个问题，从而为第 3 个问题提供“数学通行证”。**
+
+例如：想删一条指令，必须先证明它产生的值后面不再被使用；想把一条指令搬出循环，必须先证明它的操作数在循环里压根不会变；想让两个 Tensor 共用同一块片上内存，必须先证明前一个 Tensor 彻底用完了、不会和后一个打架。**这些证明无法只靠盯着单条指令完成，必须沿着 CFG 或 SSA 传播信息。**
+
+### 10.2 18 种经典编译器优化与数据流分析全景表
+
+先建立一张全景地图，把优化名称、英文简称和它们背后主要依赖的数据流/程序分析对上号，接下来我们逐个维度拆解原理：
+
+| 优化名称 | 英文简称 | 主要依赖的分析（“通行证”来源） |
+| :--- | :--- | :--- |
+| **常量传播** | CP (Constant Propagation) | 常量传播分析、可达定义分析 |
+| **常量折叠** | CF (Constant Folding) | 常量信息（多由 CP 提供操作数） |
+| **复制传播** | Copy Propagation | 可达定义、可用复制（Available Copies）分析 |
+| **死代码消除** | DCE (Dead Code Elimination) | 活跃变量分析、Def-Use 链、副作用分析 |
+| **死存储消除** | DSE (Dead Store Elimination) | 内存数据流、别名分析（Alias Analysis） |
+| **公共子表达式消除** | CSE (Common Subexpression Elimination) | 可用表达式分析（Available Expressions） |
+| **部分冗余消除** | PRE (Partial Redundancy Elimination) | 可用表达式（前向）、非常忙/预期表达式（后向） |
+| **循环不变量外提** | LICM (Loop Invariant Code Motion) | 定义-使用关系、循环分析、安全性分析 |
+| **归纳变量优化** | IV Optimization | 归纳变量分析 / 标量演化（Scalar Evolution） |
+| **强度削弱** | Strength Reduction | 归纳变量分析、数值规律分析 |
+| **寄存器分配** | Register Allocation | 活跃变量分析（Live Variables / Live Range） |
+| **内存空间复用** | Memory Reuse | 活跃区间分析、别名分析 |
+| **指令调度** | Instruction Scheduling | 数据依赖分析（RAW/WAR/WAW）、资源模型 |
+| **循环并行化 / 向量化** | Parallelization / Vectorization | 循环携带依赖分析、值域分析 |
+| **无效分支消除** | Branch Elimination | 常量传播、值域分析（如 SCCP） |
+| **数组边界检查消除** | BCE (Bounds Check Elimination) | 值域分析（Interval / Value Range Analysis） |
+| **冗余加载消除** | Load Elimination | 内存数据流、别名分析 |
+| **冗余类型转换消除** | Cast Elimination | 值域分析、类型分析 |
+
+> [!NOTE] 单一分析往往不够用
+> 上表列的是**主要依赖**的分析。工程中一个优化通常需要多方协同：数据流分析提供“值或状态在控制流上的传播证明”，其他分析（如副作用分析、内存别名分析、硬件延迟模型）则负责补齐剩余的安全约束。
+
+---
+
+## 十一、五大优化维度深度图解与 AI/NPU 编译器实战映射
+
+不要死记硬背这 18 个优化的名字，而是按照**“编译器在问什么问题”**把它们分成五大维度来理解。
+
+### 11.1 维度一：通过分析“数据的来源”进行优化（CP / CF / 复制传播）
+
+这一类优化问的核心问题是：**当前指令读取的变量，它的值究竟是从哪条指令流过来的？能不能直接换成更简单的值或源变量？**
+
+#### 1. 常量传播（CP）与常量折叠（CF）
+
+- **常量传播（Constant Propagation）**：如果分析证明某变量在当前位置**必然**等于某个常量，就把使用该变量的地方直接替换成那个常量字面量。
+  - *注意与可达定义的区别*：**可达定义**只关心“值来自哪条赋值指令”；而**常量传播**关心“所有可能来源算出来的常量值是不是**唯一且相同**”。
+  - 比如在 `if (cond) a = 10; else a = 20; b = a + 1;` 中，`a` 有两个不同值来源，不能传播常量；但如果两个分支恰好都写 `a = 10;`（虽然是两条不同的定义 `d1` 和 `d2`），常量传播依然能推断出汇合后 `a == 10`！
+- **常量折叠（Constant Folding）**：当一条运算指令的所有操作数都变成已知常量时（如 `b = 10 + 20;`），编译器直接在**编译期间**把结果算出来（直接变成 `b = 30;`）。
+  - *名词解释*：常量折叠本身在局部也能做，但**全局数据流分析能把跨分支、跨块的常量一路“送”到表达式面前**，创造大量折叠机会。
+
+下面这张 **Graphviz** 图展示了 **常量传播 $\to$ 常量折叠 $\to$ 死代码消除** 的经典三联击：
+
+```graphviz
+digraph CP_CF_DCE {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  S0 [label="原始代码\na = 10;\nb = a + 20;", fillcolor="#f8fafc", color="#64748b"];
+  S1 [label="1. 常量传播 (CP)\na = 10;\nb = 10 + 20;", fillcolor="#eff6ff", color="#2563eb"];
+  S2 [label="2. 常量折叠 (CF)\na = 10;\nb = 30;", fillcolor="#fefce8", color="#ca8a04"];
+  S3 [label="3. 死代码消除 (DCE)\nb = 30;\n(若 a 后续不再使用)", fillcolor="#dcfce7", color="#16a34a"];
+
+  S0 -> S1 [label=" 替换操作数 a"];
+  S1 -> S2 [label=" 编译期求值"];
+  S2 -> S3 [label=" 删除无用定义 a"];
+}
+```
+
+#### 2. 复制传播（Copy Propagation）
+
+如果代码中出现 `b = a;`（把 `a` 原封不动抄给 `b`），且数据流分析能够证明在后面使用 `b` 的位置，**`b` 依然保存着复制时的值，同时 `a` 也没有被中途改写过**，就可以把后续用到的 `b` 直接改回 `a`：
+
+```cpp
+// 优化前                      // 优化后（省掉一次中间复制链依赖）
+a = input();                  a = input();
+b = a;                        // (若 b 不再使用，随后可被 DCE 删除)
+c = b + 10;                   c = a + 10;
+d = b * 20;                   d = a * 20;
+```
+
+**反例警示**：如果是 `a = 10; b = a; a = 20; c = b + 1;`——由于第 3 行修改了 `a`（Kill 了原来的 `a = 10` 定义），此时 `b` 仍是 `10` 而 `a` 已是 `20`，**绝不能把 `c = b + 1` 错改成 `c = a + 1`**！这正是复制传播必须依赖数据流分析证明“复制关系在使用点依然存活”的原因。
+
+---
+
+### 11.2 维度二：通过分析“数据未来还会不会被用”进行优化（DCE / DSE / 寄存器分配 / 内存复用）
+
+这一维度主要依赖 **后向分析（尤其是活跃变量分析 Live Variables）**：可达定义是从“过去”看现在，而活跃变量是从“未来”看现在。
+
+#### 1. 死代码消除（DCE）与硬件副作用陷阱
+
+如果一条指令算出了结果（如 `c = b * 2;`），但顺着控制流往后看，没有任何指令使用 `c`，且该指令本身没有**副作用（Side Effect，即除给变量赋值外对外部产生可观测影响的行为，如打印、写内存、IO）**，就可以安全删除，并且这种删除会像多米诺骨牌一样向前回溯（删了 `c` 后 `b` 也没人用了，接着删 `b`）。
+
+> [!WARNING] MLIR 自定义硬件 Dialect 中的“伪死代码”陷阱
+> 在做 AI/NPU 编译器开发时务必记住：**没有 SSA 返回值（Result），不代表是死代码！**
+> 像写硬件控制寄存器、启动异步 DMA 搬运、插入硬件 Barrier 同步等 MLIR Operation，往往没有返回值，但它们有强烈的硬件副作用（Memory / Hardware Effect），在 MLIR 中必须正确标记 `MemoryEffects` 接口，绝不能让 DCE 把它们误删！
+
+#### 2. 死存储消除（DSE, Dead Store Elimination）
+
+- *名词解释*：**死存储（Dead Store）**指的是把数据写进**内存（Memory）**里，但在任何人读取这块内存之前，它就被下一次写入彻底覆盖了。
+
+```cpp
+buffer[0] = 10;   // d1: 写入后从未被读取！
+buffer[0] = 20;   // d2: 覆盖了 d1
+a = buffer[0];    // 只能读到 20
+```
+
+**DCE 与 DSE 的核心区别**：
+
+| 维度 | 死代码消除（DCE） | 死存储消除（DSE） |
+| :--- | :--- | :--- |
+| **删除对象** | 无用的**标量/值计算** | 无用的**内存写入（Store）** |
+| **核心问题** | 算出来的值后面用不用？ | 写进内存的数据会不会被读到？ |
+| **最大难点** | 识别指令是否有副作用 | **内存别名（Alias Analysis）**与访问越界/部分覆盖 |
+
+例如对于指针写入 `*p = 10; *q = 20; a = *p;`，编译器只有通过**别名分析** 100% 证明 `p` 和 `q` 必定指向完全相同的内存地址（Must-Alias），且中间没有其他读写/线程可见性约束，才敢删掉 `*p = 10`。
+
+#### 3. 寄存器分配（Register Allocation）与片上 Tensor 内存复用（Memory Reuse）
+
+- *名词解释*：
+  - **活跃区间（Live Range / Lifetime）**：一个变量（或张量）从“被定义生成”到“最后一次被读取使用”所跨越的程序执行时间段。
+  - **寄存器溢出（Spill）**：CPU 物理寄存器数量有限（如 RISC-V 只有 32 个通用整数寄存器）。如果同一时刻“同时活着”的变量超过了物理寄存器数量，多出来的变量只好临时写回慢速栈内存里，用时再读回来——这个被迫“退居内存”的过程就叫 **Spill（溢出）**。
+
+看一个 6 变量代码的例子：
+```cpp
+a = input1;
+b = input2;
+c = a + b;   // a, b 在这里完成最后一次使用！它们占的寄存器立刻空出来
+d = input3;
+e = c * d;   // c, d 在这里完成最后一次使用！
+f = e + 1;
+return f;
+```
+虽然代码里有 `a, b, c, d, e, f` **6 个逻辑变量**，但如果允许目标指令的输出覆盖已经用完的输入寄存器，同一时刻最多只有 2 个数据同时活跃，因此只需要 **2 个物理寄存器**就能跑完！
+
+把这个思想原封不动搬到 **AI 编译器 / GPU / NPU 片上 SRAM（或 SMEM）管理**上，就变成了 **Tensor Buffer 内存复用**：
+
+```text
+Tensor A = MatMul(Input, Weight)   // 需 64 KB
+Tensor B = ReLU(A)                 // 需 64 KB (A 在此用完!)
+Tensor C = MatMul(B, Weight2)      // 需 64 KB (B 在此用完! C 可复用 A 的物理地址!)
+Tensor D = Softmax(C)              // 需 64 KB (D 可复用 B 的物理地址!)
+```
+
+本来 4 个中间 Tensor 独立分配需要 `4 × 64 KB = 256 KB`；通过生命周期（活跃区间）分析让 `A` 与 `C` 共用物理 Buffer 0、`B` 与 `D` 共用物理 Buffer 1，总片上内存瞬间腰斩到 **128 KB**！对于片上 SRAM 寸土寸金的 NPU 来说，这直接决定了大算子能不能放进片内。
+
+下面这张 **Graphviz** 图同时展示了 **DSE 死存储消除** 与 **Tensor 生命周期内存复用**：
+
+```graphviz
+digraph DSE_and_BufferReuse {
+  rankdir=TB;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_dse {
+    label="1. 死存储消除 (DSE)：覆盖未读的内存写入";
+    style="filled,rounded";
+    color="#dc2626";
+    fillcolor="#fef2f2";
+
+    w1 [label="第1次写入: buffer[0] = 10\n❌ 从未被读取 (Dead Store)", fillcolor="#fee2e2", color="#dc2626"];
+    w2 [label="第2次写入: buffer[0] = 20\n✔ 完全覆盖旧值", fillcolor="#dcfce7", color="#16a34a"];
+    r1 [label="最终读取: a = buffer[0]\n只可能读到 20", fillcolor="#eff6ff", color="#2563eb"];
+
+    w1 -> w2 [label=" 被覆盖 (Kill)", style=dashed, color="#dc2626"];
+    w2 -> r1 [label=" 有效数据流", color="#16a34a"];
+  }
+
+  subgraph cluster_reuse {
+    label="2. Tensor 生命周期复用 (256 KB 压缩至 128 KB 片上 SRAM)";
+    style="filled,rounded";
+    color="#2563eb";
+    fillcolor="#eff6ff";
+
+    tA [label="Tensor A (64 KB)\nMatMul 生成 -> ReLU 读取", fillcolor="#dbeafe", color="#2563eb"];
+    tB [label="Tensor B (64 KB)\nReLU 生成 -> MatMul2 读取", fillcolor="#dcfce7", color="#16a34a"];
+    tC [label="Tensor C (64 KB)\n复用 Buffer 0 (原 A 空间)", fillcolor="#dbeafe", color="#2563eb"];
+    tD [label="Tensor D (64 KB)\n复用 Buffer 1 (原 B 空间)", fillcolor="#dcfce7", color="#16a34a"];
+
+    tA -> tB [label=" A 生命周期结束"];
+    tB -> tC [label=" B 生命周期结束"];
+    tC -> tD [label=" C 生命周期结束"];
+    tA -> tC [label=" 共享物理 Buffer 0 (64 KB)", style=dashed, color="#2563eb", constraint=false];
+    tB -> tD [label=" 共享物理 Buffer 1 (64 KB)", style=dashed, color="#16a34a", constraint=false];
+  }
+}
+```
+
+---
+
+### 11.3 维度三：通过分析“计算是否重复”进行优化（CSE / PRE）
+
+这一维度核心依赖 **可用表达式分析（Available Expressions）**（以及后向的**非常忙表达式分析 Very Busy Expressions**）。
+
+#### 1. 公共子表达式消除（CSE）
+
+如果 `x * y` 之前已经算过一次（存进 `a`），且到第二次计算 `x * y` 的所有路径上 `x` 和 `y` 都没有被修改、计算也没有副作用，就直接复用 `a`。反之，一旦中间插了一条 `x = x + 1;`，就会 **Kill** 掉可用表达式 `x * y`，第二次就必须老老实实重算。
+
+#### 2. 部分冗余消除（PRE, Partial Redundancy Elimination）
+
+- *名词解释*：**部分冗余（Partial Redundancy）**是指某个表达式在“某条路径”上已经算过（冗余），但在“另一条路径”上却还没算过（不冗余），导致普通的 CSE 束手无策！
+
+看下面这段代码（假设 `use(a)` 不改写 `x, y`）：
+```cpp
+if (cond) {
+    a = x + y;   // true 路径算了第 1 次
+    use(a);
+}
+b = x + y;       // true 路径算了第 2 次(冗余!), 但 false 路径只算了这 1 次!
+use(b);
+```
+**PRE 的妙招**：把“部分冗余”先变成“完全冗余”！在 `else` 分支里提前补算一次 `t = x + y;`，这样不管是 `true` 还是 `false` 路径来到汇合点时，`x + y` 都变成了**完全可用（100% 算过）**，后面就能直接用 `b = t;` 消除重复计算！
+- 优化前：`true` 路径算 **2 次**，`false` 路径算 **1 次**；
+- 优化后：`true` 路径只算 **1 次**，`false` 路径依然算 **1 次**（既没增加 `false` 的开销，又省掉了 `true` 的重复乘法/加法！）。
+
+下面用 **Graphviz** 展示 PRE 的控制流变换过程：
+
+```graphviz
+digraph PRE_Transform {
+  rankdir=TB;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_before {
+    label="优化前：部分冗余 (true 路径算 2 次 x+y)";
+    style="filled,rounded";
+    color="#dc2626";
+    fillcolor="#fef2f2";
+
+    B_c [label="cond?", shape=diamond, fillcolor="#fefce8", color="#ca8a04"];
+    B_t [label="a = x + y\nuse(a)", fillcolor="#ffffff", color="#64748b"];
+    B_m [label="b = x + y  ⚠ 冗余!\nuse(b)", fillcolor="#fee2e2", color="#dc2626"];
+
+    B_c -> B_t [label=" true"];
+    B_t -> B_m;
+    B_c -> B_m [label=" false (未算过 x+y)"];
+  }
+
+  subgraph cluster_after {
+    label="PRE 优化后：补齐 else 分支，消除汇合点计算";
+    style="filled,rounded";
+    color="#16a34a";
+    fillcolor="#f0fdf4";
+
+    A_c [label="cond?", shape=diamond, fillcolor="#fefce8", color="#ca8a04"];
+    A_t [label="t = x + y\nuse(t)", fillcolor="#dcfce7", color="#16a34a"];
+    A_f [label="else 补算:\nt = x + y", fillcolor="#dbeafe", color="#2563eb"];
+    A_m [label="b = t  ✔ 直接复用\nuse(b)", fillcolor="#dcfce7", color="#16a34a"];
+
+    A_c -> A_t [label=" true (共1次)"];
+    A_c -> A_f [label=" false (共1次)"];
+    A_t -> A_m;
+    A_f -> A_m;
+  }
+}
+```
+
+---
+
+### 11.4 维度四：通过分析“循环中的数据变化”进行优化（LICM / 强度削弱 / 归纳变量）
+
+循环体往往要执行几百上千万次，因此循环优化的收益极大。
+
+#### 1. 循环不变量外提（LICM, Loop Invariant Code Motion）
+
+- *名词解释*：**循环不变量（Loop Invariant）**是指在循环体内部执行过程中，所有输入操作数的值始终不变的表达式。
+
+```cpp
+// 优化前 (假设循环 N=1024 次)         // 优化后 (LICM 外提至循环前)
+for (int i = 0; i < N; ++i) {          t = a * b;
+    t = a * b;                         for (int i = 0; i < N; ++i) {
+    output[i] = input[i] + t;              output[i] = input[i] + t;
+}                                      }
+```
+乘法次数直接从 **1024 次**降到 **1 次**！这需要靠**可达定义 + Def-Use 链 + 循环分析**证明 `a` 和 `b` 的定义都来自循环外部（或者循环内不改写它们）。
+
+> [!CAUTION] 为什么循环不变量不是总能随便外提？
+> 看这个例子：`for (int i = 0; i < N; ++i) { t = 100 / x; }`。
+> 如果运行时 `N == 0` 且 `x == 0`，原程序根本不会进循环、不会崩溃；但如果你盲目把 `100 / x` 提到循环外，就会无条件触发**除零异常（Trap）**！因此 LICM 不仅需要数据流证明“值不变”，还必须证明指令没有陷阱/异常副作用（Speculatable），或先插入 `if (N > 0)` 保护。
+
+#### 2. 归纳变量（Induction Variable）与强度削弱（Strength Reduction）
+
+- *名词解释*：
+  - **归纳变量（Induction Variable）**：随着循环迭代次数增加，按固定规律（通常是线性递增/递减，如 `i = i + 1`、`j = j + 4`）变化的变量。
+  - **强度削弱（Strength Reduction）**：把高代价运算（如乘法 `i * 128`）替换成等价的低代价运算（如加法 `addr += 128`）。
+
+```cpp
+// 优化前：每次迭代都做整数乘法           // 优化后：每次只做加法
+for (int i = 0; i < N; ++i) {           addr = base;
+    addr = base + i * 128;              for (int i = 0; i < N; ++i) {
+    process(addr);                          process(addr);
+}                                           addr += 128;
+                                        }
+```
+
+**对 NPU 编译器极其关键的硬件映射**：
+在硬件加速器（如带专用 **AG, Address Generator，地址生成器**的 NPU）中，多维 Tensor 的访存地址通常长这样：
+
+$$\text{addr} = \text{base} + h \cdot \text{stride}_h + w \cdot \text{stride}_w + c \cdot \text{stride}_c$$
+
+通过归纳变量分析（现代编译器里常使用 **Scalar Evolution，标量演化 / SCEV**），编译器能从软件嵌套循环里精确识别出每一层的 `base`、`step`（步长）和 `loop count`（循环次数），**直接把整个软件地址计算循环卸载（Lower）为硬件 AG 的配置参数**，彻底省掉 ALU 算地址的指令开销！（当然，能否成功卸载取决于硬件 AG 支持的维度上限和跨步表达式约束。）
+
+下面用 **Graphviz** 展示 **LICM 外提** 与 **强度削弱到 NPU AG 硬件映射** 的过程：
+
+```graphviz
+digraph LICM_and_AG {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_licm {
+    label="1. LICM 循环不变量外提 (1024次 -> 1次)";
+    style="filled,rounded";
+    color="#16a34a";
+    fillcolor="#f0fdf4";
+
+    L_pre [label="循环前 Preheader:\nt = a * b  (只算 1 次!)", fillcolor="#dcfce7", color="#16a34a"];
+    L_loop [label="循环体 (× N):\nout[i] = in[i] + t", fillcolor="#ffffff", color="#64748b"];
+    L_pre -> L_loop [label=" 证明 a,b 循环内不变"];
+  }
+
+  subgraph cluster_ag {
+    label="2. 归纳变量强度削弱 -> NPU 硬件 AG 映射";
+    style="filled,rounded";
+    color="#2563eb";
+    fillcolor="#eff6ff";
+
+    SW [label="软件循环地址:\naddr = base + i * 128", fillcolor="#ffffff", color="#64748b"];
+    SR [label="强度削弱 (SCEV):\n初始 base, 步长 +128", fillcolor="#dbeafe", color="#2563eb"];
+    HW [label="硬件 AG 配置:\nbase=base, step=128, count=N\n(零软件地址计算开销!)", fillcolor="#fefce8", color="#ca8a04"];
+
+    SW -> SR [label=" 递推关系识别"];
+    SR -> HW [label=" 硬件配置卸载"];
+  }
+}
+```
+
+---
+
+### 11.5 维度五：通过分析“数据依赖”与“变量取值范围”进行优化
+
+#### 1. 指令调度（Instruction Scheduling）与访存延迟隐藏
+
+```cpp
+a = load(A);      // I1 (假设访存延迟 3 周期)
+b = a * 2;        // I2 (依赖 I1)
+c = load(B);      // I3 (与 I1, I2 独立!)
+d = c + 10;       // I4 (依赖 I3)
+```
+
+假设 `A` 和 `B` 之间不存在非法内存重排冲突，且处理器支持非阻塞加载（Non-blocking Load）：通过数据依赖分析看出 **`I3` 和 `I2` 毫无依赖**，编译器就可以把 `I3` 提前到 `I2` 前面发射（`I1 -> I3 -> I2 -> I4`），把等 `load(A)` 的空闲等待时间用来同时等 `load(B)`，从而**隐藏访存延迟（Latency Hiding）**！
+
+#### 2. 循环携带依赖（Loop-Carried Dependence）与向量化/并行化
+
+- **无跨迭代依赖**：`for (i=0; i<N; i++) A[i] = B[i] + C[i];`（且数组无别名重叠）$\implies$ 各次迭代彼此独立，可直接映射成 **RISC-V RVV 向量指令**、GPU 线程或 NPU 并行通道。
+- **存在循环携带依赖**：`for (i=1; i<N; i++) A[i] = A[i-1] + B[i];` $\implies$ 第 `i` 轮必须等第 `i-1` 轮写完 `A[i-1]` 才能算，不能直接做朴素向量并行（除非用 Parallel Scan 前缀和等算法改写）。
+
+#### 3. 无效分支消除（SCCP）与值域分析（Value Range / Known Bits / BCE）
+
+- **SCCP（Sparse Conditional Constant Propagation，稀疏条件常量传播）**：它把“常量传播”和“控制流边可达性”绑在一起协同推理——一旦证明 `if (a > 5)` 里的 `a == 10`，就立刻把 `false` 分支标记为**不可达死分支**并删掉，而删掉死分支后汇合点又可能暴露出更多常量！
+- **值域分析（Value Range Analysis）与 Known Bits Analysis（已知位分析）**：
+  - 比如进入 `if (x >= 0 && x <= 127)` 后，编译器推知 $x \in [0, 127]$，二进制的高 25 位全为 `0`，因此 `y = x & 0x7F;` 可以直接简化成 `y = x;`！
+  - 再比如 `for (int i = 0; i < 128; ++i) process(array[i]);`，如果已知 `array.length >= 128`，就可以消除循环里每次迭代都执行的**数组越界检查（BCE, Bounds Check Elimination）**。
+
+下面用 **Graphviz** 展示 **指令调度延迟隐藏** 与 **循环依赖判定**：
+
+```graphviz
+digraph Scheduling_and_LoopDep {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_sched {
+    label="1. 指令调度与延迟隐藏 (I1->I3->I2->I4)";
+    style="filled,rounded";
+    color="#2563eb";
+    fillcolor="#eff6ff";
+
+    I1 [label="I1: a = load(A)\n(延迟 3 周期)", fillcolor="#dbeafe", color="#2563eb"];
+    I3 [label="I3: c = load(B)\n(提前发射! 重叠等待)", fillcolor="#fefce8", color="#ca8a04"];
+    I2 [label="I2: b = a * 2", fillcolor="#dcfce7", color="#16a34a"];
+    I4 [label="I4: d = c + 10", fillcolor="#dcfce7", color="#16a34a"];
+
+    I1 -> I2 [label=" RAW 依赖 a", color="#2563eb"];
+    I3 -> I4 [label=" RAW 依赖 c", color="#ca8a04"];
+    I1 -> I3 [label=" 可重叠发起", style=dashed, color="#64748b"];
+  }
+
+  subgraph cluster_dep {
+    label="2. 循环并行化的生死线：有无循环携带依赖";
+    style="filled,rounded";
+    color="#9333ea";
+    fillcolor="#faf5ff";
+
+    P_ok [label="A[i] = B[i] + C[i]\n迭代 i 与 i-1 独立\n✔ 可直接 RVV/GPU 并行", fillcolor="#dcfce7", color="#16a34a"];
+    P_no [label="A[i] = A[i-1] + B[i]\n存在 Loop-Carried 依赖\n❌ 不可直接并行", fillcolor="#fee2e2", color="#dc2626"];
+  }
+}
+```
+
+---
+
+### 11.6 回到 AI 编译器实战：传统数据流分析如何落地 NPU / MLIR？
+
+如果你正在开发基于 **MLIR** 的可重构数据流 NPU 编译器（涉及 **SMEM 片上共享内存、AG 地址生成器、DMA 搬运引擎、SCORE 标量/向量核、TCORE 张量核**），上面所有的传统分析思想都能在硬件层级找到精准映射，但同时必须注意**异构硬件带来的新约束**：
+
+1. **MMIO 硬件寄存器配置消除（需小心硬件语义！）**：
+   - 连写两次相同配置：`write_reg(SCORE_MODE, FP32); write_reg(SCORE_MODE, FP32);` 看似可以像 DSE 一样删掉第一次，但**硬件寄存器不是普通内存**——硬件可能自动清零，或者写入即触发状态机跳转/FIFO 压栈，因此**绝不能把普通内存的 DSE 规则直接套给 MMIO**，必须建立显式的寄存器语义模型。
+2. **SMEM Buffer 复用与异步完成语义**：
+   - 在 CPU 上，最后一条读指令发射完，变量就可以释放；但在 NPU 上，**计算指令或 DMA 指令已经“发出（Issue）”，不代表读写已经“完成（Complete）”**！必须把**异步事件、Barrier 同步与访问范围**纳入活跃区间分析。
+3. **DMA 与计算引擎的双缓冲（Ping-Pong Buffer）流水线重叠**：
+   - 通过依赖分析确认数据块 `Tile 0` 与 `Tile 1` 独立、且分配了双份物理 SMEM Buffer 后，就可以让 DMA 预取下一块数据的同时，SCORE/TCORE 全速计算当前块：
+
+```graphviz
+digraph NPU_PingPong_DMA {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_dma {
+    label="DMA 引擎 (异步搬运)";
+    style="filled,rounded";
+    color="#2563eb";
+    fillcolor="#eff6ff";
+
+    D0 [label="T1: DMA 写 Ping Buffer\n(Tile 0)", fillcolor="#dbeafe", color="#2563eb"];
+    D1 [label="T2: DMA 写 Pong Buffer\n(Tile 1, 与计算并行!)", fillcolor="#dbeafe", color="#2563eb"];
+    D2 [label="T3: DMA 写 Ping Buffer\n(Tile 2, 复用 Ping)", fillcolor="#dbeafe", color="#2563eb"];
+    D0 -> D1 -> D2;
+  }
+
+  subgraph cluster_comp {
+    label="SCORE / TCORE 计算引擎";
+    style="filled,rounded";
+    color="#16a34a";
+    fillcolor="#f0fdf4";
+
+    C0 [label="T2: 计算 Ping Buffer\n(读 Tile 0)", fillcolor="#dcfce7", color="#16a34a"];
+    C1 [label="T3: 计算 Pong Buffer\n(读 Tile 1)", fillcolor="#dcfce7", color="#16a34a"];
+    C0 -> C1;
+  }
+
+  D0 -> C0 [label=" Wait/Barrier 同步", color="#dc2626", fontcolor="#dc2626"];
+  D1 -> C1 [label=" Wait/Barrier 同步", color="#dc2626", fontcolor="#dc2626"];
+  C0 -> D2 [label=" Ping 生命周期结束，可安全复用", style=dashed, color="#ca8a04", fontcolor="#ca8a04"];
+}
+```
+
+下表总结了 **18 项常见 AI 编译器优化**与底层分析技术的对应关系（注意：这些是设计方向上的对应，很多优化需超越经典 GEN/KILL 方程，叠加循环变换与硬件资源建模）：
+
+| AI 编译器优化 | 所需核心分析 | AI 编译器优化 | 所需核心分析 |
+| :--- | :--- | :--- | :--- |
+| **Tensor 常量预计算** | 常量传播、常量折叠 | **DMA 与计算重叠** | 数据依赖、异步事件分析 |
+| **冗余 Tensor 计算消除** | CSE、Def-Use 链 | **Ping-Pong Buffer** | 生命周期、循环依赖分析 |
+| **无用算子删除** | 活跃性、副作用分析 | **RVV 向量化** | 循环携带依赖、值域分析 |
+| **SMEM Buffer 复用** | 生命周期、内存数据流 | **Tile 调度** | 依赖分析、内存访问规律分析 |
+| **In-place 原地计算** | 活跃性、别名分析 | **Tensor Layout 传播** | 布局信息的数据流传播 |
+| **冗余 DMA 搬运消除** | 内存数据流、数据来源分析 | **冗余 Transpose 消除** | 布局传播、代数等价分析 |
+| **冗余寄存器配置消除** | 硬件状态数据流 + MMIO 语义 | **量化转换消除** | 量化参数传播、数值语义分析 |
+| **AG 地址生成映射** | 归纳变量（SCEV）、地址表达式 | **静态 Shape 推导** | Shape 信息前向传播 |
+| **算子融合（Fusion）** | Def-Use、内存依赖、合法性分析 | **动态 Shape 特化** | 常量、Shape、值域分析 |
+
+---
+
+## 十二、C++17 完整实战：手写可达定义、活跃变量与通用 Worklist 求解器
 
 光说不练假把式。下面给出一个**单文件完整可编译运行**的 C++17 演示程序，包含三大核心模块：
 1. **`ReachingDefinitions`**：实现可达定义分析（前向 + 并集），测试第 1 节经典分支 CFG；
@@ -1485,9 +1961,57 @@ Block exit:
 
 ---
 
-## 十一、初学者自查题与知识体系总结
+## 十三、从编译器开发者视角建立知识体系、学习路线与自查题
 
-### 11.1 五道核心概念自查题
+### 13.1 编译器开发者视角：按“核心提问”构建知识地图
+
+作为编译器工程师，不应该死记硬背几十个零散优化的名字，而应该**按“编译器为了做决策，需要向程序问什么问题？”来组织知识体系**。下面这张 **Mermaid** 全景图把程序分析与优化落地串联在一起：
+
+```mermaid
+flowchart TD
+    Root["程序分析与数据流分析体系"] --> Q1["1. 数据从哪里来？"]
+    Root --> Q2["2. 数据未来还需要吗？"]
+    Root --> Q3["3. 计算是否重复？"]
+    Root --> Q4["4. 数据与范围如何变化？"]
+    Root --> Q5["5. 操作之间有何依赖？"]
+
+    Q1 --> A1["可达定义 / 常量传播"] --> O1["常量折叠 / 复制传播 / 无效分支消除"]
+    Q2 --> A2["活跃变量 / 生命周期分析"] --> O2["DCE / DSE / 寄存器分配 / SMEM 复用"]
+    Q3 --> A3["可用表达式 / 非常忙表达式"] --> O3["CSE / 部分冗余消除 PRE"]
+    Q4 --> A4["值域 / 归纳变量 / 循环分析"] --> O4["LICM / 强度削弱 / 边界消除 / AG 映射"]
+    Q5 --> A5["数据依赖 / 内存与异步依赖"] --> O5["指令调度 / RVV 向量化 / DMA 流水线"]
+
+    style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
+    style Q1 fill:#f0fdf4,stroke:#16a34a
+    style Q2 fill:#fefce8,stroke:#ca8a04
+    style Q3 fill:#f3e8ff,stroke:#9333ea
+    style Q4 fill:#fff7ed,stroke:#ea580c
+    style Q5 fill:#fdf2f8,stroke:#db2777
+```
+
+### 13.2 面向 AI 编译器与 NPU 后端的四阶段学习路线
+
+如果你的目标是深入 **AI 编译器（MLIR/LLVM）、NPU 后端与推理性能优化**，建议按下面四阶段循序渐进：
+
+| 学习阶段 | 分析方法（含初学者术语提示） | 重点解锁的编译器优化 |
+| :--- | :--- | :--- |
+| **第一阶段：经典四天王** | **Reaching Definitions**（可达定义） | 常量传播、复制传播、Def-Use 链 |
+| **第一阶段：经典四天王** | **Live Variables**（活跃变量） | DCE、寄存器分配、Buffer 生命周期复用 |
+| **第一阶段：经典四天王** | **Available Expressions**（可用表达式） | 全局公共子表达式消除（CSE） |
+| **第一阶段：经典四天王** | **Very Busy Expressions**（非常忙表达式） | 代码提升、部分冗余消除（PRE） |
+| **第二阶段：结构与内存** | **Dominance**（支配关系，判断进入某块必先经过谁） | SSA 构建、自然循环识别 |
+| **第二阶段：结构与内存** | **Alias Analysis**（别名分析，判断指针是否指同一内存） | 死存储消除（DSE）、冗余 Load 消除 |
+| **第二阶段：结构与内存** | **Memory Dependence**（内存依赖分析） | 内存访存重排、In-place 与 Buffer 复用 |
+| **第二阶段：结构与内存** | **Loop Dependence**（循环携带依赖分析） | RVV 向量化、循环并行化 |
+| **第三阶段：数值与符号** | **Scalar Evolution（SCEV，标量演化）** | 归纳变量识别、NPU AG 地址生成映射 |
+| **第三阶段：数值与符号** | **Value Range / Known Bits**（值域与已知位分析） | 数组边界检查消除（BCE）、位宽与符号扩展优化 |
+| **第三阶段：数值与符号** | **SCCP**（稀疏条件常量传播） | 常量传播与不可达 CFG 分支消除 |
+| **第四阶段：异构与调度** | **Tensor Lifetime / Bufferization**（张量生命周期与缓冲区化） | 片上 SMEM 分配、In-place 原地计算 |
+| **第四阶段：异构与调度** | **Async Dependency Analysis**（异步事件与硬件同步分析） | DMA 与计算重叠、Ping-Pong 硬件流水线 |
+
+*(注：`Dominance`、`Alias Analysis`、`Scalar Evolution` 等并不完全等同于经典位向量数据流方程，但在真实编译器工程中，它们与数据流分析共同构成了优化 Pass 的分析底座。)*
+
+### 13.3 五道核心概念自查题
 
 试着不看上面内容，先在心里给出答案，再点开解析核对：
 
@@ -1526,32 +2050,18 @@ Block exit:
    SSA 确实直接显式化了普通标量 Value 的 Def-Use 关系（无需再跑标量可达定义），但**内存读写依赖（如 `memref.store` / `load`）、指针别名分析、常量传播、区间分析、活跃性分析、NPU 异步 DMA 同步分析**等依然高度依赖数据流分析框架。
    </details>
 
-### 11.2 知识体系总览
+### 13.4 写给编译器开发者的最后一条思维原则
 
-最后用一张 **Mermaid** 全景图把今天学的知识串成一张网：
-
-```mermaid
-flowchart TD
-    A["编译器需要跨基本块理解程序行为"] --> B["构建控制流图 CFG"]
-    B --> C["通用数据流框架<br/>(Domain + Direction + Transfer + Merge)"]
-    C --> D["可达定义 RD<br/>(前向 + ∪)"]
-    C --> E["活跃变量 LV<br/>(后向 + ∪)"]
-    C --> F["可用表达式 AE<br/>(前向 + ∩)"]
-    D --> G["GEN / KILL 与 IN / OUT"]
-    G --> H["Worklist 算法迭代至不动点<br/>(单调性 + 有限格保证等价 MOP)"]
-    H --> I["得到 Def-Use / Use-Def 关系<br/>(在 SSA/MLIR 中对标量显式化)"]
-    I --> J["常量传播"]
-    I --> K["死代码消除"]
-    I --> L["指令调度与寄存器分配"]
-    I --> M["内存依赖与硬件同步分析"]
-```
-
-收官前，只需牢牢记住这三个层次的区分：
+收官前，记住三个基础层次的区分：
 - **CFG（控制流图）** 回答的是：程序可能从哪里执行到哪里？
 - **Reaching Definitions（可达定义）** 回答的是：一个变量的值可能由哪一条指令产生？
 - **Def-Use Chain（定义-使用链）** 回答的是：产生数据的指令和使用数据的指令之间有哪些依赖连接？
 
-而现代编译器广泛采用的 **SSA（静态单赋值）**，本质上就是把原本需要通过数据流分析才能求出的标量 Def-Use 关系，直接固化进了 IR 的结构设计之中。
+当你准备动手实现一个全新的编译器优化 Pass 时，**千万不要急着直接写 Rewrite Pattern（改写规则）**，而是先强迫自己回答这五个问题：
+
+> **我需要知道程序的哪些信息，才能证明这个变换 100% 合法？这些信息在数学上如何表示？如何沿着 IR（前向或后向）传播？遇到分支和循环回边如何合并？当 IR 被某个变换修改后，这些缓存的分析信息是否仍然有效（是否需要失效重算）？**
+
+想清楚这五个问题，你就完成了从“只会写零散模式匹配”到“系统性设计编译器分析与优化框架”的关键跨越。
 
 ---
 
