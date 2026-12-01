@@ -1,6 +1,12 @@
 ---
 import { getRelativeLocaleUrl } from "astro:i18n";
 import IconMenuDeep from "@/assets/icons/IconMenuDeep.svg";
+import IconFileText from "@/assets/icons/IconFileText.svg";
+import IconTag from "@/assets/icons/IconTag.svg";
+import IconUser from "@/assets/icons/IconUser.svg";
+import IconShapes from "@/assets/icons/IconShapes.svg";
+import IconTerminal from "@/assets/icons/IconTerminal.svg";
+import IconChartBar from "@/assets/icons/IconChartBar.svg";
 import IconArchive from "@/assets/icons/IconArchive.svg";
 import IconSunHigh from "@/assets/icons/IconSunHigh.svg";
 import IconSearch from "@/assets/icons/IconSearch.svg";
@@ -37,6 +43,65 @@ const isActive = (path: string) => {
   const pathArray = path.split("/").filter(p => p.trim());
   return currentPath === path || currentPathArray[0] === pathArray[0];
 };
+
+const navItems = [
+  {
+    href: getRelativeLocaleUrl(locale, "posts"),
+    path: "/posts",
+    label: t.nav.posts,
+    Icon: IconFileText,
+    visible: true,
+  },
+  {
+    href: getRelativeLocaleUrl(locale, "tags"),
+    path: "/tags",
+    label: t.nav.tags,
+    Icon: IconTag,
+    visible: true,
+  },
+  {
+    href: getRelativeLocaleUrl(locale, "about"),
+    path: "/about",
+    label: t.nav.about,
+    Icon: IconUser,
+    visible: true,
+  },
+  {
+    href: getRelativeLocaleUrl(locale, "tools"),
+    path: "/tools",
+    label: t.nav.tools,
+    Icon: IconShapes,
+    visible: true,
+  },
+  {
+    href: getRelativeLocaleUrl(locale, "compile"),
+    path: "/compile",
+    label: t.nav.compile,
+    Icon: IconTerminal,
+    visible: true,
+  },
+  {
+    href: getRelativeLocaleUrl(locale, "stats"),
+    path: "/stats",
+    label: t.nav.stats,
+    Icon: IconChartBar,
+    visible: true,
+  },
+  {
+    href: getRelativeLocaleUrl(locale, "archives"),
+    path: "/archives",
+    label: t.nav.archives,
+    Icon: IconArchive,
+    visible: features.showArchives !== false,
+  },
+  {
+    href: getRelativeLocaleUrl(locale, "search"),
+    path: "/search",
+    label: t.nav.search,
+    Icon: IconSearch,
+    visible: features.search !== false,
+  },
+].filter(item => item.visible);
 ---
 
 <a
@@ -97,95 +162,29 @@ const isActive = (path: string) => {
     >
       <ul
         id="menu-items"
-        class="[&>li>a]:hover:bg-surface-container-high [&>li>a]:hover:text-on-surface mt-4 hidden w-full grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:items-center sm:gap-x-1 sm:gap-y-0 [&>li>a]:block [&>li>a]:rounded-full [&>li>a]:px-3.5 [&>li>a]:py-1.5 [&>li>a]:text-center [&>li>a]:text-sm [&>li>a]:font-medium [&>li>a]:transition-all"
+        class="mt-4 hidden w-full grid-cols-2 place-content-center gap-2 sm:mt-0 sm:flex sm:w-auto sm:items-center sm:gap-x-1 sm:gap-y-0"
       >
-        <li class="col-span-2 sm:col-span-1">
-          <a
-            href={getRelativeLocaleUrl(locale, "posts")}
-            class:list={{ "active-nav": isActive("/posts") }}
-          >
-            {t.nav.posts}
-          </a>
-        </li>
-        <li class="col-span-2 sm:col-span-1">
-          <a
-            href={getRelativeLocaleUrl(locale, "tags")}
-            class:list={{ "active-nav": isActive("/tags") }}
-          >
-            {t.nav.tags}
-          </a>
-        </li>
-        <li class="col-span-2 sm:col-span-1">
-          <a
-            href={getRelativeLocaleUrl(locale, "about")}
-            class:list={{ "active-nav": isActive("/about") }}
-          >
-            {t.nav.about}
-          </a>
-        </li>
-        <li class="col-span-2 sm:col-span-1">
-          <a
-            href={getRelativeLocaleUrl(locale, "tools")}
-            class:list={{ "active-nav": isActive("/tools") }}
-          >
-            {t.nav.tools}
-          </a>
-        </li>
-        <li class="col-span-2 sm:col-span-1">
-          <a
-            href={getRelativeLocaleUrl(locale, "compile")}
-            class:list={{ "active-nav": isActive("/compile") }}
-          >
-            {t.nav.compile}
-          </a>
-        </li>
-        <li class="col-span-2 sm:col-span-1">
-          <a
-            href={getRelativeLocaleUrl(locale, "stats")}
-            class:list={{ "active-nav": isActive("/stats") }}
-          >
-            {t.nav.stats}
-          </a>
-        </li>
         {
-          features.showArchives && (
-            <li class="col-span-2 sm:col-span-1">
-              <LinkButton
-                href={getRelativeLocaleUrl(locale, "archives")}
-                class:list={[
-                  "focus-outline text-on-surface-variant hover:bg-surface-container-high flex size-full justify-center rounded-full p-2 transition-all active:scale-95 sm:relative sm:size-9 sm:p-0",
-                  { "active-nav": isActive("/archives") },
-                ]}
-                title={t.nav.archives}
-                aria-label={t.nav.archives}
-              >
-                <IconArchive class="hidden size-5 sm:absolute sm:top-1/2 sm:left-1/2 sm:block sm:-translate-x-1/2 sm:-translate-y-1/2" />
-                <span class="sm:sr-only">{t.nav.archives}</span>
-              </LinkButton>
-            </li>
-          )
-        }
-        {
-          features.search !== false && (
+          navItems.map(({ href, path, label, Icon }) => (
             <li class="col-span-1 flex items-center justify-center">
               <LinkButton
-                href={getRelativeLocaleUrl(locale, "search")}
+                href={href}
                 class:list={[
-                  "focus-outline text-on-surface-variant hover:bg-surface-container-high relative flex size-9 items-center justify-center rounded-full transition-all active:scale-95",
-                  { "active-nav": isActive("/search") },
+                  "focus-outline text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface flex w-full items-center justify-center gap-2 rounded-full px-3 py-2 text-sm font-medium transition-all active:scale-95 sm:relative sm:size-9 sm:p-0",
+                  { "active-nav": isActive(path) },
                 ]}
-                title={t.nav.search}
-                aria-label={t.nav.search}
+                title={label}
+                aria-label={label}
               >
-                <IconSearch class="size-5" />
-                <span class="sr-only">{t.nav.search}</span>
+                <Icon class="size-4.5 shrink-0 sm:size-5" />
+                <span class="sm:sr-only">{label}</span>
               </LinkButton>
             </li>
-          )
+          ))
         }
         {
           features.lightAndDarkMode && (
-            <li class="col-span-1 flex items-center justify-center">
+            <li class="col-span-2 flex items-center justify-center sm:col-span-1">
               <button
                 id="theme-btn"
                 class="focus-outline text-on-surface-variant hover:bg-surface-container-high relative flex size-9 items-center justify-center rounded-full transition-all active:scale-95"
