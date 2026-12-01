@@ -1,7 +1,7 @@
 ---
 author: hqu-little-boy
 pubDatetime: 2026-12-01T08:50:00Z
-modDatetime: 2026-12-01T09:05:00Z
+modDatetime: 2026-12-01T15:50:00Z
 title: 自动内存管理与垃圾回收（Memory Management & GC）全景指南：从 OS 虚拟内存/硬件微架构、经典分配器、图可达性、引用计数与消环、三色并发屏障、Cheney 复制/分代卡表到编译器协同与 ZGC/G1/Go 工业实践
 featured: false
 draft: false
@@ -21,7 +21,7 @@ tags:
   - Rust
   - JVM
   - 教程
-description: 面向初学者与系统工程师的自动内存管理与垃圾回收（Memory Management & GC）全景深度指南（以 Cornell CS6120 Lecture 14 为主干并全面拓展操作系统、硬件微架构、分配器底层、编译器协同与现代工业运行时架构）。从“栈/堆/虚拟内存/TLB/CPU Cache”第一性原理出发，剖析五大手动内存 Bug、70% CVE 根源与 ASan 影子内存探测；横跨手动、RAII/Rust 所有权、Region/Arena 区域分配到动态 GC 四维光谱；形式化定义有向图可达性、Safepoint 安全点（OopMap）、语义垃圾与四级引用强度（Strong/Soft/Weak/Phantom）；拆解 Free-List/TCMalloc/TLAB 分配器、引用计数并发瓶颈（延迟/合并 RC）与 Bacon-Rajan 三色试探消环算法；深挖标记位图（Mark Bitmap）、惰性清扫、Lisp 2 原地标记整理、Cheney 无栈复制算法；严格推导并发强/弱三色不变式及 Dijkstra/Yuasa SATB/Go 混合写屏障；阐明分代 GC、卡表伪共享与条件标记优化；揭示逃逸分析、屏障消除、循环 Strip Mining（TTSP）与 Compressed Oops 压缩指针等编译器-运行时协同黑科技；全景图解 G1、ZGC（染色指针/读屏障/分代 ZGC）、Shenandoah、V8 Orinoco 与 Go GC；对每个首次出现的术语提供零门槛解释，配备 18 张 Graphviz 与 Mermaid 可视化图表，附带编译实测通过的 9 合 1 完整 C++17 核心引擎源码与 10 道高阶思考题。
+description: 面向初学者与系统工程师的自动内存管理与垃圾回收（Memory Management & GC）全景深度指南（以 Cornell CS6120 Lecture 14 为主干并全面拓展操作系统、硬件微架构、分配器底层、编译器协同与现代工业运行时架构）。从“栈/堆/虚拟内存/TLB/CPU Cache”第一性原理出发，剖析五大手动内存 Bug、70% CVE 根源与 ASan 影子内存探测；横跨手动、RAII/Rust 所有权、Region/Arena 区域分配到动态 GC 四维光谱；形式化定义有向图可达性、Safepoint 安全点（OopMap）、语义垃圾与四级引用强度（Strong/Soft/Weak/Phantom）；拆解 Free-List/TCMalloc/TLAB 分配器、引用计数并发瓶颈（延迟/合并 RC）与 Bacon-Rajan 三色试探消环算法；深挖标记位图（Mark Bitmap）、惰性清扫、Lisp 2 原地标记整理、Cheney 无栈复制算法；严格推导并发强/弱三色不变式及 Dijkstra/Yuasa SATB/Go 混合写屏障；阐明分代 GC、卡表伪共享与条件标记优化；揭示逃逸分析、屏障消除、循环 Strip Mining（TTSP）与 Compressed Oops 压缩指针等编译器-运行时协同黑科技；全景图解 G1、ZGC（染色指针/读屏障/分代 ZGC）、Shenandoah、V8 Orinoco 与 Go GC；对每个首次出现的术语提供零门槛解释，配备 18 张 Graphviz 与 Mermaid 可视化图表，在各核心章节内置 8 个独立可编译运行的 C++17 实验源码与实测输出，并附 10 道高阶思考题。
 ---
 
 > **导读**：在前面的编译器优化系列教程中，我们已经打通了**静态编译期优化**的核心脉络：
@@ -31,7 +31,7 @@ description: 面向初学者与系统工程师的自动内存管理与垃圾回�
 >
 > 但一旦对象**逃逸出函数**进入**堆（Heap）**，它们的生死就开始依赖用户输入、网络流量、并发线程与动态图拓扑。编译器不仅要关心“哪里可能别名”，更需要回答一个关乎系统生死与性能上限的终极问题：**运行时的海量堆内存究竟由谁分配、何时归还、如何避免碎片、又如何在不卡顿业务的前提下彻底消灭安全漏洞？**
 >
-> 本文将以 **Cornell CS6120 (Advanced Compilers): Lecture 14 — Memory Management** 为起点，打破“只谈课本算法”的局限，横向贯穿 **OS 虚拟内存与 CPU 硬件微架构 -> 经典分配器（Free-List / TCMalloc / TLAB / Arena）-> 静态所有权（Rust）与不可判定性 -> 图可达性与 Safepoint -> 引用计数与 Bacon-Rajan 消环 -> 三色标记/Lisp2 整理/Cheney 复制 -> 并发写屏障严格证明 -> 分代卡表伪共享 -> 编译器-GC 协同黑科技 -> 现代 ZGC/G1/Go/V8 工业前沿**。文中对**每一个首次出现的专业术语**均给出零门槛通俗解释，配备 **18 张 Graphviz 与 Mermaid 可视化图表**，并附带**编译实测通过的 9 合 1 完整 C++17 核心引擎源码**与 10 道高阶深度思考题。
+> 本文将以 **Cornell CS6120 (Advanced Compilers): Lecture 14 — Memory Management** 为起点，打破“只谈课本算法”的局限，横向贯穿 **OS 虚拟内存与 CPU 硬件微架构 -> 经典分配器（Free-List / TCMalloc / TLAB / Arena）-> 静态所有权（Rust）与不可判定性 -> 图可达性与 Safepoint -> 引用计数与 Bacon-Rajan 消环 -> 三色标记/Lisp2 整理/Cheney 复制 -> 并发写屏障严格证明 -> 分代卡表伪共享 -> 编译器-GC 协同黑科技 -> 现代 ZGC/G1/Go/V8 工业前沿**。文中对**每一个首次出现的专业术语**均给出零门槛通俗解释，配备 **18 张 Graphviz 与 Mermaid 可视化图表**，并在**每个核心原理章节就地附上独立精简、可单独编译运行的 C++17 实验源码与实测输出（共 8 个独立实验）**，以及 10 道高阶深度思考题。
 
 ---
 
@@ -72,7 +72,7 @@ flowchart TD
     S3 --> S4["四、分配器基石与两大流派深水区<br/>Free-List/Slab | RC 并发优化与 Bacon-Rajan 消环 | 位图/惰性清扫/Lisp2"]
     S4 --> S5["五、高维 Tracing GC：保守、并发屏障与 Cheney<br/>32/64位/半保守 | 强弱三色不变式 & 三大屏障 | Cheney 无栈复制"]
     S5 --> S6["六、分代 GC、跨代卡表与编译器协同<br/>Nursery/动态晋升 | Card Table 伪共享 | EA/SROA/TTSP/Compressed Oops"]
-    S6 --> S7["七、现代工业前沿与 9 合 1 C++17 实验<br/>G1 / ZGC(染色指针+分代) / Go Pacer / V8 | 9 合 1 代码实测 & 10 题"]
+    S6 --> S7["七、现代工业前沿与 8 个独立 C++17 实验<br/>G1 / ZGC(染色指针+分代) / Go Pacer / V8 | 分章代码实测 & 10 题"]
 
     style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
     style S1 fill:#fef2f2,stroke:#dc2626
@@ -187,12 +187,13 @@ digraph ManualMemoryBugs {
 }
 ```
 
-### 1.3 示例代码：常见内存 Bug 安全演示与工程防护
+### 1.3 独立实操实验 1：常见内存 Bug 安全演示与工程防护
+
+下面的独立程序 `01_manual_bugs_demo.cpp` 展示了如何用“释放后立即置空 (`nullptr`)、索引边界检查、分配即初始化”来安全规避上述四大陷阱：
 
 ```cpp
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 
 void double_free_demo() {
     printf("=== Double Free Demo ===\n");
@@ -200,7 +201,7 @@ void double_free_demo() {
     *p = 42;
     printf("Value: %d\n", *p);
     free(p);
-    p = nullptr; // 防护：释放后立即置空，free(nullptr) 是标准保证安全的空操作
+    p = nullptr; // 释放后置空，free(nullptr) 安全
     // free(p); // 若未置空再次 free(p) 即为未定义行为: double free
     printf("[Double free avoided]\n\n");
 }
@@ -210,30 +211,57 @@ void use_after_free_demo() {
     int* p = (int*)malloc(sizeof(int));
     *p = 100;
     free(p);
-    p = nullptr; // 防护：避免留下悬空指针
-    // printf("%d\n", *p); // 若释放后继续解引用即为未定义行为: use after free
+    p = nullptr; // 释放后置空，避免悬空指针
+    // printf("%d\n", *p); // 若解引用已释放内存即为未定义行为: use after free
     printf("[Use after free avoided]\n\n");
 }
 
 void buffer_overflow_demo() {
     printf("=== Buffer Overflow Demo ===\n");
     int arr[5] = {1, 2, 3, 4, 5};
-    // arr[10] = 999; // 越界写入属于未定义行为: buffer overflow
-    for (int i = 0; i < 5; i++) {
-        printf("arr[%d] = %d\n", i, arr[i]);
-    }
-    printf("[Buffer overflow avoided - only accessing valid indices]\n\n");
+    // arr[10] = 999; // 越界写属于未定义行为: buffer overflow
+    for (int i = 0; i < 5; i++) printf("arr[%d] = %d\n", i, arr[i]);
+    printf("[Buffer overflow avoided]\n\n");
 }
 
 void uninitialized_read_demo() {
     printf("=== Uninitialized Read Demo ===\n");
     int* p = (int*)malloc(sizeof(int));
-    // printf("%d\n", *p); // 读取未赋值堆内存属于未定义行为: uninitialized read
-    *p = 0; // 先初始化再使用（或使用 calloc）
+    // printf("%d\n", *p); // 未初始化即读属于未定义行为
+    *p = 0; // 先初始化再读取
     printf("Initialized value: %d\n", *p);
     free(p);
-    printf("\n");
 }
+
+int main() {
+    double_free_demo();
+    use_after_free_demo();
+    buffer_overflow_demo();
+    uninitialized_read_demo();
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 01_manual_bugs_demo.cpp -o 01_manual_bugs_demo && ./01_manual_bugs_demo`，实测输出：
+
+```text
+=== Double Free Demo ===
+Value: 42
+[Double free avoided]
+
+=== Use After Free Demo ===
+[Use after free avoided]
+
+=== Buffer Overflow Demo ===
+arr[0] = 1
+arr[1] = 2
+arr[2] = 3
+arr[3] = 4
+arr[4] = 5
+[Buffer overflow avoided]
+
+=== Uninitialized Read Demo ===
+Initialized value: 0
 ```
 
 ---
@@ -465,10 +493,100 @@ digraph AllocatorComparison {
 
 **核心思想**：为每个对象附带引用计数器 `ref_count`，当计数降为 0 时立刻回收，并级联递减其子对象的计数。
 
-#### 关键细节 1：指针赋值 `p = B` 时的顺序铁律
+#### 关键细节 1：指针赋值 `p = B` 时的顺序铁律与循环引用死锁
 
 当指针 `p` 原本指着 `A`，现在改指 `B` 时，**必须先给 `B` 加 1，再给 `A` 减 1**！
 原因：若 `p` 本来就指向 `X`（且 `X.rc == 1`），执行自赋值 `p = p` 时，如果“先减后加”，`X.rc` 会瞬时跌到 0 并被当场 `free()`，下一行 `add_ref(X)` 就成了致命的 **Use-After-Free**！
+
+> **独立实操实验 2（`02_rc_assign_and_cycle_demo.cpp`）**：同时验证自赋值 `p = p` 的“先加后减”安全性，以及纯引用计数在 `A -> B -> C -> A` 循环引用下的内存泄漏困境：
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+
+struct RCNode {
+    int value;
+    int ref_count;
+    RCNode* next;
+};
+
+RCNode* rc_create(int value) {
+    RCNode* n = (RCNode*)malloc(sizeof(RCNode));
+    n->value = value;
+    n->ref_count = 1;
+    n->next = nullptr;
+    return n;
+}
+
+void rc_add_ref(RCNode* n) {
+    if (n) n->ref_count++;
+}
+
+void rc_release(RCNode* n) {
+    if (!n) return;
+    n->ref_count--;
+    if (n->ref_count == 0) {
+        printf("  [FREE] node(%d) rc reached 0 -> freed immediately!\n", n->value);
+        if (n->next) rc_release(n->next);
+        free(n);
+    } else {
+        printf("  node(%d) rc decremented -> %d\n", n->value, n->ref_count);
+    }
+}
+
+void rc_assign(RCNode*& slot, RCNode* new_target) {
+    // 铁律：必须先 AddRef 新目标，再 Release 旧目标，防止 p = p 自赋值时提前释放！
+    rc_add_ref(new_target);
+    rc_release(slot);
+    slot = new_target;
+}
+
+int main() {
+    printf("=== 1. Safe Self-Assignment (Add-First, Release-Second) ===\n");
+    RCNode* p = rc_create(10);
+    RCNode* q = rc_create(20);
+    rc_assign(p, p); // p.rc: 1 -> 2 -> 1，毫发无损
+    printf("  After p = p: node(%d) rc = %d (safe!)\n", p->value, p->ref_count);
+    rc_assign(p, q); // q.rc=2，原 node(10) 归零立刻释放
+    rc_release(p);
+    rc_release(q);   // node(20) 归零释放
+
+    printf("\n=== 2. Cycle Reference Leak (A -> B -> C -> A) ===\n");
+    RCNode* a = rc_create(1);
+    RCNode* b = rc_create(2);
+    RCNode* c = rc_create(3);
+    a->next = b; rc_add_ref(b);
+    b->next = c; rc_add_ref(c);
+    c->next = a; rc_add_ref(a);
+
+    // 丢弃所有外部栈引用
+    rc_release(a);
+    rc_release(b);
+    rc_release(c);
+    printf("Result: Pure RC cannot free cycle A->B->C->A (all stuck at rc=1)!\n");
+
+    c->next = nullptr; // 清理实验内存
+    free(a); free(b); free(c);
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 02_rc_assign_and_cycle_demo.cpp -o 02_rc_assign_and_cycle_demo && ./02_rc_assign_and_cycle_demo`，实测输出：
+
+```text
+=== 1. Safe Self-Assignment (Add-First, Release-Second) ===
+  node(10) rc decremented -> 1
+  After p = p: node(10) rc = 1 (safe!)
+  [FREE] node(10) rc reached 0 -> freed immediately!
+  node(20) rc decremented -> 1
+  [FREE] node(20) rc reached 0 -> freed immediately!
+
+=== 2. Cycle Reference Leak (A -> B -> C -> A) ===
+  node(1) rc decremented -> 1
+  node(2) rc decremented -> 1
+  node(3) rc decremented -> 1
+Result: Pure RC cannot free cycle A->B->C->A (all stuck at rc=1)!
+```
 
 #### 关键细节 2：多核并发下的性能噩梦与三大加速术
 
@@ -522,6 +640,99 @@ digraph BaconRajanTrialDeletion {
     W1 -> W2 [style=invis];
   }
 }
+```
+
+> **独立实操实验 3（`03_bacon_rajan_trial_deletion.cpp`）**：对比完全孤立的死环 `10 <-> 20` 与仍有外部引用保活的环 `30 <-> 40`，验证试探删除如何精准拆毁死环而不误伤活环：
+
+```cpp
+#include <cstdio>
+#include <vector>
+
+enum TrialColor { TC_BLACK, TC_GRAY, TC_WHITE, TC_PURPLE };
+
+struct TrialNode {
+    int id;
+    int rc;
+    TrialColor color;
+    bool buffered;
+    bool freed;
+    std::vector<TrialNode*> children;
+};
+
+void trial_mark_gray(TrialNode* s) {
+    if (s->color != TC_GRAY) {
+        s->color = TC_GRAY;
+        for (TrialNode* t : s->children) {
+            t->rc--; // 试探性扣除环内内部引用
+            trial_mark_gray(t);
+        }
+    }
+}
+
+void trial_scan_black(TrialNode* s) {
+    s->color = TC_BLACK;
+    for (TrialNode* t : s->children) {
+        t->rc++; // 存在外部引用，恢复计数
+        if (t->color != TC_BLACK) trial_scan_black(t);
+    }
+}
+
+void trial_scan(TrialNode* s) {
+    if (s->color == TC_GRAY) {
+        if (s->rc > 0) {
+            trial_scan_black(s); // 仍有外部真引用，整团子图保活
+        } else {
+            s->color = TC_WHITE; // 彻底孤立的纯环垃圾
+            for (TrialNode* t : s->children) trial_scan(t);
+        }
+    }
+}
+
+void trial_collect_white(TrialNode* s) {
+    if (s->color == TC_WHITE && !s->buffered) {
+        s->color = TC_BLACK;
+        for (TrialNode* t : s->children) trial_collect_white(t);
+        printf("  [TrialDeletion FREE] Cyclic node(%d) reclaimed!\n", s->id);
+        s->freed = true;
+    }
+}
+
+int main() {
+    // 死环 Cycle1(10->20->10)：外部根已断开，只剩环内互指 (rc=1)
+    TrialNode n10{10, 0, TC_PURPLE, true, false, {}};
+    TrialNode n20{20, 0, TC_BLACK, false, false, {}};
+    n10.children.push_back(&n20); n20.rc++;
+    n20.children.push_back(&n10); n10.rc++;
+
+    // 活环 Cycle2(30->40->30)：n30 额外还被外部真根持有 (rc=2)
+    TrialNode n30{30, 1, TC_PURPLE, true, false, {}};
+    TrialNode n40{40, 0, TC_BLACK, false, false, {}};
+    n30.children.push_back(&n40); n40.rc++;
+    n40.children.push_back(&n30); n30.rc++;
+
+    std::vector<TrialNode*> purple_roots = {&n10, &n30};
+    for (TrialNode* s : purple_roots) trial_mark_gray(s);
+    for (TrialNode* s : purple_roots) trial_scan(s);
+    for (TrialNode* s : purple_roots) {
+        s->buffered = false;
+        trial_collect_white(s);
+    }
+
+    printf("Dead cycle:  n10.freed=%s, n20.freed=%s\n",
+           n10.freed ? "true" : "false", n20.freed ? "true" : "false");
+    printf("Live cycle:  n30.freed=%s (rc=%d preserved!)\n",
+           n30.freed ? "true" : "false", n30.rc);
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 03_bacon_rajan_trial_deletion.cpp -o 03_bacon_rajan_trial_deletion && ./03_bacon_rajan_trial_deletion`，实测输出：
+
+```text
+  [TrialDeletion FREE] Cyclic node(20) reclaimed!
+  [TrialDeletion FREE] Cyclic node(10) reclaimed!
+Dead cycle:  n10.freed=true, n20.freed=true
+Live cycle:  n30.freed=false (rc=2 preserved!)
 ```
 
 ---
@@ -597,6 +808,95 @@ digraph Lisp2MarkCompact {
 }
 ```
 
+> **独立实操实验 4（`04_mark_sweep_bitmap_demo.cpp`）**：使用**显式 `mark_stack` 迭代扫描**（避免超深链表递归爆栈）与**独立 Mark Bitmap 位图**（不脏化对象头 Cache Line），回收不可达的闭环孤岛 `D <-> E`：
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+struct GCObject {
+    int id;
+    int value;
+    std::vector<GCObject*> children;
+};
+
+int main() {
+    std::vector<GCObject*> heap;
+    auto gc_alloc = [&](int val) -> GCObject* {
+        GCObject* obj = new GCObject{(int)heap.size(), val, {}};
+        heap.push_back(obj);
+        return obj;
+    };
+
+    GCObject* a = gc_alloc(1);
+    GCObject* b = gc_alloc(2);
+    GCObject* c = gc_alloc(3);
+    GCObject* d = gc_alloc(4);
+    GCObject* e = gc_alloc(5);
+
+    a->children.push_back(b);
+    b->children.push_back(c);
+    d->children.push_back(e);
+    e->children.push_back(d); // 不可达循环孤岛 D <-> E
+
+    std::vector<GCObject*> roots = {a};
+    uint32_t mark_bitmap = 0; // 独立 Mark Bitmap，避免脏化对象 Cache Line
+
+    // 使用显式 Mark Stack（灰色 Worklist）迭代标记，防止超深链表递归爆栈
+    std::vector<GCObject*> mark_stack;
+    for (GCObject* r : roots) {
+        if (!(mark_bitmap & (1u << r->id))) {
+            mark_bitmap |= (1u << r->id);
+            mark_stack.push_back(r); // 染灰入栈
+            printf("  Mark GRAY : obj(%d) val=%d\n", r->id, r->value);
+        }
+    }
+
+    while (!mark_stack.empty()) {
+        GCObject* cur = mark_stack.back();
+        mark_stack.pop_back();
+        for (GCObject* child : cur->children) {
+            if (!(mark_bitmap & (1u << child->id))) {
+                mark_bitmap |= (1u << child->id);
+                mark_stack.push_back(child);
+                printf("  Mark GRAY : obj(%d) val=%d\n", child->id, child->value);
+            }
+        }
+        printf("  Mark BLACK: obj(%d) val=%d\n", cur->id, cur->value);
+    }
+
+    printf("Final Mark Bitmap: 0x%x (bits 0..2 alive)\n", mark_bitmap);
+    for (GCObject* obj : heap) {
+        if (!(mark_bitmap & (1u << obj->id))) {
+            printf("  Sweep FREE: obj(%d) val=%d [unreachable]\n", obj->id, obj->value);
+        } else {
+            printf("  Keep ALIVE: obj(%d) val=%d\n", obj->id, obj->value);
+        }
+        delete obj;
+    }
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 04_mark_sweep_bitmap_demo.cpp -o 04_mark_sweep_bitmap_demo && ./04_mark_sweep_bitmap_demo`，实测输出：
+
+```text
+  Mark GRAY : obj(0) val=1
+  Mark GRAY : obj(1) val=2
+  Mark BLACK: obj(0) val=1
+  Mark GRAY : obj(2) val=3
+  Mark BLACK: obj(1) val=2
+  Mark BLACK: obj(2) val=3
+Final Mark Bitmap: 0x7 (bits 0..2 alive)
+  Keep ALIVE: obj(0) val=1
+  Keep ALIVE: obj(1) val=2
+  Keep ALIVE: obj(2) val=3
+  Sweep FREE: obj(3) val=4 [unreachable]
+  Sweep FREE: obj(4) val=5 [unreachable]
+```
+
 ### 4.3 两大流派全面对比表
 
 | 维度 | 引用计数（Reference Counting） | 标记-清除 / 整理（Mark-Sweep / Compact） |
@@ -649,6 +949,55 @@ digraph ConservativeVsPrecise {
     CS64 -> CM [label="误判极少"];
   }
 }
+```
+
+> **独立实操实验 5（`05_conservative_gc_demo.cpp`）**：模拟保守式 GC 在无类型元数据下扫描栈帧上的二进制机器字，检验地址范围与分配位图启发式判定：
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+
+#define SIM_HEAP_BASE 0x10000000UL
+#define SIM_HEAP_SIZE 0x1000UL
+
+int sim_heap_allocated[SIM_HEAP_SIZE / sizeof(int)];
+
+bool looks_like_pointer(uintptr_t value) {
+    if (value < SIM_HEAP_BASE || value >= SIM_HEAP_BASE + SIM_HEAP_SIZE) return false;
+    int word_offset = (int)((value - SIM_HEAP_BASE) / sizeof(int));
+    return sim_heap_allocated[word_offset] != 0;
+}
+
+int main() {
+    sim_heap_allocated[0] = 1; // 模拟堆对象 1 @ 0x10000000
+    sim_heap_allocated[4] = 1; // 模拟堆对象 2 @ 0x10000010
+
+    uintptr_t stack_words[] = {
+        0x10000000UL, // 真实堆指针
+        42UL,         // 普通整数
+        0x10000010UL, // 真实堆指针 (或恰好撞脸的32位整数)
+        0xDEADBEEFUL, // 超出堆范围的值
+        0x10001064UL, // 越过堆上界
+    };
+
+    for (uintptr_t w : stack_words) {
+        printf("Word 0x%08lx -> %s\n", (unsigned long)w,
+               looks_like_pointer(w)
+                   ? "POSSIBLE POINTER (conservatively pin)"
+                   : "NOT a pointer (ignore)");
+    }
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 05_conservative_gc_demo.cpp -o 05_conservative_gc_demo && ./05_conservative_gc_demo`，实测输出：
+
+```text
+Word 0x10000000 -> POSSIBLE POINTER (conservatively pin)
+Word 0x0000002a -> NOT a pointer (ignore)
+Word 0x10000010 -> POSSIBLE POINTER (conservatively pin)
+Word 0xdeadbeef -> NOT a pointer (ignore)
+Word 0x10001064 -> NOT a pointer (ignore)
 ```
 
 ---
@@ -739,6 +1088,66 @@ digraph WriteBarrierVariants {
 }
 ```
 
+> **独立实操实验 6（`06_concurrent_write_barrier_demo.cpp`）**：对比关闭与开启 Dijkstra 插入写屏障时，并发改图场景下活对象 `C` 是如何被“漏标误杀”或“成功保活”的：
+
+```cpp
+#include <cstdio>
+#include <vector>
+
+enum Color { WHITE, GRAY, BLACK };
+
+struct ConcObj {
+    const char* name;
+    Color color;
+    ConcObj* child;
+};
+
+void run_case(bool enable_write_barrier) {
+    ConcObj C{"C", WHITE, nullptr};
+    ConcObj B{"B", GRAY, &C};
+    ConcObj A{"A", BLACK, &B}; // A 已扫描完毕变黑
+
+    // Mutator 并发改图：1) 把白对象 C 挂到黑对象 A 下；2) 切断 B -> C
+    A.child = &C;
+    if (enable_write_barrier) {
+        // Dijkstra 插入写屏障：发现黑色 A 指向白色 C，立即将 C 染灰！
+        if (A.color == BLACK && C.color == WHITE) C.color = GRAY;
+    }
+    B.child = nullptr;
+
+    std::vector<ConcObj*> worklist = {&B};
+    if (C.color == GRAY) worklist.push_back(&C);
+
+    while (!worklist.empty()) {
+        ConcObj* cur = worklist.back();
+        worklist.pop_back();
+        if (cur->child && cur->child->color == WHITE) {
+            cur->child->color = GRAY;
+            worklist.push_back(cur->child);
+        }
+        cur->color = BLACK;
+    }
+
+    printf("WriteBarrier=%s -> C.color=%s (%s)\n",
+           enable_write_barrier ? "ON " : "OFF",
+           C.color == WHITE ? "WHITE" : "BLACK",
+           C.color == WHITE ? "DISASTER: Live C wrongly freed!" : "SAFE: C survived!");
+}
+
+int main() {
+    run_case(false);
+    run_case(true);
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 06_concurrent_write_barrier_demo.cpp -o 06_concurrent_write_barrier_demo && ./06_concurrent_write_barrier_demo`，实测输出：
+
+```text
+WriteBarrier=OFF -> C.color=WHITE (DISASTER: Live C wrongly freed!)
+WriteBarrier=ON  -> C.color=BLACK (SAFE: C survived!)
+```
+
 ---
 
 ### 5.3 复制式收集器与 Cheney 广度优先无栈算法
@@ -791,6 +1200,74 @@ digraph CheneyAlgorithm {
 
 > **进阶冷知识：BFS 复制 vs 近似 DFS 缓存局部性（Moon 算法）**
 > Cheney 纯 BFS 复制有个小缺点：按“广度层序”排列对象时，父亲和它自己的亲儿子往往被同一层的其他兄弟隔得很远，导致平时遍历树结构时跨越多个 Cache Line。后来 Moon 提出了**近似深度优先复制（Approximate DFS）**：每次顺手优先把当前刚扫完的父对象第一个子对象紧挨着放在同一页/同一缓存行里，能把程序后续访问的 **Cache 命中率再拔高 10%~20%**！
+
+> **独立实操实验 7（`07_cheney_copying_demo.cpp`）**：完整实现无额外递归栈的 Cheney 双指针（`scan`/`free`）复制压缩收集器，并完成 `forwarded_idx` 转发指针与新空间子引用的就地更新：
+
+```cpp
+#include <cstdio>
+#include <vector>
+
+struct CheneyObj {
+    int val;
+    int num_refs;
+    int refs[2];
+    int forwarded_idx; // -1 表示未搬迁；>=0 表示已搬到 To-Space 的新索引
+};
+
+int main() {
+    // From-Space 共有 6 个对象：存活链 root -> [0] -> [2] -> [5]；[1],[3],[4] 为不可达垃圾
+    std::vector<CheneyObj> from_space = {
+        {100, 1, {2, -1}, -1},  // 0: 存活 (根直接指着)
+        {999, 0, {-1, -1}, -1}, // 1: 垃圾
+        {200, 1, {5, -1}, -1},  // 2: 存活 (被 0 指)
+        {888, 1, {4, -1}, -1},  // 3: 垃圾
+        {777, 1, {3, -1}, -1},  // 4: 垃圾环
+        {300, 0, {-1, -1}, -1}  // 5: 存活 (被 2 指)
+    };
+    std::vector<CheneyObj> to_space;
+    to_space.reserve(from_space.size());
+
+    auto copy_object = [&](int old_idx) -> int {
+        if (old_idx < 0) return -1;
+        if (from_space[old_idx].forwarded_idx >= 0) {
+            return from_space[old_idx].forwarded_idx; // 已搬过，直接读转发指针
+        }
+        int new_idx = (int)to_space.size();
+        to_space.push_back(from_space[old_idx]);
+        from_space[old_idx].forwarded_idx = new_idx; // 原地贴转发告示
+        return new_idx;
+    };
+
+    int root_idx = copy_object(0); // 复制根直接指向的对象
+    size_t scan = 0;               // Cheney 双指针：scan 追赶 to_space.size() (free)
+    while (scan < to_space.size()) {
+        CheneyObj& cur = to_space[scan];
+        for (int i = 0; i < cur.num_refs; i++) {
+            cur.refs[i] = copy_object(cur.refs[i]); // 搬移子对象并更新指针
+        }
+        scan++;
+    }
+
+    printf("Root moved from From[0] -> To[%d]\n", root_idx);
+    printf("To-Space compacted live objects (used %zu/%zu):\n",
+           to_space.size(), from_space.size());
+    for (size_t i = 0; i < to_space.size(); i++) {
+        printf("  To[%zu]: val=%d, child_new_idx=%d\n",
+               i, to_space[i].val, to_space[i].refs[0]);
+    }
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 07_cheney_copying_demo.cpp -o 07_cheney_copying_demo && ./07_cheney_copying_demo`，实测输出：
+
+```text
+Root moved from From[0] -> To[0]
+To-Space compacted live objects (used 3/6):
+  To[0]: val=100, child_new_idx=1
+  To[1]: val=200, child_new_idx=2
+  To[2]: val=300, child_new_idx=-1
+```
 
 ---
 
@@ -863,6 +1340,73 @@ digraph GenerationalHeapDetail {
   Old2 -> CT [style=dashed, label="写屏障标脏"];
   CT -> S1 [style=dashed, label="作为额外 Roots 保护"];
 }
+```
+
+> **独立实操实验 8（`08_generational_card_table_demo.cpp`）**：模拟老年代写入跨代指针后通过条件写屏障标脏 `card[1]`，使 Minor GC 直接跳过干净的 `card[0]` 并精准保住仅被老对象引用的 `young_gen[2]`：
+
+```cpp
+#include <cstdio>
+
+struct OldObj {
+    int id;
+    int young_ref_idx; // -1 表示未引用年轻代
+};
+
+struct YoungObj {
+    int val;
+    bool alive;
+};
+
+int main() {
+    OldObj old_gen[4] = {{0, -1}, {1, -1}, {2, -1}, {3, -1}};
+    bool card_table[2] = {false, false}; // 2 张卡页，每张卡覆盖 2 个老对象
+
+    // 年轻代：[0] 被栈根引用；[1] 垃圾；[2] 仅被老年代 old_gen[3] 引用
+    YoungObj young_gen[3] = {{100, false}, {200, false}, {300, false}};
+    int stack_root_young = 0;
+
+    // 模拟老对象写入跨代指针：old_gen[3].young_ref = 2
+    int old_idx = 3;
+    old_gen[old_idx].young_ref_idx = 2;
+    int card_idx = old_idx / 2;
+    if (!card_table[card_idx]) card_table[card_idx] = true; // 条件写屏障标脏
+
+    printf("Card Table: card[0]=%s, card[1]=%s\n",
+           card_table[0] ? "DIRTY" : "clean",
+           card_table[1] ? "DIRTY" : "clean");
+
+    // Minor GC：扫描栈根 + 仅扫描标脏卡页内的老对象
+    young_gen[stack_root_young].alive = true;
+    for (int c = 0; c < 2; c++) {
+        if (!card_table[c]) {
+            printf("Minor GC skipped clean card[%d] (saved scanning old_gen[%d..%d]!)\n",
+                   c, c * 2, c * 2 + 1);
+            continue;
+        }
+        printf("Minor GC scanning dirty card[%d]...\n", c);
+        for (int i = c * 2; i < c * 2 + 2; i++) {
+            int y = old_gen[i].young_ref_idx;
+            if (y >= 0) young_gen[y].alive = true;
+        }
+    }
+
+    for (int i = 0; i < 3; i++) {
+        printf("young_gen[%d] (val=%d): %s\n", i, young_gen[i].val,
+               young_gen[i].alive ? "SURVIVED" : "COLLECTED");
+    }
+    return 0;
+}
+```
+
+编译运行：`g++ -std=c++17 -O2 -Wall -Wextra 08_generational_card_table_demo.cpp -o 08_generational_card_table_demo && ./08_generational_card_table_demo`，实测输出：
+
+```text
+Card Table: card[0]=clean, card[1]=DIRTY
+Minor GC skipped clean card[0] (saved scanning old_gen[0..1]!)
+Minor GC scanning dirty card[1]...
+young_gen[0] (val=100): SURVIVED
+young_gen[1] (val=200): COLLECTED
+young_gen[2] (val=300): SURVIVED
 ```
 
 ---
@@ -1021,549 +1565,20 @@ flowchart TD
 
 ---
 
-## 九、完整 C++17 九合一核心引擎实验源码与实测输出
-
-我们将本文最硬核的 **9 大算法与工程机制**（安全防护、RC 自赋值、RC 循环泄漏、**Bacon-Rajan 三色试探消环**、**Mark Bitmap 位图标记-清除**、保守式指针探测、**Cheney 无栈双指针广度优先复制**、**并发三色漏标 vs Dijkstra 写屏障挽救**、**分代 GC 与卡表写屏障**）整合成一份零依赖、可直接运行的完整 C++17 实验源码（`memory_management_lab.cpp`）：
-
-```cpp
-#include <algorithm>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <vector>
-
-// ============================================================================
-// 实验 1：常见手动内存管理 Bug 的安全演示
-// ============================================================================
-void demo_memory_bugs() {
-    printf("=== [Demo 1] Common Manual Memory Bugs (Safe Simulation) ===\n");
-
-    int* p1 = (int*)malloc(sizeof(int));
-    *p1 = 42;
-    printf("Double Free demo: value = %d\n", *p1);
-    free(p1);
-    p1 = nullptr; // 释放后置空，避免重复释放
-
-    int* p2 = (int*)malloc(sizeof(int));
-    *p2 = 100;
-    free(p2);
-    p2 = nullptr; // 避免悬空指针解引用 (Use After Free)
-    printf("Use After Free avoided safely.\n");
-
-    int arr[5] = {1, 2, 3, 4, 5};
-    printf("Buffer Overflow avoided: arr[0..4] =");
-    for (int i = 0; i < 5; i++) printf(" %d", arr[i]);
-    printf("\n");
-
-    int* p3 = (int*)malloc(sizeof(int));
-    *p3 = 0; // 先初始化再读取 (Uninitialized Read)
-    printf("Uninitialized Read avoided: initialized value = %d\n\n", *p3);
-    free(p3);
-}
-
-// ============================================================================
-// 实验 2：引用计数基础 + 自赋值“先加后减”铁律
-// ============================================================================
-struct RefCountedObject {
-    int value;
-    int ref_count;
-};
-
-RefCountedObject* rc_create(int value) {
-    RefCountedObject* obj = (RefCountedObject*)malloc(sizeof(RefCountedObject));
-    obj->value = value;
-    obj->ref_count = 1;
-    printf("  Created obj(%d), rc = 1\n", value);
-    return obj;
-}
-
-void rc_add_ref(RefCountedObject* obj) {
-    if (obj) obj->ref_count++;
-}
-
-void rc_release(RefCountedObject* obj) {
-    if (obj) {
-        obj->ref_count--;
-        if (obj->ref_count == 0) {
-            printf("    [FREE] obj(%d) rc reached 0 -> freed immediately!\n", obj->value);
-            free(obj);
-        }
-    }
-}
-
-void rc_assign(RefCountedObject*& slot, RefCountedObject* new_target) {
-    // 铁律：必须先 AddRef 新目标，再 Release 旧目标，防止 slot == new_target 且 rc==1 时 UAF!
-    rc_add_ref(new_target);
-    rc_release(slot);
-    slot = new_target;
-}
-
-void demo_reference_counting() {
-    printf("=== [Demo 2] Reference Counting & Safe Self-Assignment ===\n");
-    RefCountedObject* p = rc_create(10);
-    RefCountedObject* q = rc_create(20);
-    rc_assign(p, p); // 自赋值测试：先加(1->2)再减(2->1)，毫发无损!
-    printf("  After self-assign p = p: obj(%d) rc = %d (safe!)\n", p->value, p->ref_count);
-    rc_assign(p, q); // p 改指 q：q->rc=2, p 原先的 obj(10) 归零立刻释放
-    printf("  After p = q: obj(%d) rc = %d\n", q->value, q->ref_count);
-    rc_release(p);
-    rc_release(q); // q 归零释放
-    printf("\n");
-}
-
-// ============================================================================
-// 实验 3：引用计数的致命缺陷——循环引用导致泄漏
-// ============================================================================
-struct CycleNode {
-    int value;
-    int ref_count;
-    CycleNode* next;
-};
-
-CycleNode* cn_create(int value) {
-    CycleNode* n = (CycleNode*)malloc(sizeof(CycleNode));
-    n->value = value;
-    n->ref_count = 1;
-    n->next = nullptr;
-    return n;
-}
-
-void cn_release(CycleNode* n) {
-    if (!n) return;
-    n->ref_count--;
-    if (n->ref_count == 0) {
-        if (n->next) cn_release(n->next);
-        free(n);
-    } else {
-        printf("  Node %d stuck at rc = %d (LEAKED!)\n", n->value, n->ref_count);
-    }
-}
-
-void demo_cycle_problem() {
-    printf("=== [Demo 3] Cycle Problem in Reference Counting ===\n");
-    CycleNode* a = cn_create(1);
-    CycleNode* b = cn_create(2);
-    CycleNode* c = cn_create(3);
-
-    a->next = b; b->ref_count++;
-    b->next = c; c->ref_count++;
-    c->next = a; a->ref_count++;
-
-    cn_release(a);
-    cn_release(b);
-    cn_release(c);
-    printf("Result: Pure RC cannot free cycle A->B->C->A!\n\n");
-
-    c->next = nullptr;
-    free(a); free(b); free(c);
-}
-
-// ============================================================================
-// 实验 4：Bacon-Rajan 试探删除算法（Trial Deletion：让引用计数也能回收环！）
-// ============================================================================
-enum TrialColor { TC_BLACK, TC_GRAY, TC_WHITE, TC_PURPLE };
-
-struct TrialNode {
-    int id;
-    int rc;
-    TrialColor color;
-    bool buffered;
-    bool freed;
-    std::vector<TrialNode*> children;
-};
-
-std::vector<TrialNode*> trial_roots; // 紫色候选根队列
-
-void trial_mark_gray(TrialNode* s) {
-    if (s->color != TC_GRAY) {
-        s->color = TC_GRAY;
-        for (TrialNode* t : s->children) {
-            t->rc--; // 试探性扣除环内内部引用
-            trial_mark_gray(t);
-        }
-    }
-}
-
-void trial_scan_black(TrialNode* s) {
-    s->color = TC_BLACK;
-    for (TrialNode* t : s->children) {
-        t->rc++; // 发现外部真活着，恢复刚才扣除的计数
-        if (t->color != TC_BLACK) trial_scan_black(t);
-    }
-}
-
-void trial_scan(TrialNode* s) {
-    if (s->color == TC_GRAY) {
-        if (s->rc > 0) {
-            // 扣除内部边后计数仍 > 0，说明外部仍有真指针指着它，整个子图都活着！
-            trial_scan_black(s);
-        } else {
-            s->color = TC_WHITE; // 彻底孤立的纯环垃圾！
-            for (TrialNode* t : s->children) trial_scan(t);
-        }
-    }
-}
-
-void trial_collect_white(TrialNode* s) {
-    if (s->color == TC_WHITE && !s->buffered) {
-        s->color = TC_BLACK;
-        for (TrialNode* t : s->children) trial_collect_white(t);
-        printf("  [TrialDeletion FREE] Cyclic node(%d) reclaimed!\n", s->id);
-        s->freed = true;
-    }
-}
-
-void demo_trial_deletion() {
-    printf("=== [Demo 4] Bacon-Rajan Trial Deletion (Cycle Collection in RC) ===\n");
-    // Cycle1(10->20->10)：外部引用全部断开，只剩彼此互相引用 (rc=1)
-    TrialNode n10{10, 0, TC_PURPLE, true, false, {}};
-    TrialNode n20{20, 0, TC_BLACK, false, false, {}};
-    n10.children.push_back(&n20); n20.rc++; // n20.rc = 1 (仅来自 n10)
-    n20.children.push_back(&n10); n10.rc++; // n10.rc = 1 (仅来自 n20，外部栈根已断开)
-
-    // Cycle2(30->40->30)：n30 额外还被外部真实根引用着 (外部 +1，来自 n40 +1 => rc=2)
-    TrialNode n30{30, 1, TC_PURPLE, true, false, {}};
-    TrialNode n40{40, 0, TC_BLACK, false, false, {}};
-    n30.children.push_back(&n40); n40.rc++; // n40.rc = 1 (仅来自 n30)
-    n40.children.push_back(&n30); n30.rc++; // n30.rc = 2 (1 外部 + 1 环内)
-
-    trial_roots = {&n10, &n30};
-    for (TrialNode* s : trial_roots) trial_mark_gray(s);
-    for (TrialNode* s : trial_roots) trial_scan(s);
-    for (TrialNode* s : trial_roots) {
-        s->buffered = false;
-        trial_collect_white(s);
-    }
-    printf("Status: n10.freed=%s, n20.freed=%s (dead cycle); n30.freed=%s (rc=%d, live cycle preserved!)\n\n",
-           n10.freed ? "true" : "false", n20.freed ? "true" : "false",
-           n30.freed ? "true" : "false", n30.rc);
-}
-
-// ============================================================================
-// 实验 5：三色标记-清除 + 独立标记位图（Mark Bitmap）
-// ============================================================================
-enum Color { WHITE, GRAY, BLACK };
-
-struct GCObject {
-    int id;
-    int value;
-    int num_children;
-    GCObject* children[4];
-    bool alive;
-};
-
-static const int MAX_OBJECTS = 16;
-GCObject* ms_heap[MAX_OBJECTS];
-uint32_t mark_bitmap = 0; // 用独立 bitset 代替对象头标记位，避免污染对象 Cache Line!
-int ms_heap_size = 0;
-GCObject* ms_roots[4];
-int ms_num_roots = 0;
-
-GCObject* ms_alloc(int value) {
-    int id = ms_heap_size;
-    GCObject* obj = (GCObject*)malloc(sizeof(GCObject));
-    obj->id = id;
-    obj->value = value;
-    obj->num_children = 0;
-    obj->alive = true;
-    memset(obj->children, 0, sizeof(obj->children));
-    ms_heap[ms_heap_size++] = obj;
-    return obj;
-}
-
-void ms_mark(GCObject* obj) {
-    if (!obj || (mark_bitmap & (1u << obj->id))) return;
-    mark_bitmap |= (1u << obj->id); // 在独立位图中置位
-    printf("  Mark Bitmap bit[%d] = 1 (obj val=%d)\n", obj->id, obj->value);
-    for (int i = 0; i < obj->num_children; i++) ms_mark(obj->children[i]);
-}
-
-void demo_mark_sweep() {
-    printf("=== [Demo 5] Tri-Color Mark-Sweep with Mark Bitmap ===\n");
-    mark_bitmap = 0;
-    ms_heap_size = 0;
-    GCObject* a = ms_alloc(1);
-    GCObject* b = ms_alloc(2);
-    GCObject* c = ms_alloc(3);
-    GCObject* d = ms_alloc(4);
-    GCObject* e = ms_alloc(5);
-    a->children[a->num_children++] = b;
-    b->children[b->num_children++] = c;
-    d->children[d->num_children++] = e;
-    e->children[e->num_children++] = d;
-
-    ms_roots[0] = a;
-    ms_num_roots = 1;
-    for (int i = 0; i < ms_num_roots; i++) ms_mark(ms_roots[i]);
-    printf("  Final Mark Bitmap: 0x%x (bits 0,1,2 set; 3,4 clear)\n", mark_bitmap);
-    for (int i = 0; i < ms_heap_size; i++) {
-        if (!(mark_bitmap & (1u << i))) {
-            printf("  Sweep FREE: obj(%d) val=%d\n", i, ms_heap[i]->value);
-        }
-        free(ms_heap[i]);
-    }
-    printf("\n");
-}
-
-// ============================================================================
-// 实验 6：保守式 GC 指针检测
-// ============================================================================
-#define SIM_HEAP_BASE 0x10000000UL
-#define SIM_HEAP_SIZE 0x1000UL
-int sim_heap_allocated[SIM_HEAP_SIZE / sizeof(int)];
-
-int looks_like_pointer(uintptr_t value) {
-    if (value < SIM_HEAP_BASE || value >= SIM_HEAP_BASE + SIM_HEAP_SIZE) return 0;
-    int word_offset = (int)((value - SIM_HEAP_BASE) / sizeof(int));
-    return sim_heap_allocated[word_offset];
-}
-
-void demo_conservative_gc() {
-    printf("=== [Demo 6] Conservative GC Pointer Detection ===\n");
-    sim_heap_allocated[0] = 1; // 0x10000000
-    sim_heap_allocated[4] = 1; // 0x10000010
-    uintptr_t words[] = {0x10000000UL, 42UL, 0x10000010UL, 0xDEADBEEFUL, 0x10001064UL};
-    for (uintptr_t w : words) {
-        printf("  Word 0x%08lx -> %s\n", (unsigned long)w,
-               looks_like_pointer(w) ? "POSSIBLE POINTER (pin)" : "NOT a pointer");
-    }
-    printf("\n");
-}
-
-// ============================================================================
-// 实验 7：Cheney 广度优先半空间复制收集器（无栈双指针 + Forwarding Pointer）
-// ============================================================================
-struct CheneyObj {
-    int val;
-    int num_refs;
-    int refs[2];        // 子对象在当前空间中的索引 (-1 表示空)
-    int forwarded_idx;  // -1 表示尚未搬迁；>=0 表示已搬到 To-Space 的新索引
-};
-
-void demo_cheney_copying() {
-    printf("=== [Demo 7] Cheney's BFS Semi-Space Copying Collector ===\n");
-    // From-Space 共有 6 个对象：存活图 root -> [0] -> [2] -> [5]；而 [1],[3],[4] 为不可达垃圾
-    std::vector<CheneyObj> from_space = {
-        {100, 1, {2, -1}, -1}, // 0: 存活 (根直接指着)
-        {999, 0, {-1, -1}, -1},// 1: 垃圾
-        {200, 1, {5, -1}, -1}, // 2: 存活 (被 0 指)
-        {888, 1, {4, -1}, -1}, // 3: 垃圾
-        {777, 1, {3, -1}, -1}, // 4: 垃圾环
-        {300, 0, {-1, -1}, -1} // 5: 存活 (被 2 指)
-    };
-    std::vector<CheneyObj> to_space;
-    to_space.reserve(from_space.size());
-
-    auto copy_object = [&](int old_idx) -> int {
-        if (old_idx < 0) return -1;
-        if (from_space[old_idx].forwarded_idx >= 0) {
-            return from_space[old_idx].forwarded_idx; // 已搬迁，直接读转发指针!
-        }
-        int new_idx = (int)to_space.size();
-        to_space.push_back(from_space[old_idx]);
-        from_space[old_idx].forwarded_idx = new_idx; // 贴上转发告示
-        return new_idx;
-    };
-
-    int root_idx = copy_object(0); // Step 1: 复制根直接引用的对象
-    size_t scan = 0;               // Cheney 双指针：scan 追赶 to_space.size() (free)
-    while (scan < to_space.size()) {
-        CheneyObj& cur = to_space[scan];
-        for (int i = 0; i < cur.num_refs; i++) {
-            cur.refs[i] = copy_object(cur.refs[i]); // 复制子对象并就地修好新指针!
-        }
-        scan++;
-    }
-
-    printf("  Root moved from From[0] -> To[%d]\n", root_idx);
-    printf("  To-Space compacted live objects (count=%zu, free tail=[%zu..5]):\n",
-           to_space.size(), to_space.size());
-    for (size_t i = 0; i < to_space.size(); i++) {
-        printf("    To[%zu]: val=%d, child_new_idx=%d\n",
-               i, to_space[i].val, to_space[i].refs[0]);
-    }
-    printf("\n");
-}
-
-// ============================================================================
-// 实验 8：并发三色标记漏标陷阱 vs Dijkstra 插入写屏障护航
-// ============================================================================
-struct ConcObj {
-    const char* name;
-    Color color;
-    ConcObj* child;
-};
-
-void demo_concurrent_write_barrier() {
-    printf("=== [Demo 8] Concurrent Tri-Color Lost Object & Write Barrier ===\n");
-    auto run_case = [](bool enable_write_barrier) {
-        ConcObj C{"C", WHITE, nullptr};
-        ConcObj B{"B", GRAY, &C};
-        ConcObj A{"A", BLACK, &B}; // A 已扫描完毕变黑
-
-        // Mutator 并发修改指针图：1) 把白对象 C 挂到黑对象 A 下；2) 切断 B -> C
-        A.child = &C;
-        if (enable_write_barrier) {
-            // Dijkstra 插入写屏障：发现黑色 A 指向白色 C，立即将 C 染灰!
-            if (A.color == BLACK && C.color == WHITE) {
-                C.color = GRAY;
-            }
-        }
-        B.child = nullptr;
-
-        // Collector 继续从 Worklist 扫描灰节点
-        std::vector<ConcObj*> worklist = {&B};
-        if (C.color == GRAY) worklist.push_back(&C);
-        while (!worklist.empty()) {
-            ConcObj* cur = worklist.back();
-            worklist.pop_back();
-            if (cur->child && cur->child->color == WHITE) {
-                cur->child->color = GRAY;
-                worklist.push_back(cur->child);
-            }
-            cur->color = BLACK;
-        }
-        printf("  WriteBarrier=%s -> C.color=%s (%s)\n",
-               enable_write_barrier ? "ON " : "OFF",
-               C.color == WHITE ? "WHITE" : "BLACK",
-               C.color == WHITE ? "DISASTER: Live C wrongly freed!" : "SAFE: C survived!");
-    };
-    run_case(false);
-    run_case(true);
-    printf("\n");
-}
-
-// ============================================================================
-// 实验 9：分代 GC + Card Table（卡表写屏障追踪跨代引用）
-// ============================================================================
-struct OldObj {
-    int id;
-    int young_ref_idx; // -1 表示未引用年轻代
-};
-struct YoungObj {
-    int val;
-    bool alive;
-};
-
-void demo_generational_card_table() {
-    printf("=== [Demo 9] Generational GC with Card Table Write Barrier ===\n");
-    OldObj old_gen[4] = {{0, -1}, {1, -1}, {2, -1}, {3, -1}};
-    bool card_table[2] = {false, false}; // 2 张卡页 (每卡管 2 个对象)
-
-    // 年轻代：[0] 仅被栈根引用；[1] 无人引用(垃圾)；[2] 仅被老年代 old_gen[3] 引用!
-    YoungObj young_gen[3] = {{100, false}, {200, false}, {300, false}};
-    int stack_root_young = 0;
-
-    // 模拟 Mutator 在老年代写入跨代指针：old_gen[3].young_ref = 2
-    int old_idx = 3;
-    old_gen[old_idx].young_ref_idx = 2;
-    int card_idx = old_idx / 2;
-    if (!card_table[card_idx]) card_table[card_idx] = true; // 条件写屏障标脏!
-
-    printf("  Card Table state: card[0]=%s, card[1]=%s\n",
-           card_table[0] ? "DIRTY" : "clean",
-           card_table[1] ? "DIRTY" : "clean");
-
-    // Minor GC 启动：只扫描栈根 + 标脏卡页内的老年代对象，彻底跳过干净卡页!
-    young_gen[stack_root_young].alive = true;
-    for (int c = 0; c < 2; c++) {
-        if (!card_table[c]) {
-            printf("  Minor GC skipped clean card[%d] (saved scanning old_gen[%d..%d]!)\n",
-                   c, c * 2, c * 2 + 1);
-            continue;
-        }
-        printf("  Minor GC scanning dirty card[%d]...\n", c);
-        for (int i = c * 2; i < c * 2 + 2; i++) {
-            int y = old_gen[i].young_ref_idx;
-            if (y >= 0) young_gen[y].alive = true;
-        }
-    }
-
-    for (int i = 0; i < 3; i++) {
-        printf("  young_gen[%d] (val=%d): %s\n", i, young_gen[i].val,
-               young_gen[i].alive ? "SURVIVED" : "COLLECTED");
-    }
-}
-
-int main() {
-    demo_memory_bugs();
-    demo_reference_counting();
-    demo_cycle_problem();
-    demo_trial_deletion();
-    demo_mark_sweep();
-    demo_conservative_gc();
-    demo_cheney_copying();
-    demo_concurrent_write_barrier();
-    demo_generational_card_table();
-    return 0;
-}
-```
-
-### 编译与实测输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra memory_management_lab.cpp -o memory_management_lab && ./memory_management_lab`（GCC 13.3.0）实测，零警告编译通过，输出如下：
-
-```text
-=== [Demo 1] Common Manual Memory Bugs (Safe Simulation) ===
-Double Free demo: value = 42
-Use After Free avoided safely.
-Buffer Overflow avoided: arr[0..4] = 1 2 3 4 5
-Uninitialized Read avoided: initialized value = 0
-
-=== [Demo 2] Reference Counting & Safe Self-Assignment ===
-  Created obj(10), rc = 1
-  Created obj(20), rc = 1
-  After self-assign p = p: obj(10) rc = 1 (safe!)
-    [FREE] obj(10) rc reached 0 -> freed immediately!
-  After p = q: obj(20) rc = 2
-    [FREE] obj(20) rc reached 0 -> freed immediately!
-
-=== [Demo 3] Cycle Problem in Reference Counting ===
-  Node 1 stuck at rc = 1 (LEAKED!)
-  Node 2 stuck at rc = 1 (LEAKED!)
-  Node 3 stuck at rc = 1 (LEAKED!)
-Result: Pure RC cannot free cycle A->B->C->A!
-
-=== [Demo 4] Bacon-Rajan Trial Deletion (Cycle Collection in RC) ===
-  [TrialDeletion FREE] Cyclic node(20) reclaimed!
-  [TrialDeletion FREE] Cyclic node(10) reclaimed!
-Status: n10.freed=true, n20.freed=true (dead cycle); n30.freed=false (rc=2, live cycle preserved!)
-
-=== [Demo 5] Tri-Color Mark-Sweep with Mark Bitmap ===
-  Mark Bitmap bit[0] = 1 (obj val=1)
-  Mark Bitmap bit[1] = 1 (obj val=2)
-  Mark Bitmap bit[2] = 1 (obj val=3)
-  Final Mark Bitmap: 0x7 (bits 0,1,2 set; 3,4 clear)
-  Sweep FREE: obj(3) val=4
-  Sweep FREE: obj(4) val=5
-
-=== [Demo 6] Conservative GC Pointer Detection ===
-  Word 0x10000000 -> POSSIBLE POINTER (pin)
-  Word 0x0000002a -> NOT a pointer
-  Word 0x10000010 -> POSSIBLE POINTER (pin)
-  Word 0xdeadbeef -> NOT a pointer
-  Word 0x10001064 -> NOT a pointer
-
-=== [Demo 7] Cheney's BFS Semi-Space Copying Collector ===
-  Root moved from From[0] -> To[0]
-  To-Space compacted live objects (count=3, free tail=[3..5]):
-    To[0]: val=100, child_new_idx=1
-    To[1]: val=200, child_new_idx=2
-    To[2]: val=300, child_new_idx=-1
-
-=== [Demo 8] Concurrent Tri-Color Lost Object & Write Barrier ===
-  WriteBarrier=OFF -> C.color=WHITE (DISASTER: Live C wrongly freed!)
-  WriteBarrier=ON  -> C.color=BLACK (SAFE: C survived!)
-
-=== [Demo 9] Generational GC with Card Table Write Barrier ===
-  Card Table state: card[0]=clean, card[1]=DIRTY
-  Minor GC skipped clean card[0] (saved scanning old_gen[0..1]!)
-  Minor GC scanning dirty card[1]...
-  young_gen[0] (val=100): SURVIVED
-  young_gen[1] (val=200): COLLECTED
-  young_gen[2] (val=300): SURVIVED
-```
+## 九、独立实验源码总览与快速编译索引
+
+为避免大段源码堆砌影响阅读节奏，本文将 **8 个可独立编译运行的 C++17 实验源码**直接嵌入到了对应的原理章节中，均已使用 `g++ -std=c++17 -O2 -Wall -Wextra`（GCC 13.3.0）实测零警告通过：
+
+| 实验编号 | 源码文件名 | 所在章节 | 核心验证机制 | 一键编译运行命令 |
+| :---: | :--- | :--- | :--- | :--- |
+| **实验 1** | `01_manual_bugs_demo.cpp` | 第 1.3 节 | Double Free / UAF / Buffer Overflow / Uninitialized Read 防护 | `g++ -std=c++17 -O2 -Wall -Wextra 01_manual_bugs_demo.cpp -o 01_manual_bugs_demo && ./01_manual_bugs_demo` |
+| **实验 2** | `02_rc_assign_and_cycle_demo.cpp` | 第 4.1 节 | 引用计数 `p = p` 自赋值先加后减铁律与 `A->B->C->A` 死锁泄漏 | `g++ -std=c++17 -O2 -Wall -Wextra 02_rc_assign_and_cycle_demo.cpp -o 02_rc_assign_and_cycle_demo && ./02_rc_assign_and_cycle_demo` |
+| **实验 3** | `03_bacon_rajan_trial_deletion.cpp` | 第 4.1 节 | Bacon-Rajan 三色试探删除消环（精准拆除死环、保活外部可达环） | `g++ -std=c++17 -O2 -Wall -Wextra 03_bacon_rajan_trial_deletion.cpp -o 03_bacon_rajan_trial_deletion && ./03_bacon_rajan_trial_deletion` |
+| **实验 4** | `04_mark_sweep_bitmap_demo.cpp` | 第 4.2 节 | 显式 `mark_stack` 迭代三色标记 + 独立 Mark Bitmap 清除不可达孤岛 | `g++ -std=c++17 -O2 -Wall -Wextra 04_mark_sweep_bitmap_demo.cpp -o 04_mark_sweep_bitmap_demo && ./04_mark_sweep_bitmap_demo` |
+| **实验 5** | `05_conservative_gc_demo.cpp` | 第 5.1 节 | 保守式 GC 栈字启发式指针探测与地址边界校验 | `g++ -std=c++17 -O2 -Wall -Wextra 05_conservative_gc_demo.cpp -o 05_conservative_gc_demo && ./05_conservative_gc_demo` |
+| **实验 6** | `06_concurrent_write_barrier_demo.cpp` | 第 5.2 节 | 并发标记漏标灾难 vs Dijkstra 插入写屏障保活验证 | `g++ -std=c++17 -O2 -Wall -Wextra 06_concurrent_write_barrier_demo.cpp -o 06_concurrent_write_barrier_demo && ./06_concurrent_write_barrier_demo` |
+| **实验 7** | `07_cheney_copying_demo.cpp` | 第 5.3 节 | Cheney 双指针（`scan`/`free`）无栈复制压缩与转发指针更新 | `g++ -std=c++17 -O2 -Wall -Wextra 07_cheney_copying_demo.cpp -o 07_cheney_copying_demo && ./07_cheney_copying_demo` |
+| **实验 8** | `08_generational_card_table_demo.cpp` | 第 6.2 节 | 分代 GC 条件卡表写屏障跳过干净卡页并从脏卡找回跨代引用 | `g++ -std=c++17 -O2 -Wall -Wextra 08_generational_card_table_demo.cpp -o 08_generational_card_table_demo && ./08_generational_card_table_demo` |
 
 ---
 
