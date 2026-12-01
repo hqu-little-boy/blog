@@ -15,7 +15,7 @@ tags:
   - 去优化
   - C++
   - 教程
-description: 面向初学者与系统工程师的动态编译器（Dynamic Compilers & JIT）全景深度教程（以 Cornell CS6120 Lecture 15 为主干并全面拓展虚拟机架构、硬件安全与工业引擎实现）。从打破“解释型语言 vs 编译型语言”误区出发，深入剖析 AOT/PGO/JIT 连续谱、Python 动态分派开销、栈式与寄存器式虚拟机、Computed Goto 分派与 cPython 3.11+ 自适应特化、多层 JIT（JSC/V8/HotSpot）与 OSR 栈上替换、Method JIT vs Tracing JIT 与 PyPy 元追踪（Meta-Tracing）、Guard 提升与副作用边界、去优化栈帧重构与风暴防抖、Tagged Pointer / NaN-Boxing / 隐藏类（Shape）/ 内联缓存（IC）四大动态运行时加速黑科技，以及 W^X 内存保护与 ICache 刷新；全文对每个首次出现的专业术语提供零门槛通俗解释，配备 15 张 Graphviz 与 Mermaid 可视化图表，并附带编译实测通过的 8 合 1 完整 C++17 核心实验源码与 10 道高阶思考题。
+description: 面向初学者与系统工程师的动态编译器（Dynamic Compilers & JIT）全景深度教程（以 Cornell CS6120 Lecture 15 为主干并全面拓展虚拟机架构、硬件安全与工业引擎实现）。从打破“解释型语言 vs 编译型语言”误区出发，深入剖析 AOT/PGO/JIT 连续谱、Python 动态分派开销、栈式与寄存器式虚拟机、Computed Goto 分派与 cPython 3.11+ 自适应特化、多层 JIT（JSC/V8/HotSpot）与 OSR 栈上替换、Method JIT vs Tracing JIT 与 PyPy 元追踪（Meta-Tracing）、Guard 提升与副作用边界、去优化栈帧重构与风暴防抖、Tagged Pointer / NaN-Boxing / 隐藏类（Shape）/ 内联缓存（IC）四大动态运行时加速黑科技，以及 W^X 内存保护与 ICache 刷新；全文对每个首次出现的专业术语提供零门槛通俗解释，配备 15 张 Graphviz 与 Mermaid 可视化图表，随文穿插 9 份独立可编译运行的 C++17 核心实验源码及实测输出，并附 10 道高阶思考题。
 ---
 
 > **导读**：在前面几篇编译器系列教程中，我们已经完整走过了**静态编译器（Static / AOT Compiler）**的核心流水线：
@@ -29,7 +29,7 @@ description: 面向初学者与系统工程师的动态编译器（Dynamic Compi
 >
 > 本文将以 **Cornell CS6120 (Advanced Compilers): Lecture 15 — Dynamic Compilers** 为核心骨架，全面扩展初学者必须掌握的底层全栈知识：**解释器分派微架构 -> 热点 Profiling 与多层编译 -> OSR 栈上替换 -> Method JIT vs Tracing JIT 与 Meta-Tracing -> Guard 优化与去优化栈帧重构 -> Tagged Pointer / NaN-Boxing / 隐藏类 / 内联缓存 -> W^X 与硬件 ICache 安全生成**。
 >
-> 全文在**每个专业术语首次出现时**都会给出零门槛的通俗解释，配备 **15 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码），并在文末附带**在 GCC 13.3.0 上编译零警告通过的 8 合 1 完整 C++17 核心实验代码**与 10 道高阶思考题。
+> 全文在**每个专业术语首次出现时**都会给出零门槛的通俗解释，配备 **15 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码），并在**各对应章节随文穿插 9 份独立、零依赖、在 GCC 13.3.0 上编译零警告通过的 C++17 实战源码**与实测输出，文末另附 10 道高阶思考题。
 
 ---
 
@@ -75,7 +75,7 @@ flowchart TD
     S4 --> S5["五、Trace 优化与 Guard<br/>Guard Hoisting 副作用边界 | 代数化简与 DCE | 逃逸分析与分配下沉"]
     S5 --> S6["六、去优化深水区<br/>Frame Reconstruction 栈帧重构 | Deopt Metadata | 去优化风暴防抖"]
     S6 --> S7["七、动态语言加速与安全基石<br/>Tagged Pointer & NaN-Boxing | Hidden Class | IC 单/多/超态 | W^X & ICache"]
-    S7 --> S8["八、工业前沿与 C++17 实战<br/>Copy-and-Patch JIT | 8合1 零警告源码实测 | 10道深度思考题"]
+    S7 --> S8["八、工业前沿、实验源码汇总与思考题<br/>Copy-and-Patch JIT | 9份独立C++17实验索引 | 10道深度思考题"]
 
     style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
     style S1 fill:#f0fdf4,stroke:#16a34a
@@ -234,6 +234,129 @@ add eax, ebx   ; 1 个时钟周期搞定，不到 0.3 纳秒！
 
 这一套下来可能需要 **几十到上百条 CPU 指令**，耗时比一条 `add` 慢 **30~100 倍**！而如果我们用 JIT 在运行时观察到：“在这段热点循环里，`a` 和 `b` 每次都是 64 位整数或 32 位浮点数”，JIT 就能直接把这上百条指令坍缩成**一条类型检查 Guard + 一条硬件 `add` 指令**！
 
+#### 动手实验 1：动态分派开销 vs JIT 类型特化（`01_aot_vs_jit.cpp`）
+
+下面这段独立可运行的 C++17 代码模拟了动态语言执行 `a + b` 时的多层派发步骤，以及 JIT 在观察到稳定 `(INT, INT)` 类型后生成特化快路径、遇到字符串时触发 Guard 回退的完整过程：
+
+```cpp
+// 01_aot_vs_jit.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 01_aot_vs_jit.cpp -o 01_aot_vs_jit && ./01_aot_vs_jit
+#include <cstdint>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+enum class DynType { INT, DOUBLE, STRING };
+
+struct DynValue {
+    DynType type;
+    int64_t i_val = 0;
+    double d_val = 0.0;
+    std::string s_val;
+
+    static DynValue make_int(int64_t v) { return {DynType::INT, v, 0.0, ""}; }
+    static DynValue make_double(double v) { return {DynType::DOUBLE, 0, v, ""}; }
+    static DynValue make_str(std::string v) { return {DynType::STRING, 0, 0.0, std::move(v)}; }
+
+    std::string to_string() const {
+        if (type == DynType::INT) return std::to_string(i_val);
+        if (type == DynType::DOUBLE) {
+            std::ostringstream oss;
+            oss << d_val;
+            return oss.str();
+        }
+        return "\"" + s_val + "\"";
+    }
+};
+
+// 模拟动态语言每次执行 a + b 的通用慢路径（类似 Python __add__ / __radd__）
+DynValue slow_dynamic_add(const DynValue& a, const DynValue& b, int& dispatch_steps) {
+    dispatch_steps += 1; // 1. 检查 a 的类型标签
+    dispatch_steps += 1; // 2. 查找 a.__add__ 方法指针
+    dispatch_steps += 1; // 3. 检查 b 的类型兼容性
+    if (a.type == DynType::INT && b.type == DynType::INT) {
+        dispatch_steps += 1; // 4. 执行整数加法与结果装箱
+        return DynValue::make_int(a.i_val + b.i_val);
+    }
+    if (a.type == DynType::DOUBLE && b.type == DynType::DOUBLE) {
+        dispatch_steps += 1;
+        return DynValue::make_double(a.d_val + b.d_val);
+    }
+    if (a.type == DynType::STRING && b.type == DynType::STRING) {
+        dispatch_steps += 1;
+        return DynValue::make_str(a.s_val + b.s_val);
+    }
+    dispatch_steps += 1; // 尝试 __radd__ / 报错
+    return DynValue::make_int(0);
+}
+
+class AdaptiveAddJIT {
+    int calls_ = 0;
+    int int_int_hits_ = 0;
+    bool specialized_for_int_ = false;
+    const int threshold_ = 5;
+
+public:
+    DynValue add(const DynValue& a, const DynValue& b, int& dispatch_steps) {
+        calls_++;
+        if (specialized_for_int_) {
+            // 特化快路径：仅剩一条 Guard 检查 + 原生整数加法
+            dispatch_steps += 1;
+            if (a.type == DynType::INT && b.type == DynType::INT) {
+                return DynValue::make_int(a.i_val + b.i_val);
+            }
+            // Guard 失败：退回慢路径
+            specialized_for_int_ = false;
+            std::cout << "[JIT] Guard failed! Deoptimizing back to slow path.\n";
+            return slow_dynamic_add(a, b, dispatch_steps);
+        }
+
+        DynValue res = slow_dynamic_add(a, b, dispatch_steps);
+        if (a.type == DynType::INT && b.type == DynType::INT) {
+            int_int_hits_++;
+        }
+        if (calls_ >= threshold_ && int_int_hits_ == calls_) {
+            specialized_for_int_ = true;
+            std::cout << "[JIT] Call #" << calls_
+                      << ": observed 100% (INT, INT) -> specialized fast path generated!\n";
+        }
+        return res;
+    }
+};
+
+int main() {
+    AdaptiveAddJIT jit;
+    int cold_steps = 0;
+    for (int i = 1; i <= 5; i++) {
+        jit.add(DynValue::make_int(i), DynValue::make_int(i * 10), cold_steps);
+    }
+    int hot_steps = 0;
+    DynValue last = DynValue::make_int(0);
+    for (int i = 6; i <= 10; i++) {
+        last = jit.add(DynValue::make_int(i), DynValue::make_int(i * 10), hot_steps);
+    }
+    std::cout << "First 5 calls (cold slow path) steps: " << cold_steps << "\n";
+    std::cout << "Next  5 calls (JIT specialized) steps: " << hot_steps
+              << ", last = " << last.to_string() << "\n";
+
+    int fallback_steps = 0;
+    DynValue str_res = jit.add(DynValue::make_str("hello "), DynValue::make_str("jit"), fallback_steps);
+    std::cout << "String fallback = " << str_res.to_string()
+              << " (steps=" << fallback_steps << ")\n";
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+[JIT] Call #5: observed 100% (INT, INT) -> specialized fast path generated!
+First 5 calls (cold slow path) steps: 20
+Next  5 calls (JIT specialized) steps: 5, last = 110
+[JIT] Guard failed! Deoptimizing back to slow path.
+String fallback = "hello jit" (steps=5)
+```
+
 ---
 
 ### 2.2 cPython 内部架构：为什么解释器里也先做一次“编译”？
@@ -372,6 +495,143 @@ digraph DispatchCompare {
 在迈向全面 JIT 之前，cPython 3.11 引入了非常聪明的 **Specializing Adaptive Interpreter（又称 Quickening，指令快速化/自适应特化）**：
 如果解释器执行一条通用字节码 `BINARY_OP +` 时，发现它连续 8 次收到的两边都是 `int`，解释器就会**直接在内存里把字节码数组中的 `BINARY_OP` 原地篡改替换成 `BINARY_OP_ADD_INT`**（并带上内联缓存检查）！虽然还没生成原生机器码，但已经一举绕开了庞大的 `PyNumber_Add` 通用查表路径。而紧接着 **Python 3.13** 更进一步实验性合入了 **Copy-and-Patch JIT**（我们在第八章展开详聊）。
 
+#### 动手实验 2：字节码生成与栈式虚拟机解释器（`02_bytecode_interpreter.cpp`）
+
+下面代码完整演示了一个微型前端如何将 `sum = 0; i = 1; while (i < 6) { sum += i; i += 1; } return sum;` 编译为栈式字节码并由解释器循环执行（模拟 cPython 架构）：
+
+```cpp
+// 02_bytecode_interpreter.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 02_bytecode_interpreter.cpp -o 02_bytecode_interpreter && ./02_bytecode_interpreter
+#include <cstddef>
+#include <iostream>
+#include <vector>
+
+enum class Opcode {
+    LOAD_CONST,
+    LOAD_VAR,
+    STORE_VAR,
+    ADD,
+    LT,
+    JUMP_IF_FALSE,
+    JUMP,
+    HALT
+};
+
+struct Instruction {
+    Opcode op;
+    int operand = 0;
+};
+
+class BytecodeVM {
+    std::vector<int> constants_;
+    std::vector<int> locals_;
+    std::vector<Instruction> code_;
+
+public:
+    int add_const(int val) {
+        constants_.push_back(val);
+        return static_cast<int>(constants_.size()) - 1;
+    }
+    void set_num_locals(size_t n) { locals_.assign(n, 0); }
+    int emit(Opcode op, int operand = 0) {
+        code_.push_back({op, operand});
+        return static_cast<int>(code_.size()) - 1;
+    }
+    void patch_jump(int inst_idx, int target) { code_[inst_idx].operand = target; }
+
+    int run() {
+        std::vector<int> stack;
+        size_t ip = 0;
+        while (ip < code_.size()) {
+            const auto& inst = code_[ip];
+            switch (inst.op) {
+                case Opcode::LOAD_CONST:
+                    stack.push_back(constants_[inst.operand]);
+                    ip++;
+                    break;
+                case Opcode::LOAD_VAR:
+                    stack.push_back(locals_[inst.operand]);
+                    ip++;
+                    break;
+                case Opcode::STORE_VAR:
+                    locals_[inst.operand] = stack.back();
+                    stack.pop_back();
+                    ip++;
+                    break;
+                case Opcode::ADD: {
+                    int b = stack.back(); stack.pop_back();
+                    int a = stack.back(); stack.pop_back();
+                    stack.push_back(a + b);
+                    ip++;
+                    break;
+                }
+                case Opcode::LT: {
+                    int b = stack.back(); stack.pop_back();
+                    int a = stack.back(); stack.pop_back();
+                    stack.push_back(a < b ? 1 : 0);
+                    ip++;
+                    break;
+                }
+                case Opcode::JUMP_IF_FALSE: {
+                    int cond = stack.back(); stack.pop_back();
+                    if (cond == 0) ip = static_cast<size_t>(inst.operand);
+                    else ip++;
+                    break;
+                }
+                case Opcode::JUMP:
+                    ip = static_cast<size_t>(inst.operand);
+                    break;
+                case Opcode::HALT:
+                    return stack.empty() ? 0 : stack.back();
+            }
+        }
+        return stack.empty() ? 0 : stack.back();
+    }
+};
+
+int main() {
+    BytecodeVM vm;
+    vm.set_num_locals(2); // local[0]: sum, local[1]: i
+    int c0 = vm.add_const(0);
+    int c1 = vm.add_const(1);
+    int c6 = vm.add_const(6);
+
+    vm.emit(Opcode::LOAD_CONST, c0);
+    vm.emit(Opcode::STORE_VAR, 0); // sum = 0
+    vm.emit(Opcode::LOAD_CONST, c1);
+    vm.emit(Opcode::STORE_VAR, 1); // i = 1
+
+    int loop_head = vm.emit(Opcode::LOAD_VAR, 1);
+    vm.emit(Opcode::LOAD_CONST, c6);
+    vm.emit(Opcode::LT);
+    int jmp_exit = vm.emit(Opcode::JUMP_IF_FALSE, -1);
+
+    vm.emit(Opcode::LOAD_VAR, 0);
+    vm.emit(Opcode::LOAD_VAR, 1);
+    vm.emit(Opcode::ADD);
+    vm.emit(Opcode::STORE_VAR, 0); // sum = sum + i
+
+    vm.emit(Opcode::LOAD_VAR, 1);
+    vm.emit(Opcode::LOAD_CONST, c1);
+    vm.emit(Opcode::ADD);
+    vm.emit(Opcode::STORE_VAR, 1); // i = i + 1
+
+    vm.emit(Opcode::JUMP, loop_head);
+    int exit_pc = vm.emit(Opcode::LOAD_VAR, 0);
+    vm.patch_jump(jmp_exit, exit_pc);
+    vm.emit(Opcode::HALT);
+
+    std::cout << "BytecodeVM sum(1..5) = " << vm.run() << "\n";
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+BytecodeVM sum(1..5) = 15
+```
+
 ---
 
 ## 三、JIT 编译器的核心引擎：Profiling、多层架构与 OSR 栈上替换
@@ -407,6 +667,91 @@ stateDiagram-v2
 2. **循环回边计数器（Back-edge Counter）**：光靠函数调用计数有个致命漏洞——如果 `main()` 函数**只被调用了 1 次**，但里面写了个 `for (int i = 0; i < 100000000; i++)` 跑一亿圈怎么办？调用计数永远是 `1`，这个函数岂不是永远变不成热点？
    - 解法：在控制流图的**循环回边（Back Edge，即从循环末尾跳回循环头的那条跳转边）**上插桩计数！只要循环转够 N 圈，哪怕函数只调用了 1 次，照样立刻触发编译（并配合下文的 **OSR** 接管！）。
 3. **类型与分支直方图（Type & Branch Profiling）**：在字节码解释器或基线 JIT 里顺手记录：“这个调用点见过了 99% `int` 和 1% `float`”、“这个 `if` 走了 5000 次 `true` 和 0 次 `false`”。
+
+#### 动手实验 3：热点代码检测与类型/分支 Profiling（`03_profiling_hot_code.cpp`）
+
+下面这段独立代码演示函数即使只被调用 1 次，依然能靠**循环回边计数器**触发热点，并同步收集分支命中率与参数类型直方图：
+
+```cpp
+// 03_profiling_hot_code.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 03_profiling_hot_code.cpp -o 03_profiling_hot_code && ./03_profiling_hot_code
+#include <algorithm>
+#include <iostream>
+#include <string>
+#include <unordered_map>
+
+struct ProfileData {
+    int invocation_count = 0;
+    int back_edge_count = 0;
+    bool compiled = false;
+    std::unordered_map<std::string, int> type_hist;
+    int branch_taken = 0;
+    int branch_not_taken = 0;
+};
+
+class Profiler {
+    std::unordered_map<std::string, ProfileData> table_;
+    const int hot_threshold_ = 100;
+
+public:
+    bool on_enter(const std::string& fn, const std::string& arg_type) {
+        auto& p = table_[fn];
+        p.invocation_count++;
+        p.type_hist[arg_type]++;
+        if (!p.compiled && (p.invocation_count + p.back_edge_count) >= hot_threshold_) {
+            p.compiled = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool on_back_edge(const std::string& fn, bool cond_taken) {
+        auto& p = table_[fn];
+        p.back_edge_count++;
+        if (cond_taken) p.branch_taken++;
+        else p.branch_not_taken++;
+        if (!p.compiled && (p.invocation_count + p.back_edge_count) >= hot_threshold_) {
+            p.compiled = true;
+            return true;
+        }
+        return false;
+    }
+
+    void dump(const std::string& fn) const {
+        const auto& p = table_.at(fn);
+        double taken_pct = 100.0 * p.branch_taken / std::max(1, p.branch_taken + p.branch_not_taken);
+        std::cout << "Profile[" << fn << "]: inv=" << p.invocation_count
+                  << ", back_edge=" << p.back_edge_count
+                  << ", compiled=" << (p.compiled ? "YES" : "NO")
+                  << ", branch_taken=" << taken_pct << "%\n  Type histogram: ";
+        for (const auto& [ty, cnt] : p.type_hist) {
+            std::cout << ty << "=" << cnt << " ";
+        }
+        std::cout << "\n";
+    }
+};
+
+int main() {
+    Profiler prof;
+    prof.on_enter("matrix_kernel", "int32");
+    for (int iter = 0; iter < 120; iter++) {
+        if (prof.on_back_edge("matrix_kernel", iter < 115)) {
+            std::cout << "[Trigger] matrix_kernel became HOT at iter=" << iter
+                      << " (via back-edge counter)!\n";
+        }
+    }
+    prof.dump("matrix_kernel");
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+[Trigger] matrix_kernel became HOT at iter=98 (via back-edge counter)!
+Profile[matrix_kernel]: inv=1, back_edge=120, compiled=YES, branch_taken=95.8333%
+  Type histogram: int32=1 
+```
 
 ---
 
@@ -504,6 +849,92 @@ digraph OSRMechanics {
 
 > **神来之笔的对称性**：其实**正向进入热循环编译代码**叫 **OSR Entry**，而后面第六章要讲的**去优化（Deoptimization，从编译代码中途退回解释器）**，本质上就是一次**反向 OSR（Reverse OSR）**！
 
+#### 动手实验 4：4 层 Multi-Tier JIT 与循环中途 OSR 栈上替换（`04_multi_tier_osr.cpp`）
+
+下面代码模拟一个 500 次的单函数长循环如何在运行时跨过 `LLInt -> Baseline -> DFG -> FTL` 四层升级，并在升级瞬间把解释器栈帧中的循环状态 `i`、`acc` 原地迁移至原生寄存器继续完成剩余迭代：
+
+```cpp
+// 04_multi_tier_osr.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 04_multi_tier_osr.cpp -o 04_multi_tier_osr && ./04_multi_tier_osr
+#include <cstdint>
+#include <iostream>
+
+enum class Tier { INTERPRETER, BASELINE, OPTIMIZING, FTL };
+
+const char* tier_name(Tier t) {
+    switch (t) {
+        case Tier::INTERPRETER: return "LLInt(Interpreter)";
+        case Tier::BASELINE:    return "Baseline JIT";
+        case Tier::OPTIMIZING:  return "DFG(Optimizing) JIT";
+        case Tier::FTL:         return "FTL(Aggressive) JIT";
+    }
+    return "Unknown";
+}
+
+int main() {
+    const int total_iters = 500;
+    Tier current_tier = Tier::INTERPRETER;
+
+    // 解释器栈帧局部变量
+    int64_t interp_i = 0;
+    int64_t interp_acc = 0;
+
+    // 原生机器码栈帧（物理寄存器状态）
+    int64_t native_reg_i = 0;
+    int64_t native_reg_acc = 0;
+
+    auto check_tier_up = [&](int64_t back_edges) {
+        Tier next = current_tier;
+        if (current_tier == Tier::INTERPRETER && back_edges >= 10) next = Tier::BASELINE;
+        else if (current_tier == Tier::BASELINE && back_edges >= 50) next = Tier::OPTIMIZING;
+        else if (current_tier == Tier::OPTIMIZING && back_edges >= 200) next = Tier::FTL;
+
+        if (next != current_tier) {
+            std::cout << "[OSR Tier-Up at iter=" << back_edges << "] "
+                      << tier_name(current_tier) << " ===> " << tier_name(next)
+                      << " (migrating frame: i=" << interp_i << ", acc=" << interp_acc << ")\n";
+            current_tier = next;
+        }
+    };
+
+    while (interp_i < total_iters) {
+        if (current_tier == Tier::OPTIMIZING || current_tier == Tier::FTL) {
+            // 发生 OSR：将解释器变量拆包迁移进原生物理寄存器
+            native_reg_i = interp_i;
+            native_reg_acc = interp_acc;
+            while (native_reg_i < total_iters) {
+                native_reg_acc += native_reg_i * 2 + 1;
+                native_reg_i++;
+                if (current_tier == Tier::OPTIMIZING && native_reg_i == 200) {
+                    interp_i = native_reg_i;
+                    interp_acc = native_reg_acc;
+                    check_tier_up(native_reg_i);
+                }
+            }
+            interp_i = native_reg_i;
+            interp_acc = native_reg_acc;
+            break;
+        }
+        interp_acc += interp_i * 2 + 1;
+        interp_i++;
+        check_tier_up(interp_i);
+    }
+
+    std::cout << "Final tier=" << tier_name(current_tier)
+              << ", total_iters=" << total_iters << ", acc=" << interp_acc << "\n";
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+[OSR Tier-Up at iter=10] LLInt(Interpreter) ===> Baseline JIT (migrating frame: i=10, acc=100)
+[OSR Tier-Up at iter=50] Baseline JIT ===> DFG(Optimizing) JIT (migrating frame: i=50, acc=2500)
+[OSR Tier-Up at iter=200] DFG(Optimizing) JIT ===> FTL(Aggressive) JIT (migrating frame: i=200, acc=40000)
+Final tier=FTL(Aggressive) JIT, total_iters=500, acc=250000
+```
+
 ---
 
 ## 四、两大 JIT 流派巅峰对决：Method JIT vs Tracing JIT（与 Meta-Tracing）
@@ -522,6 +953,81 @@ digraph OSRMechanics {
 - **代表引擎**：Java HotSpot (C1/C2)、Google V8 (Maglev/TurboFan)、Apple JSC (DFG/FTL)、.NET RyuJIT。
 - **优势**：拥有完整的函数全局视野，方便做全局寄存器分配、循环不变量外提（LICM）以及成熟的传统编译器优化。
 - **劣势**：遇到包含几十个分支的巨型业务函数时，哪怕只有一条热路径，也要处理庞大的 CFG，编译慢且浪费算力。
+
+#### 动手实验 5：Method JIT 函数级编译演示（`05_method_jit.cpp`）
+
+下面代码展示 Method JIT 如何在函数达到热点阈值后，将整个方法（包含 `true` 与 `false` 两个分支）统一编译并缓存在函数表中：
+
+```cpp
+// 05_method_jit.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 05_method_jit.cpp -o 05_method_jit && ./05_method_jit
+#include <functional>
+#include <iostream>
+#include <string>
+#include <unordered_map>
+
+class MethodJITEngine {
+    struct FuncEntry {
+        int calls = 0;
+        bool is_compiled = false;
+        std::function<int(int)> interp_fn;
+        std::function<int(int)> compiled_fn;
+    };
+    std::unordered_map<std::string, FuncEntry> funcs_;
+    const int hot_threshold_ = 4;
+
+    // 以整个函数为编译单元：保留完整 if/else 控制流图（CFG）并做分支内优化
+    std::function<int(int)> compile_whole_method(const std::string& name) {
+        std::cout << "[MethodJIT] Compiling ENTIRE method '" << name
+                  << "' (both true & false branches compiled, CFG preserved)\n";
+        return [](int x) {
+            if (x < 100) return x;   // (x + 1) - 1 化简为 x
+            else return x + 101;     // (x + 1) + 100 化简为 x + 101
+        };
+    }
+
+public:
+    void register_method(const std::string& name, std::function<int(int)> fn) {
+        funcs_[name] = {0, false, std::move(fn), nullptr};
+    }
+
+    int invoke(const std::string& name, int x) {
+        auto& f = funcs_.at(name);
+        f.calls++;
+        if (!f.is_compiled && f.calls >= hot_threshold_) {
+            f.compiled_fn = compile_whole_method(name);
+            f.is_compiled = true;
+        }
+        return f.is_compiled ? f.compiled_fn(x) : f.interp_fn(x);
+    }
+};
+
+int main() {
+    MethodJITEngine engine;
+    engine.register_method("compute", [](int x) {
+        int y = x + 1;
+        if (x < 100) return y - 1;
+        else return y + 100;
+    });
+    for (int i = 1; i <= 5; i++) {
+        int arg = (i == 5) ? 200 : i * 10;
+        int res = engine.invoke("compute", arg);
+        std::cout << "call #" << i << " compute(" << arg << ") = " << res << "\n";
+    }
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+call #1 compute(10) = 10
+call #2 compute(20) = 20
+call #3 compute(30) = 30
+[MethodJIT] Compiling ENTIRE method 'compute' (both true & false branches compiled, CFG preserved)
+call #4 compute(40) = 40
+call #5 compute(200) = 301
+```
 
 ---
 
@@ -583,6 +1089,97 @@ digraph MethodVsTracing {
 Tracing JIT 虽然优雅，但在复杂代码里会撞上两块暗礁（这也是为什么浏览器引擎如 Mozilla Firefox 早年放弃 TraceMonkey 转向 Method JIT IonMonkey 的历史原因）：
 1. **侧出口（Side Exit）与 Trace Stitching（轨迹缝合）**：当某次执行时 `guard(x < 100)` 频繁失败怎么办？如果每次都退回解释器就太慢了。LuaJIT 等顶尖 Tracing JIT 会在同一个 Guard 失败次数达到一定阈值后，从那个 Side Exit 位置再次开启录制，录出一条**副 Trace（Side Trace）**并挂接（Stitch）到主 Trace 的出口上，逐渐长成一棵 **Trace Tree（轨迹树）**。
 2. **路径爆炸（Trace Explosion）**：如果一个循环里连续有 10 个独立随机的 `if/else`（例如解析复杂 JSON 或跑一个带大 `switch` 的状态机），理论上存在 $2^{10} = 1024$ 条不同组合路径！Trace 树会瞬间膨胀爆炸，既撑爆内存又疯狂触发侧出口回退；而 Method JIT 把 10 个 `if` 各自合并回 CFG，代码大小只是线性的 $O(10)$！
+
+#### 动手实验 6：Tracing JIT 跨过程录制与 Guard 侧出口（`06_tracing_jit.cpp`）
+
+对比实验 5 的 Method JIT，下面代码展示 Tracing JIT 如何跨函数内联 `helper_f`、彻底跳过 `else` 分支生成无分支直线代码，并在 `x = 150` 打破 Guard 时从侧出口回退解释器：
+
+```cpp
+// 06_tracing_jit.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 06_tracing_jit.cpp -o 06_tracing_jit && ./06_tracing_jit
+#include <functional>
+#include <iostream>
+#include <string>
+#include <vector>
+
+int helper_f(int y) { return y - 1; }
+
+int slow_interpreter_main(int x) {
+    int y = x + 1;
+    if (x < 100) return helper_f(y);
+    else return y + 100;
+}
+
+class TracingJIT {
+    bool compiled_ = false;
+    std::vector<std::string> trace_log_;
+    std::function<bool(int, int&)> trace_code_; // 返回 false 表示 Guard 触发 Side Exit
+
+public:
+    void record_and_compile_hot_trace(int sample_x) {
+        trace_log_.clear();
+        std::cout << "[TracingJIT] Recording linear execution trace for sample x=" << sample_x << ":\n";
+        // 录制实际走过的路径：跨过程天然内联 helper_f，彻底跳过未执行的 else 分支
+        trace_log_.push_back("y = x + 1");
+        if (sample_x < 100) {
+            trace_log_.push_back("guard(x < 100)");
+            trace_log_.push_back("inline helper_f: z = y - 1");
+            trace_log_.push_back("return z");
+        }
+        for (const auto& line : trace_log_) {
+            std::cout << "  trace> " << line << "\n";
+        }
+        std::cout << "[TracingJIT] Optimized linear trace (hoist guard + simplify y-1 => x):\n"
+                     "  opt> guard(x < 100)\n  opt> return x\n";
+
+        trace_code_ = [](int x, int& out) -> bool {
+            if (!(x < 100)) return false; // Guard 失败 -> Side Exit!
+            out = x;                      // 化简后的极速直线代码
+            return true;
+        };
+        compiled_ = true;
+    }
+
+    int execute(int x) {
+        if (compiled_) {
+            int out = 0;
+            if (trace_code_(x, out)) return out;
+            std::cout << "[TracingJIT] Side Exit! guard(x < 100) failed at x=" << x
+                      << " -> fallback to interpreter\n";
+        }
+        return slow_interpreter_main(x);
+    }
+};
+
+int main() {
+    TracingJIT tjit;
+    tjit.record_and_compile_hot_trace(42);
+    int r1 = tjit.execute(42);
+    std::cout << "exec(42)  = " << r1 << "\n";
+    int r2 = tjit.execute(99);
+    std::cout << "exec(99)  = " << r2 << "\n";
+    int r3 = tjit.execute(150);
+    std::cout << "exec(150) = " << r3 << "\n";
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+[TracingJIT] Recording linear execution trace for sample x=42:
+  trace> y = x + 1
+  trace> guard(x < 100)
+  trace> inline helper_f: z = y - 1
+  trace> return z
+[TracingJIT] Optimized linear trace (hoist guard + simplify y-1 => x):
+  opt> guard(x < 100)
+  opt> return x
+exec(42)  = 42
+exec(99)  = 99
+[TracingJIT] Side Exit! guard(x < 100) failed at x=150 -> fallback to interpreter
+exec(150) = 251
+```
 
 ---
 
@@ -685,7 +1282,86 @@ balance -= 1000
 ```
 
 如果你把 `guard(balance >= 1000)` 提前到了 `print(...)` 之前，当 `balance = 500` 时，Guard 在 `print` 前就失败退回了解释器——于是**解释器从头或从正确位置继续执行时会发生状态错乱（或者漏掉/重复打印）**！
-因此，编译器在执行 Guard Hoisting 时，**只允许跨越纯计算（Pure）指令，一旦遇到带有外部可见副作用（I/O、全局写、可能抛异常的指令）就必须停下，绝对不能跨过副作用屏障！**（我们在第九章 Demo 8A 中也代码实测了这条规则。）
+因此，编译器在执行 Guard Hoisting 时，**只允许跨越纯计算（Pure）指令，一旦遇到带有外部可见副作用（I/O、全局写、可能抛异常的指令）就必须停下，绝对不能跨过副作用屏障！**
+
+#### 动手实验 7：守卫提前（含副作用边界）与代数化简（`07_guard_optimization.cpp`）
+
+下面这段独立程序实现了一个 Trace IR 迷你优化器：它把第一个纯区间的 `GUARD(x < 100)` 提前到最前并化简 `w = z * 1`，同时严格阻止 `GUARD(w >= 0)` 跨越 `SIDE_EFFECT(log(w))`：
+
+```cpp
+// 07_guard_optimization.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 07_guard_optimization.cpp -o 07_guard_optimization && ./07_guard_optimization
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct TraceOp {
+    enum class Kind { ADD, SUB, MUL, ASSIGN, GUARD, PRINT_EFFECT, RET } kind;
+    std::string dst, src1, src2;
+    bool is_pure() const { return kind != Kind::PRINT_EFFECT && kind != Kind::RET; }
+};
+
+int main() {
+    std::vector<TraceOp> ir = {
+        {TraceOp::Kind::ADD, "y", "x", "1"},
+        {TraceOp::Kind::GUARD, "", "x < 100", ""},
+        {TraceOp::Kind::SUB, "z", "y", "1"},
+        {TraceOp::Kind::MUL, "w", "z", "1"},
+        {TraceOp::Kind::PRINT_EFFECT, "", "log(w)", ""},
+        {TraceOp::Kind::GUARD, "", "w >= 0", ""}, // 注意：不可越过 PRINT_EFFECT 提前！
+        {TraceOp::Kind::RET, "", "w", ""}
+    };
+
+    // 1. 仅在无外部副作用的纯指令区间内执行 Guard Hoisting
+    std::vector<TraceOp> hoisted;
+    std::vector<TraceOp> pure_guards, pure_body;
+    for (const auto& op : ir) {
+        if (op.kind == TraceOp::Kind::GUARD) {
+            pure_guards.push_back(op);
+        } else if (op.is_pure()) {
+            pure_body.push_back(op);
+        } else {
+            hoisted.insert(hoisted.end(), pure_guards.begin(), pure_guards.end());
+            hoisted.insert(hoisted.end(), pure_body.begin(), pure_body.end());
+            pure_guards.clear();
+            pure_body.clear();
+            hoisted.push_back(op);
+        }
+    }
+
+    // 2. 代数化简 (w = z * 1 => w = z)
+    for (auto& op : hoisted) {
+        if (op.kind == TraceOp::Kind::MUL && op.src2 == "1") {
+            op.kind = TraceOp::Kind::ASSIGN;
+            op.src2 = "";
+        }
+    }
+
+    std::cout << "Trace after side-effect-safe Guard Hoisting & Mul-1 Simplification:\n";
+    for (const auto& op : hoisted) {
+        if (op.kind == TraceOp::Kind::GUARD) std::cout << "  GUARD(" << op.src1 << ")\n";
+        else if (op.kind == TraceOp::Kind::ADD) std::cout << "  " << op.dst << " = " << op.src1 << " + " << op.src2 << "\n";
+        else if (op.kind == TraceOp::Kind::SUB) std::cout << "  " << op.dst << " = " << op.src1 << " - " << op.src2 << "\n";
+        else if (op.kind == TraceOp::Kind::ASSIGN) std::cout << "  " << op.dst << " = " << op.src1 << "  [simplified from *1]\n";
+        else if (op.kind == TraceOp::Kind::PRINT_EFFECT) std::cout << "  SIDE_EFFECT(" << op.src1 << ")  <-- guard barrier\n";
+        else if (op.kind == TraceOp::Kind::RET) std::cout << "  RETURN " << op.src1 << "\n";
+    }
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+Trace after side-effect-safe Guard Hoisting & Mul-1 Simplification:
+  GUARD(x < 100)
+  y = x + 1
+  z = y - 1
+  w = z  [simplified from *1]
+  SIDE_EFFECT(log(w))  <-- guard barrier
+  GUARD(w >= 0)
+  RETURN w
+```
 
 ---
 
@@ -766,8 +1442,97 @@ digraph DeoptReconstruction {
 如果某段代码因为用户的输入极其多变，导致 JIT 刚按 `int` 编译完，立刻触发 Deopt；回解释器跑几圈觉得又热了，又按 `int` 再编译，然后又立刻 Deopt……陷入**编译 -> Deopt -> 再编译 -> 再 Deopt** 的死循环，CPU 会被彻底拖垮！
 
 工业界 JIT 防抖铁律：
-1. **记录失败原因（Deopt Reason History）**：在函数 Profile 里标记“曾经因为 `x` 非整数去优化过”。下次重新编译时，编译器看到这个历史黑点，**禁止再对 `x` 做单态 `int` 推测**，而是老老实实编译成兼容 `int | float` 的多态检查路径（就像我们在实验 7 里演示的那样）。
+1. **记录失败原因（Deopt Reason History）**：在函数 Profile 里标记“曾经因为 `x` 非整数去优化过”。下次重新编译时，编译器看到这个历史黑点，**禁止再对 `x` 做单态 `int` 推测**，而是老老实实编译成兼容 `int | float` 的多态检查路径。
 2. **去优化熔断计数器（Deopt Limit）**：如果一个函数总计去优化超过了 N 次（比如 HotSpot 的 `PerMethodRecompilationCutoff`），直接给它贴上“**不可优化 / 永久降级（Permanent Bailout / Not Entrant）**”封条，老老实实留在基线或解释器里跑。
+
+#### 动手实验 8：去优化栈帧还原与去优化风暴防抖（`08_deoptimization.cpp`）
+
+下面代码演示内联函数 `main -> scale_by_two` 在遇到 `DOUBLE` 输入时如何利用 `DeoptMetadata` 恢复解释器 PC，以及连续失效 2 次后触发防抖并切换至多态兼容路径：
+
+```cpp
+// 08_deoptimization.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 08_deoptimization.cpp -o 08_deoptimization && ./08_deoptimization
+#include <cstdint>
+#include <iostream>
+#include <string>
+
+struct Value {
+    enum class Kind { INT, DOUBLE } kind;
+    int64_t i = 0;
+    double d = 0.0;
+};
+
+struct DeoptMetadata {
+    int bytecode_pc;
+    std::string inline_caller;
+    std::string inline_callee;
+    std::string assumption_desc;
+};
+
+class SpeculativeEngine {
+    bool has_speculative_code_ = true;
+    bool allow_int_only_spec_ = true;
+    int deopt_count_ = 0;
+    const int max_deopt_before_polymorphic_ = 2;
+
+    double slow_interpret_from_pc(int pc, const Value& x, double extra_offset) {
+        std::cout << "  [Interpreter Resumed @ pc=" << pc << "] executing generic path...\n";
+        double xv = (x.kind == Value::Kind::INT) ? static_cast<double>(x.i) : x.d;
+        return xv * 2.0 + extra_offset;
+    }
+
+public:
+    double execute(const Value& x) {
+        if (has_speculative_code_ && allow_int_only_spec_) {
+            DeoptMetadata meta{14, "main", "scale_by_two", "x.kind == INT"};
+            if (x.kind != Value::Kind::INT) {
+                deopt_count_++;
+                std::cout << "[DEOPT #" << deopt_count_ << "] Assumption violated ("
+                          << meta.assumption_desc << ") inside inlined "
+                          << meta.inline_caller << " -> " << meta.inline_callee << "\n";
+                double res = slow_interpret_from_pc(meta.bytecode_pc, x, 1.0);
+
+                if (deopt_count_ >= max_deopt_before_polymorphic_) {
+                    allow_int_only_spec_ = false;
+                    std::cout << "[Anti-Thrashing] Too many deopts! Recompiling with "
+                                 "polymorphic numeric path (disabling INT-only spec).\n";
+                }
+                return res;
+            }
+            return static_cast<double>(x.i * 2 + 1);
+        }
+        double xv = (x.kind == Value::Kind::INT) ? static_cast<double>(x.i) : x.d;
+        return xv * 2.0 + 1.0;
+    }
+};
+
+int main() {
+    SpeculativeEngine eng;
+    double v1 = eng.execute({Value::Kind::INT, 10, 0.0});
+    std::cout << "exec(INT 10)     = " << v1 << "\n";
+    double v2 = eng.execute({Value::Kind::DOUBLE, 0, 3.5});
+    std::cout << "exec(DOUBLE 3.5) = " << v2 << "\n";
+    double v3 = eng.execute({Value::Kind::DOUBLE, 0, 4.5});
+    std::cout << "exec(DOUBLE 4.5) = " << v3 << "\n";
+    double v4 = eng.execute({Value::Kind::DOUBLE, 0, 5.5});
+    std::cout << "exec(DOUBLE 5.5) = " << v4 << " (no deopt!)\n";
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+exec(INT 10)     = 21
+[DEOPT #1] Assumption violated (x.kind == INT) inside inlined main -> scale_by_two
+  [Interpreter Resumed @ pc=14] executing generic path...
+exec(DOUBLE 3.5) = 8
+[DEOPT #2] Assumption violated (x.kind == INT) inside inlined main -> scale_by_two
+  [Interpreter Resumed @ pc=14] executing generic path...
+[Anti-Thrashing] Too many deopts! Recompiling with polymorphic numeric path (disabling INT-only spec).
+exec(DOUBLE 4.5) = 10
+exec(DOUBLE 5.5) = 12 (no deopt!)
+```
 
 ---
 
@@ -888,6 +1653,109 @@ stateDiagram-v2
     Megamorphic --> Megamorphic: 退化为全局哈希查找 / 字典慢路径
 ```
 
+#### 动手实验 9：隐藏类（Shape）与内联缓存（IC）单态 -> 多态 -> 超态演化（`09_shape_and_inline_cache.cpp`）
+
+下面这段独立代码演示同构对象（`a, b` 共享 `Shape 1`）如何直接命中单态 IC（开销从 `6` 降到 `1`），以及当同一个访问点陆续遭遇超过 3 种形状时如何退化为超态（Megamorphic）：
+
+```cpp
+// 09_shape_and_inline_cache.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 09_shape_and_inline_cache.cpp -o 09_shape_and_inline_cache && ./09_shape_and_inline_cache
+#include <iostream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+struct Shape {
+    int id;
+    std::unordered_map<std::string, int> prop_offsets;
+};
+
+struct JSObject {
+    const Shape* shape;
+    std::vector<int> slots;
+};
+
+class InlineCacheSite {
+    enum class State { UNINITIALIZED, MONOMORPHIC, POLYMORPHIC, MEGAMORPHIC };
+    State state_ = State::UNINITIALIZED;
+    std::vector<std::pair<int, int>> cache_; // (shape_id, offset)
+    const size_t max_poly_ = 3;
+
+public:
+    int read_prop(const JSObject& obj, const std::string& prop, int& lookups) {
+        lookups++;
+        for (const auto& [sid, off] : cache_) {
+            if (sid == obj.shape->id) {
+                return obj.slots[off]; // IC 命中：O(1) 直接槽位读取
+            }
+        }
+        // IC Miss -> 慢路径查 Shape 元表
+        lookups += 5;
+        int off = obj.shape->prop_offsets.at(prop);
+        if (state_ != State::MEGAMORPHIC) {
+            cache_.push_back({obj.shape->id, off});
+            if (cache_.size() == 1) state_ = State::MONOMORPHIC;
+            else if (cache_.size() <= max_poly_) state_ = State::POLYMORPHIC;
+            else {
+                state_ = State::MEGAMORPHIC;
+                cache_.clear();
+                std::cout << "[IC] Exceeded " << max_poly_ << " shapes -> transitioned to MEGAMORPHIC!\n";
+            }
+        }
+        return obj.slots[off];
+    }
+
+    const char* state_name() const {
+        switch (state_) {
+            case State::UNINITIALIZED: return "UNINITIALIZED";
+            case State::MONOMORPHIC:   return "MONOMORPHIC";
+            case State::POLYMORPHIC:   return "POLYMORPHIC";
+            case State::MEGAMORPHIC:   return "MEGAMORPHIC";
+        }
+        return "";
+    }
+};
+
+int main() {
+    Shape s_xy{1, {{"x", 0}, {"y", 1}}};
+    Shape s_yx{2, {{"y", 0}, {"x", 1}}};
+    Shape s_xyz{3, {{"x", 0}, {"y", 1}, {"z", 2}}};
+    Shape s_wx{4, {{"w", 0}, {"x", 1}}};
+
+    JSObject a{&s_xy, {10, 20}};
+    JSObject b{&s_xy, {30, 40}};
+    JSObject c{&s_yx, {50, 60}};
+    JSObject d{&s_xyz, {70, 80, 90}};
+    JSObject e{&s_wx, {100, 110}};
+
+    InlineCacheSite ic;
+    int cost = 0;
+    int va = ic.read_prop(a, "x", cost);
+    std::cout << "read a.x=" << va << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
+    cost = 0; int vb = ic.read_prop(b, "x", cost);
+    std::cout << "read b.x=" << vb << " (state=" << ic.state_name() << ", cost=" << cost << " <- IC HIT!)\n";
+    cost = 0; int vc = ic.read_prop(c, "x", cost);
+    std::cout << "read c.x=" << vc << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
+    cost = 0; int vd = ic.read_prop(d, "x", cost);
+    std::cout << "read d.x=" << vd << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
+    cost = 0; int ve = ic.read_prop(e, "x", cost);
+    std::cout << "read e.x=" << ve << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
+    return 0;
+}
+```
+
+实测输出：
+
+```text
+read a.x=10 (state=MONOMORPHIC, cost=6)
+read b.x=30 (state=MONOMORPHIC, cost=1 <- IC HIT!)
+read c.x=60 (state=POLYMORPHIC, cost=6)
+read d.x=70 (state=POLYMORPHIC, cost=6)
+[IC] Exceeded 3 shapes -> transitioned to MEGAMORPHIC!
+read e.x=110 (state=MEGAMORPHIC, cost=6)
+```
+
 ---
 
 ### 7.4 JIT 机器码的诞生与安全防御：`W^X`、ICache 刷新与 JIT Spraying
@@ -942,875 +1810,26 @@ JIT 编译器要在运行时把机器码真正跑起来，必须跨过**操作�
 
 ---
 
-## 九、完整 C++17 实战实验室（8 合 1 零依赖可编译运行源码）
-
-为了将本文讨论的所有核心概念彻底吃透，我们编写了一个**零第三方依赖、完全自包含的 8 合 1 C++17 教学实验程序**，完整覆盖最初课程大纲与全部进阶扩展模块：
-
-1. **Demo 1 (`lab1`)**：传统动态类型分发开销（模拟 `a + b`）vs 运行时观察到 `(INT, INT)` 稳定后触发 JIT 特化快路径与 Guard 回退；
-2. **Demo 2 (`lab2`)**：微型字节码生成器 + 栈式虚拟机解释器（编译并执行 `sum(1..5)`，模拟 cPython 架构）；
-3. **Demo 3 (`lab3`)**：热点检测双引擎——函数调用计数 + 循环回边计数（单次调用大循环照样触发 JIT）+ 类型/分支直方图 Profiling；
-4. **Demo 4 (`lab4`)**：Method JIT 演示——函数达阈值后以整个方法为单位编译并保留完整 `if/else` CFG；
-5. **Demo 5 (`lab5`)**：Tracing JIT 演示——录制跨函数热路径（天然内联 `helper_f`、跳过 `else`）、代数化简，并在 `x >= 100` 时触发侧出口回退；
-6. **Demo 6 (`lab6`)**：4 层 Multi-tier JIT（`LLInt -> Baseline -> DFG -> FTL`）与循环中途 **OSR 栈上替换**（在循环迭代中无缝迁移 `i` 和 `acc` 进原生寄存器）；
-7. **Demo 7 (`lab7`)**：去优化（Deoptimization）栈帧重构（记录内联栈层与 PC 元数据）+ **去优化风暴防抖（Anti-Thrashing）**（连续失效 2 次后自动切回多态兼容路径）；
-8. **Demo 8 (`lab8`)**：Trace **Guard Hoisting（严格遵守副作用安全边界！）** + 代数化简 + **隐藏类（Shape）与内联缓存（IC）单态 -> 多态 -> 超态状态演化**！
-
-```cpp
-// dynamic_compilers_lab.cpp
-// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra dynamic_compilers_lab.cpp -o dynamic_compilers_lab && ./dynamic_compilers_lab
-
-#include <algorithm>
-#include <cstdint>
-#include <functional>
-#include <iostream>
-#include <memory>
-#include <sstream>
-#include <string>
-#include <unordered_map>
-#include <variant>
-#include <vector>
-
-// ============================================================================
-// 实验 1：AOT 静态类型路径 vs 动态类型分发开销与 JIT 类型特化
-// ============================================================================
-namespace lab1 {
-
-enum class DynType { INT, DOUBLE, STRING };
-
-struct DynValue {
-    DynType type;
-    int64_t i_val = 0;
-    double d_val = 0.0;
-    std::string s_val;
-
-    static DynValue make_int(int64_t v) { return {DynType::INT, v, 0.0, ""}; }
-    static DynValue make_double(double v) { return {DynType::DOUBLE, 0, v, ""}; }
-    static DynValue make_str(std::string v) { return {DynType::STRING, 0, 0.0, std::move(v)}; }
-
-    std::string to_string() const {
-        if (type == DynType::INT) return std::to_string(i_val);
-        if (type == DynType::DOUBLE) {
-            std::ostringstream oss;
-            oss << d_val;
-            return oss.str();
-        }
-        return "\"" + s_val + "\"";
-    }
-};
-
-// 模拟传统动态语言每次 a + b 都要走的完整类型派发与重载查找（类似 Python __add__）
-DynValue slow_dynamic_add(const DynValue& a, const DynValue& b, int& dispatch_steps) {
-    dispatch_steps += 1; // 1. 检查 a 的类型标签
-    dispatch_steps += 1; // 2. 查找 a.__add__ 方法指针
-    dispatch_steps += 1; // 3. 检查 b 的类型兼容性
-    if (a.type == DynType::INT && b.type == DynType::INT) {
-        dispatch_steps += 1; // 4. 执行整数装箱分配与加法
-        return DynValue::make_int(a.i_val + b.i_val);
-    }
-    if (a.type == DynType::DOUBLE && b.type == DynType::DOUBLE) {
-        dispatch_steps += 1;
-        return DynValue::make_double(a.d_val + b.d_val);
-    }
-    if (a.type == DynType::STRING && b.type == DynType::STRING) {
-        dispatch_steps += 1;
-        return DynValue::make_str(a.s_val + b.s_val);
-    }
-    dispatch_steps += 1; // 尝试 __radd__ / 报错
-    return DynValue::make_int(0);
-}
-
-class AdaptiveAddJIT {
-    int calls_ = 0;
-    int int_int_hits_ = 0;
-    bool specialized_for_int_ = false;
-    const int threshold_ = 5;
-
-public:
-    DynValue add(const DynValue& a, const DynValue& b, int& dispatch_steps) {
-        calls_++;
-        if (specialized_for_int_) {
-            // 仅剩一条 Guard 检查 + 原生整数加法
-            dispatch_steps += 1;
-            if (a.type == DynType::INT && b.type == DynType::INT) {
-                return DynValue::make_int(a.i_val + b.i_val);
-            }
-            // Guard 失败：退回慢路径
-            specialized_for_int_ = false;
-            std::cout << "  [Lab1] Guard failed! Deoptimizing back to slow path.\n";
-            return slow_dynamic_add(a, b, dispatch_steps);
-        }
-
-        DynValue res = slow_dynamic_add(a, b, dispatch_steps);
-        if (a.type == DynType::INT && b.type == DynType::INT) {
-            int_int_hits_++;
-        }
-        if (calls_ >= threshold_ && int_int_hits_ == calls_) {
-            specialized_for_int_ = true;
-            std::cout << "  [Lab1] Call #" << calls_
-                      << ": observed 100% (INT, INT) -> JIT specialized fast path generated!\n";
-        }
-        return res;
-    }
-};
-
-void run() {
-    std::cout << "=== [Demo 1] Dynamic Dispatch vs JIT Type Specialization ===\n";
-    AdaptiveAddJIT jit;
-    int total_steps_first_5 = 0;
-    for (int i = 1; i <= 5; i++) {
-        jit.add(DynValue::make_int(i), DynValue::make_int(i * 10), total_steps_first_5);
-    }
-    int total_steps_next_5 = 0;
-    DynValue last = DynValue::make_int(0);
-    for (int i = 6; i <= 10; i++) {
-        last = jit.add(DynValue::make_int(i), DynValue::make_int(i * 10), total_steps_next_5);
-    }
-    std::cout << "  First 5 calls (cold slow path) dispatch steps: " << total_steps_first_5 << "\n";
-    std::cout << "  Next  5 calls (JIT specialized) dispatch steps: " << total_steps_next_5
-              << ", last result = " << last.to_string() << "\n";
-    int fallback_steps = 0;
-    DynValue str_res = jit.add(DynValue::make_str("hello "), DynValue::make_str("jit"), fallback_steps);
-    std::cout << "  String call result = " << str_res.to_string()
-              << " (fallback steps=" << fallback_steps << ")\n\n";
-}
-
-} // namespace lab1
-
-// ============================================================================
-// 实验 2：字节码编译器 + 栈式虚拟机解释器（模拟 cPython 前端与 VM 执行模型）
-// ============================================================================
-namespace lab2 {
-
-enum class Opcode {
-    LOAD_CONST,
-    LOAD_VAR,
-    STORE_VAR,
-    ADD,
-    SUB,
-    LT,
-    JUMP_IF_FALSE,
-    JUMP,
-    HALT
-};
-
-struct Instruction {
-    Opcode op;
-    int operand = 0;
-};
-
-class BytecodeVM {
-    std::vector<int> constants_;
-    std::vector<int> locals_;
-    std::vector<Instruction> code_;
-
-public:
-    int add_const(int val) {
-        constants_.push_back(val);
-        return static_cast<int>(constants_.size()) - 1;
-    }
-    void set_num_locals(size_t n) { locals_.assign(n, 0); }
-    int emit(Opcode op, int operand = 0) {
-        code_.push_back({op, operand});
-        return static_cast<int>(code_.size()) - 1;
-    }
-    void patch_jump(int inst_idx, int target) { code_[inst_idx].operand = target; }
-
-    int run(bool trace = false) {
-        std::vector<int> stack;
-        size_t ip = 0;
-        while (ip < code_.size()) {
-            const auto& inst = code_[ip];
-            if (trace) {
-                std::cout << "    [ip=" << ip << "] op=" << static_cast<int>(inst.op)
-                          << " operand=" << inst.operand << " stack_size=" << stack.size() << "\n";
-            }
-            switch (inst.op) {
-                case Opcode::LOAD_CONST:
-                    stack.push_back(constants_[inst.operand]);
-                    ip++;
-                    break;
-                case Opcode::LOAD_VAR:
-                    stack.push_back(locals_[inst.operand]);
-                    ip++;
-                    break;
-                case Opcode::STORE_VAR:
-                    locals_[inst.operand] = stack.back();
-                    stack.pop_back();
-                    ip++;
-                    break;
-                case Opcode::ADD: {
-                    int b = stack.back(); stack.pop_back();
-                    int a = stack.back(); stack.pop_back();
-                    stack.push_back(a + b);
-                    ip++;
-                    break;
-                }
-                case Opcode::SUB: {
-                    int b = stack.back(); stack.pop_back();
-                    int a = stack.back(); stack.pop_back();
-                    stack.push_back(a - b);
-                    ip++;
-                    break;
-                }
-                case Opcode::LT: {
-                    int b = stack.back(); stack.pop_back();
-                    int a = stack.back(); stack.pop_back();
-                    stack.push_back(a < b ? 1 : 0);
-                    ip++;
-                    break;
-                }
-                case Opcode::JUMP_IF_FALSE: {
-                    int cond = stack.back(); stack.pop_back();
-                    if (cond == 0) ip = static_cast<size_t>(inst.operand);
-                    else ip++;
-                    break;
-                }
-                case Opcode::JUMP:
-                    ip = static_cast<size_t>(inst.operand);
-                    break;
-                case Opcode::HALT:
-                    return stack.empty() ? 0 : stack.back();
-            }
-        }
-        return stack.empty() ? 0 : stack.back();
-    }
-};
-
-void run() {
-    std::cout << "=== [Demo 2] Bytecode Compiler & Stack VM (cPython Model) ===\n";
-    // 编译如下程序:
-    // sum = 0; i = 1; while (i < 6) { sum = sum + i; i = i + 1; } return sum;
-    BytecodeVM vm;
-    vm.set_num_locals(2); // local 0: sum, local 1: i
-    int c0 = vm.add_const(0);
-    int c1 = vm.add_const(1);
-    int c6 = vm.add_const(6);
-
-    vm.emit(Opcode::LOAD_CONST, c0);
-    vm.emit(Opcode::STORE_VAR, 0); // sum = 0
-    vm.emit(Opcode::LOAD_CONST, c1);
-    vm.emit(Opcode::STORE_VAR, 1); // i = 1
-
-    int loop_head = vm.emit(Opcode::LOAD_VAR, 1); // i
-    vm.emit(Opcode::LOAD_CONST, c6);              // 6
-    vm.emit(Opcode::LT);                          // i < 6
-    int jmp_exit = vm.emit(Opcode::JUMP_IF_FALSE, -1);
-
-    vm.emit(Opcode::LOAD_VAR, 0);  // sum
-    vm.emit(Opcode::LOAD_VAR, 1);  // i
-    vm.emit(Opcode::ADD);
-    vm.emit(Opcode::STORE_VAR, 0); // sum = sum + i
-
-    vm.emit(Opcode::LOAD_VAR, 1);  // i
-    vm.emit(Opcode::LOAD_CONST, c1);
-    vm.emit(Opcode::ADD);
-    vm.emit(Opcode::STORE_VAR, 1); // i = i + 1
-
-    vm.emit(Opcode::JUMP, loop_head);
-    int exit_pc = vm.emit(Opcode::LOAD_VAR, 0);
-    vm.patch_jump(jmp_exit, exit_pc);
-    vm.emit(Opcode::HALT);
-
-    int result = vm.run(false);
-    std::cout << "  Executed bytecode for sum(1..5) -> result = " << result << "\n\n";
-}
-
-} // namespace lab2
-
-// ============================================================================
-// 实验 3：热点检测（调用计数 + 回边计数）与类型/分支 Profiling
-// ============================================================================
-namespace lab3 {
-
-struct ProfileData {
-    int invocation_count = 0;
-    int back_edge_count = 0;
-    bool compiled = false;
-    std::unordered_map<std::string, int> type_hist;
-    int branch_taken = 0;
-    int branch_not_taken = 0;
-};
-
-class Profiler {
-    std::unordered_map<std::string, ProfileData> table_;
-    const int hot_threshold_ = 100;
-
-public:
-    bool on_enter(const std::string& fn, const std::string& arg_type) {
-        auto& p = table_[fn];
-        p.invocation_count++;
-        p.type_hist[arg_type]++;
-        if (!p.compiled && (p.invocation_count + p.back_edge_count) >= hot_threshold_) {
-            p.compiled = true;
-            return true;
-        }
-        return false;
-    }
-
-    bool on_back_edge(const std::string& fn, bool cond_taken) {
-        auto& p = table_[fn];
-        p.back_edge_count++;
-        if (cond_taken) p.branch_taken++;
-        else p.branch_not_taken++;
-        if (!p.compiled && (p.invocation_count + p.back_edge_count) >= hot_threshold_) {
-            p.compiled = true;
-            return true;
-        }
-        return false;
-    }
-
-    void dump(const std::string& fn) const {
-        const auto& p = table_.at(fn);
-        std::cout << "  Profile[" << fn << "]: inv=" << p.invocation_count
-                  << ", back_edge=" << p.back_edge_count
-                  << ", compiled=" << (p.compiled ? "YES" : "NO")
-                  << ", branch_taken_ratio="
-                  << (100.0 * p.branch_taken / std::max(1, p.branch_taken + p.branch_not_taken))
-                  << "%\n    Type histogram: ";
-        for (const auto& [ty, cnt] : p.type_hist) {
-            std::cout << ty << "=" << cnt << " ";
-        }
-        std::cout << "\n";
-    }
-};
-
-void run() {
-    std::cout << "=== [Demo 3] Hot Code Detection (Invocation + Back-edge + Type/Branch Profile) ===\n";
-    Profiler prof;
-    // 函数仅调用 1 次，但内部循环跑了 120 次（靠 back_edge 变热！）
-    prof.on_enter("matrix_kernel", "int32");
-    for (int iter = 0; iter < 120; iter++) {
-        bool triggered = prof.on_back_edge("matrix_kernel", iter < 115);
-        if (triggered) {
-            std::cout << "  [Trigger] matrix_kernel became HOT at loop iteration " << iter
-                      << " (via back-edge counter)!\n";
-        }
-    }
-    prof.dump("matrix_kernel");
-    std::cout << "\n";
-}
-
-} // namespace lab3
-
-// ============================================================================
-// 实验 4：Method JIT（以整个函数/方法为编译单元，保留分支结构）
-// ============================================================================
-namespace lab4 {
-
-class MethodJITEngine {
-    struct FuncEntry {
-        int calls = 0;
-        bool is_compiled = false;
-        std::function<int(int)> interp_fn;
-        std::function<int(int)> compiled_fn;
-    };
-    std::unordered_map<std::string, FuncEntry> funcs_;
-    const int hot_threshold_ = 4;
-
-    // 模拟对整个函数 AST/IR 做静态编译（如内联、常量折叠、保留完整 if/else 分支）
-    std::function<int(int)> compile_whole_method(const std::string& name) {
-        std::cout << "  [MethodJIT] Compiling ENTIRE method '" << name
-                  << "' (both true & false branches compiled, CFG preserved)\n";
-        return [](int x) {
-            // 编译优化后的等价原生机器码（含两个分支）
-            if (x < 100) return x;       // 原 (x + 1) - 1 被优化为 x
-            else return x + 101;         // 原 (x + 1) + 100 被优化为 x + 101
-        };
-    }
-
-public:
-    void register_method(const std::string& name, std::function<int(int)> fn) {
-        funcs_[name] = {0, false, std::move(fn), nullptr};
-    }
-
-    int invoke(const std::string& name, int x) {
-        auto& f = funcs_.at(name);
-        f.calls++;
-        if (!f.is_compiled && f.calls >= hot_threshold_) {
-            f.compiled_fn = compile_whole_method(name);
-            f.is_compiled = true;
-        }
-        return f.is_compiled ? f.compiled_fn(x) : f.interp_fn(x);
-    }
-};
-
-void run() {
-    std::cout << "=== [Demo 4] Method JIT (Function-Granularity Compilation) ===\n";
-    MethodJITEngine engine;
-    engine.register_method("compute", [](int x) {
-        int y = x + 1;
-        if (x < 100) return y - 1;
-        else return y + 100;
-    });
-    for (int i = 1; i <= 5; i++) {
-        int arg = (i == 5) ? 200 : i * 10;
-        int res = engine.invoke("compute", arg);
-        std::cout << "  call #" << i << " compute(" << arg << ") = " << res << "\n";
-    }
-    std::cout << "\n";
-}
-
-} // namespace lab4
-
-// ============================================================================
-// 实验 5：Tracing JIT（录制跨函数热路径 Trace、生成线性代码与 Guard 侧出口）
-// ============================================================================
-namespace lab5 {
-
-int helper_f(int y) { return y - 1; }
-
-int slow_interpreter_main(int x) {
-    int y = x + 1;
-    if (x < 100) return helper_f(y);
-    else return y + 100;
-}
-
-class TracingJIT {
-    bool compiled_ = false;
-    std::vector<std::string> trace_log_;
-    std::function<bool(int, int&)> trace_code_; // 返回 false 表示 Guard 失败
-
-public:
-    void record_and_compile_hot_trace(int sample_x) {
-        trace_log_.clear();
-        std::cout << "  [TracingJIT] Recording linear execution trace for sample x=" << sample_x << ":\n";
-        // 录制实际走过的路径（自动跨过程内联 helper_f，完全跳过未走的 else 分支）
-        trace_log_.push_back("y = x + 1");
-        if (sample_x < 100) {
-            trace_log_.push_back("guard(x < 100)");
-            trace_log_.push_back("inline helper_f: z = y - 1");
-            trace_log_.push_back("return z");
-        }
-        for (const auto& line : trace_log_) {
-            std::cout << "    trace> " << line << "\n";
-        }
-        std::cout << "  [TracingJIT] Optimized linear trace (hoist guard + simplify y-1 => x):\n"
-                     "    opt> guard(x < 100)\n    opt> return x\n";
-
-        trace_code_ = [](int x, int& out) -> bool {
-            if (!(x < 100)) return false; // Guard 失败 -> Side Exit!
-            out = x;                      // 化简后的极速线性指令
-            return true;
-        };
-        compiled_ = true;
-    }
-
-    int execute(int x) {
-        if (compiled_) {
-            int out = 0;
-            if (trace_code_(x, out)) {
-                return out;
-            }
-            std::cout << "  [TracingJIT] Side Exit! guard(x < 100) failed at x=" << x
-                      << " -> fallback to interpreter\n";
-        }
-        return slow_interpreter_main(x);
-    }
-};
-
-void run() {
-    std::cout << "=== [Demo 5] Tracing JIT (Interprocedural Trace + Guard Side Exit) ===\n";
-    TracingJIT tjit;
-    tjit.record_and_compile_hot_trace(42);
-    int r1 = tjit.execute(42);
-    std::cout << "  exec(42)  = " << r1 << "\n";
-    int r2 = tjit.execute(99);
-    std::cout << "  exec(99)  = " << r2 << "\n";
-    int r3 = tjit.execute(150);
-    std::cout << "  exec(150) = " << r3 << "\n\n";
-}
-
-} // namespace lab5
-
-// ============================================================================
-// 实验 6：多层 JIT（4 级 Tier-up）+ 循环中途 OSR（栈上替换）
-// ============================================================================
-namespace lab6 {
-
-enum class Tier { INTERPRETER, BASELINE, OPTIMIZING, FTL };
-
-const char* tier_name(Tier t) {
-    switch (t) {
-        case Tier::INTERPRETER: return "LLInt(Interpreter)";
-        case Tier::BASELINE:    return "Baseline JIT";
-        case Tier::OPTIMIZING:  return "DFG(Optimizing) JIT";
-        case Tier::FTL:         return "FTL(Aggressive) JIT";
-    }
-    return "Unknown";
-}
-
-// 模拟单个长循环函数在运行中途发生 OSR 栈上替换
-void run_long_loop_with_osr(int total_iters) {
-    Tier current_tier = Tier::INTERPRETER;
-    // 解释器栈帧中的局部变量状态
-    int64_t interp_i = 0;
-    int64_t interp_acc = 0;
-
-    // 原生编译栈帧（物理寄存器映射）
-    int64_t native_reg_i = 0;
-    int64_t native_reg_acc = 0;
-
-    auto check_tier_up = [&](int64_t back_edges) -> bool {
-        Tier next = current_tier;
-        if (current_tier == Tier::INTERPRETER && back_edges >= 10) next = Tier::BASELINE;
-        else if (current_tier == Tier::BASELINE && back_edges >= 50) next = Tier::OPTIMIZING;
-        else if (current_tier == Tier::OPTIMIZING && back_edges >= 200) next = Tier::FTL;
-
-        if (next != current_tier) {
-            std::cout << "  [OSR Tier-Up at iter=" << back_edges << "] "
-                      << tier_name(current_tier) << " ===> " << tier_name(next)
-                      << " (migrating frame: i=" << interp_i << ", acc=" << interp_acc << ")\n";
-            current_tier = next;
-            return true;
-        }
-        return false;
-    };
-
-    // 第一阶段：在解释器 / Baseline 中执行直到升级为 OPTIMIZING，然后通过 OSR 切入原生帧
-    while (interp_i < total_iters) {
-        if (current_tier == Tier::OPTIMIZING || current_tier == Tier::FTL) {
-            // 发生 OSR：将解释器栈帧状态装入原生寄存器
-            native_reg_i = interp_i;
-            native_reg_acc = interp_acc;
-            while (native_reg_i < total_iters) {
-                native_reg_acc += native_reg_i * 2 + 1;
-                native_reg_i++;
-                // 检查是否进一步在原生代码内升级到 FTL
-                if (current_tier == Tier::OPTIMIZING && native_reg_i == 200) {
-                    interp_i = native_reg_i;
-                    interp_acc = native_reg_acc;
-                    check_tier_up(native_reg_i);
-                }
-            }
-            interp_i = native_reg_i;
-            interp_acc = native_reg_acc;
-            break;
-        }
-        interp_acc += interp_i * 2 + 1;
-        interp_i++;
-        check_tier_up(interp_i);
-    }
-
-    std::cout << "  Final tier=" << tier_name(current_tier)
-              << ", total_iters=" << total_iters << ", acc=" << interp_acc << "\n\n";
-}
-
-void run() {
-    std::cout << "=== [Demo 6] Multi-Tier JIT & On-Stack Replacement (OSR) ===\n";
-    run_long_loop_with_osr(500);
-}
-
-} // namespace lab6
-
-// ============================================================================
-// 实验 7：去优化（Deoptimization）、栈帧重构与去优化风暴（Deopt Loop）防抖
-// ============================================================================
-namespace lab7 {
-
-struct Value {
-    enum class Kind { INT, DOUBLE } kind;
-    int64_t i = 0;
-    double d = 0.0;
-};
-
-struct DeoptMetadata {
-    int bytecode_pc;
-    std::string inline_caller;
-    std::string inline_callee;
-    std::string assumption_desc;
-};
-
-class SpeculativeEngine {
-    bool has_speculative_code_ = true;
-    bool allow_int_only_spec_ = true;
-    int deopt_count_ = 0;
-    const int max_deopt_before_polymorphic_ = 2;
-
-    double slow_interpret_from_pc(int pc, const Value& x, double extra_offset) {
-        std::cout << "    [Interpreter Resumed @ pc=" << pc << "] executing generic path...\n";
-        double xv = (x.kind == Value::Kind::INT) ? static_cast<double>(x.i) : x.d;
-        return xv * 2.0 + extra_offset;
-    }
-
-public:
-    double execute(const Value& x) {
-        if (has_speculative_code_ && allow_int_only_spec_) {
-            // 假设 x 永远是 INT 且不溢出；同时内联了 callee(x) = x * 2
-            DeoptMetadata meta{14, "main", "scale_by_two", "x.kind == INT"};
-            if (x.kind != Value::Kind::INT) {
-                deopt_count_++;
-                std::cout << "  [DEOPT #" << deopt_count_ << "] Assumption violated ("
-                          << meta.assumption_desc << ") inside inlined "
-                          << meta.inline_caller << " -> " << meta.inline_callee << "\n";
-                // 使用 DeoptMetadata 重构解释器栈帧并从 pc=14 续跑
-                double res = slow_interpret_from_pc(meta.bytecode_pc, x, 1.0);
-
-                if (deopt_count_ >= max_deopt_before_polymorphic_) {
-                    allow_int_only_spec_ = false;
-                    std::cout << "  [Anti-Thrashing] Too many deopts! Recompiling with "
-                                 "polymorphic/generic numeric path (disabling INT-only spec).\n";
-                }
-                return res;
-            }
-            return static_cast<double>(x.i * 2 + 1);
-        }
-        // 多态/通用编译路径（不再对 INT 做乐观假设，避免再次 Deopt）
-        double xv = (x.kind == Value::Kind::INT) ? static_cast<double>(x.i) : x.d;
-        return xv * 2.0 + 1.0;
-    }
-};
-
-void run() {
-    std::cout << "=== [Demo 7] Deoptimization, Frame Reconstruction & Anti-Thrashing ===\n";
-    SpeculativeEngine eng;
-    double v1 = eng.execute({Value::Kind::INT, 10, 0.0});
-    std::cout << "  exec(INT 10)    = " << v1 << "\n";
-    double v2 = eng.execute({Value::Kind::DOUBLE, 0, 3.5});
-    std::cout << "  exec(DOUBLE 3.5)= " << v2 << "\n";
-    double v3 = eng.execute({Value::Kind::DOUBLE, 0, 4.5});
-    std::cout << "  exec(DOUBLE 4.5)= " << v3 << "\n";
-    double v4 = eng.execute({Value::Kind::DOUBLE, 0, 5.5});
-    std::cout << "  exec(DOUBLE 5.5)= " << v4 << " (no deopt!)\n\n";
-}
-
-} // namespace lab7
-
-// ============================================================================
-// 实验 8：Guard Hoisting（含副作用边界）、代数化简 + 隐藏类 Shape & 内联缓存 IC
-// ============================================================================
-namespace lab8 {
-
-struct TraceOp {
-    enum class Kind { ADD, SUB, MUL, ASSIGN, GUARD, PRINT_EFFECT, RET } kind;
-    std::string dst, src1, src2;
-    bool is_pure() const { return kind != Kind::PRINT_EFFECT && kind != Kind::RET; }
-};
-
-void demo_trace_optimizations() {
-    std::cout << "=== [Demo 8A] Guard Hoisting (with Side-Effect Barrier) & Algebraic Opt ===\n";
-    std::vector<TraceOp> ir = {
-        {TraceOp::Kind::ADD, "y", "x", "1"},
-        {TraceOp::Kind::GUARD, "", "x < 100", ""},
-        {TraceOp::Kind::SUB, "z", "y", "1"},
-        {TraceOp::Kind::MUL, "w", "z", "1"},
-        {TraceOp::Kind::PRINT_EFFECT, "", "log(w)", ""},
-        {TraceOp::Kind::GUARD, "", "w >= 0", ""}, // 注意：不能跨过 PRINT_EFFECT 提升！
-        {TraceOp::Kind::RET, "", "w", ""}
-    };
-
-    // 1. 仅在无外部副作用的纯指令区间内将 Guard 提前（不可跨越 PRINT_EFFECT）
-    std::vector<TraceOp> hoisted;
-    std::vector<TraceOp> pure_guards, pure_body;
-    for (const auto& op : ir) {
-        if (op.kind == TraceOp::Kind::GUARD) {
-            pure_guards.push_back(op);
-        } else if (op.is_pure()) {
-            pure_body.push_back(op);
-        } else {
-            // 遇到副作用或 RET：先输出当前段收集到的 guard，再输出 pure_body，最后输出当前屏障指令
-            hoisted.insert(hoisted.end(), pure_guards.begin(), pure_guards.end());
-            hoisted.insert(hoisted.end(), pure_body.begin(), pure_body.end());
-            pure_guards.clear();
-            pure_body.clear();
-            hoisted.push_back(op);
-        }
-    }
-
-    // 2. 乘以 1 与代数化简
-    for (auto& op : hoisted) {
-        if (op.kind == TraceOp::Kind::MUL && op.src2 == "1") {
-            op.kind = TraceOp::Kind::ASSIGN;
-            op.src2 = "";
-        }
-    }
-
-    std::cout << "  Trace after side-effect-safe Guard Hoisting & Mul-1 Simplification:\n";
-    for (const auto& op : hoisted) {
-        if (op.kind == TraceOp::Kind::GUARD) std::cout << "    GUARD(" << op.src1 << ")\n";
-        else if (op.kind == TraceOp::Kind::ADD) std::cout << "    " << op.dst << " = " << op.src1 << " + " << op.src2 << "\n";
-        else if (op.kind == TraceOp::Kind::SUB) std::cout << "    " << op.dst << " = " << op.src1 << " - " << op.src2 << "\n";
-        else if (op.kind == TraceOp::Kind::ASSIGN) std::cout << "    " << op.dst << " = " << op.src1 << "  [simplified from *1]\n";
-        else if (op.kind == TraceOp::Kind::PRINT_EFFECT) std::cout << "    SIDE_EFFECT(" << op.src1 << ")  <-- guard barrier\n";
-        else if (op.kind == TraceOp::Kind::RET) std::cout << "    RETURN " << op.src1 << "\n";
-    }
-}
-
-// 模拟 Shape (Hidden Class) 与 Inline Cache 状态演化
-struct Shape {
-    int id;
-    std::unordered_map<std::string, int> prop_offsets;
-};
-
-struct JSObject {
-    const Shape* shape;
-    std::vector<int> slots;
-};
-
-class InlineCacheSite {
-    enum class State { UNINITIALIZED, MONOMORPHIC, POLYMORPHIC, MEGAMORPHIC };
-    State state_ = State::UNINITIALIZED;
-    std::vector<std::pair<int, int>> cache_; // (shape_id, offset)
-    const size_t max_poly_ = 3;
-
-public:
-    int read_prop(const JSObject& obj, const std::string& prop, int& lookups) {
-        lookups++;
-        for (const auto& [sid, off] : cache_) {
-            if (sid == obj.shape->id) {
-                return obj.slots[off]; // IC 命中! 直接 O(1) 数组偏移访问
-            }
-        }
-        // IC Miss -> 慢路径查找 Shape 字典
-        lookups += 5;
-        int off = obj.shape->prop_offsets.at(prop);
-        if (state_ != State::MEGAMORPHIC) {
-            cache_.push_back({obj.shape->id, off});
-            if (cache_.size() == 1) state_ = State::MONOMORPHIC;
-            else if (cache_.size() <= max_poly_) state_ = State::POLYMORPHIC;
-            else {
-                state_ = State::MEGAMORPHIC;
-                cache_.clear();
-                std::cout << "  [IC] Exceeded " << max_poly_ << " shapes -> transitioned to MEGAMORPHIC!\n";
-            }
-        }
-        return obj.slots[off];
-    }
-
-    const char* state_name() const {
-        switch (state_) {
-            case State::UNINITIALIZED: return "UNINITIALIZED";
-            case State::MONOMORPHIC:   return "MONOMORPHIC";
-            case State::POLYMORPHIC:   return "POLYMORPHIC";
-            case State::MEGAMORPHIC:   return "MEGAMORPHIC";
-        }
-        return "";
-    }
-};
-
-void demo_shape_and_ic() {
-    std::cout << "\n=== [Demo 8B] Hidden Class (Shape) & Inline Cache Evolution ===\n";
-    Shape s_xy{1, {{"x", 0}, {"y", 1}}};
-    Shape s_yx{2, {{"y", 0}, {"x", 1}}};
-    Shape s_xyz{3, {{"x", 0}, {"y", 1}, {"z", 2}}};
-    Shape s_wx{4, {{"w", 0}, {"x", 1}}};
-
-    JSObject a{&s_xy, {10, 20}};
-    JSObject b{&s_xy, {30, 40}};
-    JSObject c{&s_yx, {50, 60}};
-    JSObject d{&s_xyz, {70, 80, 90}};
-    JSObject e{&s_wx, {100, 110}};
-
-    InlineCacheSite ic;
-    int cost = 0;
-    int va = ic.read_prop(a, "x", cost);
-    std::cout << "  read a.x=" << va << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
-    cost = 0; int vb = ic.read_prop(b, "x", cost);
-    std::cout << "  read b.x=" << vb << " (state=" << ic.state_name() << ", cost=" << cost << " <- IC HIT!)\n";
-    cost = 0; int vc = ic.read_prop(c, "x", cost);
-    std::cout << "  read c.x=" << vc << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
-    cost = 0; int vd = ic.read_prop(d, "x", cost);
-    std::cout << "  read d.x=" << vd << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
-    cost = 0; int ve = ic.read_prop(e, "x", cost);
-    std::cout << "  read e.x=" << ve << " (state=" << ic.state_name() << ", cost=" << cost << ")\n";
-}
-
-void run() {
-    demo_trace_optimizations();
-    demo_shape_and_ic();
-    std::cout << "\n";
-}
-
-} // namespace lab8
-
-int main() {
-    lab1::run();
-    lab2::run();
-    lab3::run();
-    lab4::run();
-    lab5::run();
-    lab6::run();
-    lab7::run();
-    lab8::run();
-    return 0;
-}
-```
-
-### 编译与实测输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra dynamic_compilers_lab.cpp -o dynamic_compilers_lab && ./dynamic_compilers_lab`（GCC 13.3.0）实测，零警告编译通过，输出如下：
-
-```text
-=== [Demo 1] Dynamic Dispatch vs JIT Type Specialization ===
-  [Lab1] Call #5: observed 100% (INT, INT) -> JIT specialized fast path generated!
-  First 5 calls (cold slow path) dispatch steps: 20
-  Next  5 calls (JIT specialized) dispatch steps: 5, last result = 110
-  [Lab1] Guard failed! Deoptimizing back to slow path.
-  String call result = "hello jit" (fallback steps=5)
-
-=== [Demo 2] Bytecode Compiler & Stack VM (cPython Model) ===
-  Executed bytecode for sum(1..5) -> result = 15
-
-=== [Demo 3] Hot Code Detection (Invocation + Back-edge + Type/Branch Profile) ===
-  [Trigger] matrix_kernel became HOT at loop iteration 98 (via back-edge counter)!
-  Profile[matrix_kernel]: inv=1, back_edge=120, compiled=YES, branch_taken_ratio=95.8333%
-    Type histogram: int32=1 
-
-=== [Demo 4] Method JIT (Function-Granularity Compilation) ===
-  call #1 compute(10) = 10
-  call #2 compute(20) = 20
-  call #3 compute(30) = 30
-  [MethodJIT] Compiling ENTIRE method 'compute' (both true & false branches compiled, CFG preserved)
-  call #4 compute(40) = 40
-  call #5 compute(200) = 301
-
-=== [Demo 5] Tracing JIT (Interprocedural Trace + Guard Side Exit) ===
-  [TracingJIT] Recording linear execution trace for sample x=42:
-    trace> y = x + 1
-    trace> guard(x < 100)
-    trace> inline helper_f: z = y - 1
-    trace> return z
-  [TracingJIT] Optimized linear trace (hoist guard + simplify y-1 => x):
-    opt> guard(x < 100)
-    opt> return x
-  exec(42)  = 42
-  exec(99)  = 99
-  [TracingJIT] Side Exit! guard(x < 100) failed at x=150 -> fallback to interpreter
-  exec(150) = 251
-
-=== [Demo 6] Multi-Tier JIT & On-Stack Replacement (OSR) ===
-  [OSR Tier-Up at iter=10] LLInt(Interpreter) ===> Baseline JIT (migrating frame: i=10, acc=100)
-  [OSR Tier-Up at iter=50] Baseline JIT ===> DFG(Optimizing) JIT (migrating frame: i=50, acc=2500)
-  [OSR Tier-Up at iter=200] DFG(Optimizing) JIT ===> FTL(Aggressive) JIT (migrating frame: i=200, acc=40000)
-  Final tier=FTL(Aggressive) JIT, total_iters=500, acc=250000
-
-=== [Demo 7] Deoptimization, Frame Reconstruction & Anti-Thrashing ===
-  exec(INT 10)    = 21
-  [DEOPT #1] Assumption violated (x.kind == INT) inside inlined main -> scale_by_two
-    [Interpreter Resumed @ pc=14] executing generic path...
-  exec(DOUBLE 3.5)= 8
-  [DEOPT #2] Assumption violated (x.kind == INT) inside inlined main -> scale_by_two
-    [Interpreter Resumed @ pc=14] executing generic path...
-  [Anti-Thrashing] Too many deopts! Recompiling with polymorphic/generic numeric path (disabling INT-only spec).
-  exec(DOUBLE 4.5)= 10
-  exec(DOUBLE 5.5)= 12 (no deopt!)
-
-=== [Demo 8A] Guard Hoisting (with Side-Effect Barrier) & Algebraic Opt ===
-  Trace after side-effect-safe Guard Hoisting & Mul-1 Simplification:
-    GUARD(x < 100)
-    y = x + 1
-    z = y - 1
-    w = z  [simplified from *1]
-    SIDE_EFFECT(log(w))  <-- guard barrier
-    GUARD(w >= 0)
-    RETURN w
-
-=== [Demo 8B] Hidden Class (Shape) & Inline Cache Evolution ===
-  read a.x=10 (state=MONOMORPHIC, cost=6)
-  read b.x=30 (state=MONOMORPHIC, cost=1 <- IC HIT!)
-  read c.x=60 (state=POLYMORPHIC, cost=6)
-  read d.x=70 (state=POLYMORPHIC, cost=6)
-  [IC] Exceeded 3 shapes -> transitioned to MEGAMORPHIC!
-  read e.x=110 (state=MEGAMORPHIC, cost=6)
+## 九、全套 C++17 独立实验源码索引与编译指南
+
+为方便边学边练，本文的 9 份教学实验均已拆分为**各自独立、零第三方依赖、带完整 `main()` 入口的 C++17 单文件源码**，分别嵌入对应原理章节并已在 **GCC 13.3.0** 上实测零警告编译运行通过：
+
+| 源码文件 | 所在章节 | 核心实验内容 |
+| :--- | :--- | :--- |
+| `01_aot_vs_jit.cpp` | [2.1 解剖 `a + b`](#21-解剖看似无害的一行-pythona--b) | 动态类型派发开销 vs JIT 观测 `(INT, INT)` 稳定后的特化快路径与 Guard 回退 |
+| `02_bytecode_interpreter.cpp` | [2.4 解释器分派](#24-扩展深水区解释器分派引擎性能之战switch-vs-computed-goto与-pep-659-特化) | 前端字节码生成 + 栈式虚拟机执行 `sum(1..5)`（模拟 cPython 架构） |
+| `03_profiling_hot_code.cpp` | [3.2 Profiling 采样](#32-profiling-怎么采样计数器回边与硬件采样) | 调用计数 + 循环回边计数触发热点 + 分支命中率与类型直方图 |
+| `04_multi_tier_osr.cpp` | [3.4 OSR 栈上替换](#34-硬核原理osron-stack-replacement栈上替换如何给飞行中的飞机换引擎) | `LLInt -> Baseline -> DFG -> FTL` 4 级升级与长循环中途 OSR 栈帧迁移 |
+| `05_method_jit.cpp` | [4.1 Method JIT](#41-method-jit方法级-jit) | 函数级整方法编译（保留完整 `if/else` CFG）与调用表缓存 |
+| `06_tracing_jit.cpp` | [4.2 Tracing JIT](#42-tracing-jit追踪-jit) | 跨过程热路径 Trace 录制（自动内联 `helper_f`）与 Guard 侧出口回退 |
+| `07_guard_optimization.cpp` | [5.1 Guard 与提前](#51-guard-机制与-guard-hoisting守卫提升) | 严格遵守副作用屏障的 Guard Hoisting 与代数化简（`z * 1 => z`） |
+| `08_deoptimization.cpp` | [6.3 去优化风暴](#63-警惕去优化风暴deopt-thrashing与防抖策略) | 内联栈帧 `DeoptMetadata` PC 恢复 + 连续去优化熔断降级至多态路径 |
+| `09_shape_and_inline_cache.cpp` | [7.3 内联缓存](#73-内联缓存inline-caching-ic从单态到超态的-10-倍性能断崖) | Hidden Class (`Shape`) 与内联缓存 `MONOMORPHIC -> POLYMORPHIC -> MEGAMORPHIC` 演化 |
+
+任选其中一份代码保存为 `<name>.cpp`，使用如下统一命令即可本地编译运行（零警告通过）：
+
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra <name>.cpp -o <name> && ./<name>
 ```
 
 ---
