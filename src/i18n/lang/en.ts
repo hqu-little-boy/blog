@@ -8,6 +8,7 @@ export default {
     about: "About",
     tools: "Render",
     compile: "Compile",
+    stats: "Stats",
     archives: "Archives",
     search: "Search",
   },
@@ -66,6 +67,10 @@ export default {
     compileTitle: "Online Compiler",
     compileDesc:
       "Online C, C++, and Rust compiler with assembly inspection and execution.",
+
+    statsTitle: "Activity & Stats",
+    statsDesc:
+      "Daily contribution heatmap, writing streaks, and topic distribution.",
 
     searchTitle: "Search",
     searchDesc: "Search any article ...",

@@ -1,0 +1,1344 @@
+---
+import { getCollection } from "astro:content";
+import { getRelativeLocaleUrl } from "astro:i18n";
+import Layout from "@/layouts/Layout.astro";
+import Header from "@/components/Header.astro";
+import Breadcrumb from "@/components/Breadcrumb.astro";
+import Main from "@/components/Main.astro";
+import Footer from "@/components/Footer.astro";
+import IconArrowRight from "@/assets/icons/IconArrowRight.svg";
+import { getBlogStats } from "@/utils/getBlogStats";
+import { useTranslations } from "@/i18n";
+import config from "@/config";
+
+const locale = Astro.currentLocale ?? config.site.lang;
+const isZh = locale === "zh";
+const t = useTranslations(locale);
+
+const posts = await getCollection("posts");
+const stats = getBlogStats(posts, locale);
+
+const defaultMode = stats.hasGitHistory ? "commits" : "posts";
+const defaultActiveDate =
+  stats.dayDetails[stats.todayKey]?.dateKey ??
+  stats.recentActiveDays[0]?.dateKey ??
+  stats.todayKey;
+
+const formatChars = (chars: number) => {
+  if (isZh) {
+    if (chars >= 10000) {
+      return `${(chars / 10000).toFixed(1)} 万`;
+    }
+    return chars.toLocaleString("zh-CN");
+  }
+  if (chars >= 1000) {
+    return `${(chars / 1000).toFixed(1)}k`;
+  }
+  return chars.toLocaleString("en-US");
+};
+
+const readingHours = Math.max(1, Math.round(stats.totalReadingMinutes / 60));
+
+const monthNames = isZh
+  ? [
+      "1月",
+      "2月",
+      "3月",
+      "4月",
+      "5月",
+      "6月",
+      "7月",
+      "8月",
+      "9月",
+      "10月",
+      "11月",
+      "12月",
+    ]
+  : [
+      "Jan",
+      "Feb",
+      "Mar",
+      "Apr",
+      "May",
+      "Jun",
+      "Jul",
+      "Aug",
+      "Sep",
+      "Oct",
+      "Nov",
+      "Dec",
+    ];
+
+const weekdayShortLabels = isZh
+  ? ["一", "二", "三", "四", "五", "六", "日"]
+  : ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+const daypartLabels: Record<string, string> = isZh
+  ? {
+      morning: "清晨上午 05–12",
+      afternoon: "午后时光 12–18",
+      evening: "晚间创作 18–23",
+      night: "深夜时刻 23–05",
+    }
+  : {
+      morning: "Morning 05–12",
+      afternoon: "Afternoon 12–18",
+      evening: "Evening 18–23",
+      night: "Night 23–05",
+    };
+
+const primaryRhythmValues = stats.weekdayStats.map(w =>
+  stats.hasGitHistory ? w.commitCount : w.postCount
+);
+const maxWeekdayVal = Math.max(1, ...primaryRhythmValues);
+
+const totalDaypartCount = Math.max(
+  1,
+  stats.daypartStats.reduce(
+    (sum, d) => sum + (stats.hasGitHistory ? d.commitCount : d.postCount),
+    0
+  )
+);
+
+const initialDayDetail = stats.dayDetails[defaultActiveDate] ?? {
+  dateKey: defaultActiveDate,
+  posts: [],
+  commits: [],
+};
+
+const primarySummary =
+  defaultMode === "commits" ? stats.commitSummary : stats.postSummary;
+
+const clientPayload = {
+  locale,
+  timezone: stats.timezone,
+  defaultMode,
+  defaultActiveDate,
+  commitSummary: stats.commitSummary,
+  postSummary: stats.postSummary,
+  dayDetails: stats.dayDetails,
+};
+---
+
+<Layout title={`${t.pages.statsTitle} | ${config.site.title}`}>
+  <Header />
+  <Breadcrumb />
+
+  <Main pageTitle={t.pages.statsTitle} pageDesc={t.pages.statsDesc}>
+    <div class="mt-2 flex flex-col gap-5 sm:gap-6">
+      <!-- 1. KPI Bento Grid (GitHub & LeetCode Summary Style) -->
+      <section
+        aria-label={isZh ? "总览统计" : "Overview Metrics"}
+        class="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-3.5"
+      >
+        <!-- Card 1: Total Articles -->
+        <div
+          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-on-surface-variant text-xs font-medium">
+              {isZh ? "累计文章" : "Articles"}
+            </span>
+            <span
+              class="bg-primary-container text-on-primary-container flex size-8 shrink-0 items-center justify-center rounded-full"
+            >
+              <svg
+                class="size-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path
+                  d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"
+                ></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="16" y1="13" x2="8" y2="13"></line>
+                <line x1="16" y1="17" x2="8" y2="17"></line>
+              </svg>
+            </span>
+          </div>
+          <div class="mt-3 flex items-baseline gap-1.5">
+            <span
+              class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
+            >
+              {stats.totalPosts}
+            </span>
+            <span class="text-on-surface-variant text-xs font-medium">
+              {isZh ? "篇" : "posts"}
+            </span>
+          </div>
+          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
+            {
+              stats.totalUpdates > 0
+                ? isZh
+                  ? `含 ${stats.totalUpdates} 次修订 · ${stats.totalTags} 标签`
+                  : `${stats.totalUpdates} updates · ${stats.totalTags} tags`
+                : isZh
+                  ? `覆盖 ${stats.totalTags} 个技术标签`
+                  : `${stats.totalTags} unique tags`
+            }
+          </p>
+        </div>
+
+        <!-- Card 2: Total Words -->
+        <div
+          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-on-surface-variant text-xs font-medium">
+              {isZh ? "累计字数" : "Total Words"}
+            </span>
+            <span
+              class="bg-secondary-container text-on-secondary-container flex size-8 shrink-0 items-center justify-center rounded-full"
+            >
+              <svg
+                class="size-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M12 20h9"></path>
+                <path
+                  d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"
+                ></path>
+              </svg>
+            </span>
+          </div>
+          <div class="mt-3 flex items-baseline gap-1.5">
+            <span
+              class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
+            >
+              {formatChars(stats.totalChars)}
+            </span>
+            <span class="text-on-surface-variant text-xs font-medium">
+              {isZh ? "字" : "chars"}
+            </span>
+          </div>
+          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
+            {
+              isZh
+                ? `篇均 ${formatChars(stats.avgCharsPerPost)} · 约 ${readingHours}h 阅读`
+                : `Avg ${formatChars(stats.avgCharsPerPost)} · ~${readingHours}h read`
+            }
+          </p>
+        </div>
+
+        <!-- Card 3: Total Commits / Active Records -->
+        <div
+          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-on-surface-variant text-xs font-medium">
+              {
+                stats.hasGitHistory
+                  ? isZh
+                    ? "仓库提交"
+                    : "Commits"
+                  : isZh
+                    ? "活跃天数"
+                    : "Active Days"
+              }
+            </span>
+            <span
+              class="bg-tertiary-container text-on-tertiary-container flex size-8 shrink-0 items-center justify-center rounded-full"
+            >
+              <svg
+                class="size-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <circle cx="12" cy="12" r="3"></circle>
+                <line x1="3" y1="12" x2="9" y2="12"></line>
+                <line x1="15" y1="12" x2="21" y2="12"></line>
+              </svg>
+            </span>
+          </div>
+          <div class="mt-3 flex items-baseline gap-1.5">
+            <span
+              class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
+            >
+              {
+                stats.hasGitHistory
+                  ? stats.commitSummary.total
+                  : stats.postSummary.activeDays
+              }
+            </span>
+            <span class="text-on-surface-variant text-xs font-medium">
+              {
+                stats.hasGitHistory
+                  ? isZh
+                    ? "次"
+                    : "total"
+                  : isZh
+                    ? "天"
+                    : "days"
+              }
+            </span>
+          </div>
+          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
+            {
+              stats.hasGitHistory
+                ? isZh
+                  ? `${stats.commitSummary.activeDays} 天有提交 · 峰值 ${stats.commitSummary.maxDayCount} 次`
+                  : `${stats.commitSummary.activeDays} active days · peak ${stats.commitSummary.maxDayCount}`
+                : isZh
+                  ? `单日最多 ${stats.postSummary.maxDayCount} 篇`
+                  : `Peak ${stats.postSummary.maxDayCount} posts/day`
+            }
+          </p>
+        </div>
+
+        <!-- Card 4: Streak (LeetCode Style) -->
+        <div
+          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-on-surface-variant text-xs font-medium">
+              {isZh ? "连续记录" : "Max Streak"}
+            </span>
+            <span
+              class="flex size-8 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+            >
+              <svg
+                class="size-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path
+                  d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"
+                ></path>
+              </svg>
+            </span>
+          </div>
+          <div class="mt-3 flex items-baseline gap-1.5">
+            <span
+              id="kpi-longest-streak"
+              class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
+            >
+              {primarySummary.longestStreak}
+            </span>
+            <span class="text-on-surface-variant text-xs font-medium">
+              {isZh ? "天最长" : "days best"}
+            </span>
+          </div>
+          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
+            <span id="kpi-current-streak-text">
+              {
+                isZh
+                  ? `当前连续 ${primarySummary.currentStreak} 天`
+                  : `Current streak: ${primarySummary.currentStreak}d`
+              }
+            </span>
+          </p>
+        </div>
+      </section>
+
+      <!-- 2. Green Contribution Heatmap Card (GitHub / LeetCode Profile Style) -->
+      <section
+        id="stats-heatmap-card"
+        class="bg-surface-container-low dark:bg-surface-container relative rounded-[24px] p-5 shadow-xs sm:rounded-[28px] sm:p-6"
+      >
+        <!-- Header & Mode Switcher -->
+        <div
+          class="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"
+        >
+          <div class="flex items-center gap-3">
+            <div
+              class="flex size-9 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+            >
+              <svg
+                class="size-4.5"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <rect x="3" y="4" width="18" height="18" rx="3"></rect>
+                <line x1="16" y1="2" x2="16" y2="6"></line>
+                <line x1="8" y1="2" x2="8" y2="6"></line>
+                <line x1="3" y1="10" x2="21" y2="10"></line>
+              </svg>
+            </div>
+            <div>
+              <h2
+                class="text-on-surface text-base font-bold tracking-tight sm:text-lg"
+              >
+                {isZh ? "每日记录热力图" : "Contribution Calendar"}
+              </h2>
+              <p
+                id="heatmap-summary-text"
+                class="text-on-surface-variant text-xs font-medium"
+              >
+                {
+                  defaultMode === "commits"
+                    ? isZh
+                      ? `近一年共 ${stats.commitSummary.yearTotal} 次提交 · ${stats.commitSummary.yearActiveDays} 天活跃`
+                      : `${stats.commitSummary.yearTotal} commits in the last year · ${stats.commitSummary.yearActiveDays} active days`
+                    : isZh
+                      ? `近一年共 ${stats.postSummary.yearTotal} 篇创作记录 · ${stats.postSummary.yearActiveDays} 天活跃`
+                      : `${stats.postSummary.yearTotal} post records in the last year · ${stats.postSummary.yearActiveDays} active days`
+                }
+              </p>
+            </div>
+          </div>
+
+          {
+            stats.hasGitHistory && (
+              <div
+                class="bg-surface-container-high dark:bg-surface-container-highest/70 inline-flex self-start rounded-full p-1 sm:self-auto"
+                role="tablist"
+                aria-label={isZh ? "统计维度切换" : "Contribution Source"}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  data-heatmap-mode="commits"
+                  aria-selected={defaultMode === "commits" ? "true" : "false"}
+                  class:list={[
+                    "heatmap-mode-btn cursor-pointer rounded-full px-3.5 py-1 text-xs font-semibold transition-all duration-200 active:scale-95",
+                    defaultMode === "commits"
+                      ? "bg-primary text-on-primary shadow-xs"
+                      : "text-on-surface-variant hover:text-on-surface",
+                  ]}
+                >
+                  {isZh ? "仓库提交" : "Commits"}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-heatmap-mode="posts"
+                  aria-selected={defaultMode === "posts" ? "true" : "false"}
+                  class:list={[
+                    "heatmap-mode-btn cursor-pointer rounded-full px-3.5 py-1 text-xs font-semibold transition-all duration-200 active:scale-95",
+                    defaultMode === "posts"
+                      ? "bg-primary text-on-primary shadow-xs"
+                      : "text-on-surface-variant hover:text-on-surface",
+                  ]}
+                >
+                  {isZh ? "文章记录" : "Posts"}
+                </button>
+              </div>
+            )
+          }
+        </div>
+
+        <!-- Heatmap Matrix -->
+        <div class="relative mt-5">
+          <div class="flex items-start gap-2">
+            <!-- Weekday Labels (Mon / Wed / Fri aligned with rows 1, 3, 5) -->
+            <div
+              class="text-on-surface-variant/75 mt-[18px] grid shrink-0 grid-rows-7 gap-[2px] text-[10px] leading-[10px] font-medium select-none"
+              aria-hidden="true"
+            >
+              <span class="h-[10px]"></span>
+              <span class="flex h-[10px] items-center">
+                {isZh ? "一" : "Mon"}
+              </span>
+              <span class="h-[10px]"></span>
+              <span class="flex h-[10px] items-center">
+                {isZh ? "三" : "Wed"}
+              </span>
+              <span class="h-[10px]"></span>
+              <span class="flex h-[10px] items-center">
+                {isZh ? "五" : "Fri"}
+              </span>
+              <span class="h-[10px]"></span>
+            </div>
+
+            <!-- Scrollable 53-Week Grid -->
+            <div
+              id="heatmap-scroll"
+              class="source-scroll min-w-0 flex-1 overflow-x-auto pb-1.5"
+            >
+              <div class="inline-block min-w-max">
+                <!-- Month Header Row -->
+                <div
+                  class="text-on-surface-variant/80 mb-1.5 grid h-3 grid-cols-[repeat(53,10px)] gap-[2px] text-[10px] leading-3 font-medium select-none"
+                  aria-hidden="true"
+                >
+                  {
+                    stats.monthLabels.map(m => (
+                      <span
+                        style={`grid-column: ${m.weekIndex + 1} / span 3;`}
+                        class="whitespace-nowrap"
+                      >
+                        {monthNames[m.month]}
+                      </span>
+                    ))
+                  }
+                </div>
+
+                <!-- 53x7 Contribution Cells -->
+                <div
+                  id="heatmap-grid"
+                  class="grid grid-flow-col grid-rows-7 gap-[2px]"
+                  role="grid"
+                  aria-label={isZh ? "年度提交方格图" : "Yearly activity grid"}
+                >
+                  {
+                    stats.weeks.map(week =>
+                      week.map(cell => {
+                        const initialLevel =
+                          defaultMode === "commits"
+                            ? cell.commitLevel
+                            : cell.postLevel;
+                        const isSelected =
+                          !cell.isFuture && cell.dateKey === defaultActiveDate;
+
+                        return (
+                          <button
+                            type="button"
+                            disabled={cell.isFuture}
+                            data-date={cell.dateKey}
+                            data-future={cell.isFuture ? "true" : "false"}
+                            data-commit-count={cell.commitCount}
+                            data-commit-level={cell.commitLevel}
+                            data-post-count={cell.postCount}
+                            data-post-level={cell.postLevel}
+                            data-level={cell.isFuture ? 0 : initialLevel}
+                            data-selected={isSelected ? "true" : "false"}
+                            class:list={[
+                              "heatmap-cell size-[10px] rounded-[3px] transition-transform duration-150 focus-visible:outline-none",
+                              cell.isFuture
+                                ? "pointer-events-none opacity-0"
+                                : "cursor-pointer hover:scale-125",
+                            ]}
+                            aria-label={
+                              cell.isFuture
+                                ? undefined
+                                : `${cell.dateKey}: ${
+                                    defaultMode === "commits"
+                                      ? cell.commitCount
+                                      : cell.postCount
+                                  }`
+                            }
+                          />
+                        );
+                      })
+                    )
+                  }
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Floating Hover Tooltip -->
+          <div
+            id="heatmap-tooltip"
+            role="tooltip"
+            class="bg-on-surface text-surface pointer-events-none fixed z-50 hidden -translate-x-1/2 -translate-y-full rounded-xl px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shadow-md"
+          >
+          </div>
+        </div>
+
+        <!-- Legend & Active Mode Quick Chips -->
+        <div
+          class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        >
+          <div
+            class="text-on-surface-variant flex flex-wrap items-center gap-1.5"
+          >
+            <span
+              id="heatmap-peak-pill"
+              class="bg-surface-container-high dark:bg-surface-container-highest/70 rounded-full px-2.5 py-0.5 font-medium"
+            >
+              {
+                primarySummary.maxDayDate
+                  ? isZh
+                    ? `单日最高 ${primarySummary.maxDayCount} 次 (${primarySummary.maxDayDate})`
+                    : `Peak ${primarySummary.maxDayCount} on ${primarySummary.maxDayDate}`
+                  : isZh
+                    ? "暂无峰值记录"
+                    : "No activity yet"
+              }
+            </span>
+            <span class="text-on-surface-variant/70 hidden sm:inline">
+              {isZh ? "· 点击方格查看当日明细" : "· Click a square to inspect"}
+            </span>
+          </div>
+
+          <div
+            class="text-on-surface-variant flex items-center gap-1.5 select-none"
+            aria-label={isZh ? "活跃度图例" : "Activity intensity legend"}
+          >
+            <span>{isZh ? "少" : "Less"}</span>
+            <span
+              class="heatmap-legend-box size-[10px] rounded-[3px]"
+              data-level="0"></span>
+            <span
+              class="heatmap-legend-box size-[10px] rounded-[3px]"
+              data-level="1"></span>
+            <span
+              class="heatmap-legend-box size-[10px] rounded-[3px]"
+              data-level="2"></span>
+            <span
+              class="heatmap-legend-box size-[10px] rounded-[3px]"
+              data-level="3"></span>
+            <span
+              class="heatmap-legend-box size-[10px] rounded-[3px]"
+              data-level="4"></span>
+            <span>{isZh ? "多" : "More"}</span>
+          </div>
+        </div>
+
+        <!-- Selected Day Inspector Panel -->
+        <div
+          id="heatmap-day-inspector"
+          class="bg-surface-container-lowest/90 dark:bg-surface-container-high/50 border-outline-variant/40 mt-4 rounded-2xl border p-4 transition-all"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span
+                id="inspector-date"
+                class="text-on-surface text-sm font-bold tracking-tight"
+              >
+                {initialDayDetail.dateKey}
+              </span>
+              <span
+                id="inspector-badges"
+                class="flex flex-wrap items-center gap-1.5"
+              >
+                {
+                  initialDayDetail.commits.length > 0 && (
+                    <span class="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
+                      {initialDayDetail.commits.length}{" "}
+                      {isZh ? "次提交" : "commits"}
+                    </span>
+                  )
+                }
+                {
+                  initialDayDetail.posts.length > 0 && (
+                    <span class="bg-primary-container text-on-primary-container rounded-full px-2.5 py-0.5 text-[11px] font-semibold">
+                      {initialDayDetail.posts.length}{" "}
+                      {isZh ? "篇文章动态" : "articles"}
+                    </span>
+                  )
+                }
+              </span>
+            </div>
+          </div>
+
+          <div id="inspector-content" class="mt-3 space-y-2.5">
+            {
+              initialDayDetail.posts.length === 0 &&
+              initialDayDetail.commits.length === 0 ? (
+                <p class="text-on-surface-variant/75 text-xs">
+                  {isZh
+                    ? "当日暂无文章或提交记录。"
+                    : "No posts or commits recorded on this day."}
+                </p>
+              ) : (
+                <>
+                  {initialDayDetail.posts.length > 0 && (
+                    <ul class="space-y-1.5">
+                      {initialDayDetail.posts.map(p => (
+                        <li class="flex items-center justify-between gap-2 text-xs">
+                          <a
+                            href={p.url}
+                            class="text-on-surface hover:text-primary flex min-w-0 items-center gap-2 font-medium transition-colors"
+                          >
+                            <span
+                              class:list={[
+                                "shrink-0 rounded-lg px-1.5 py-0.5 text-[10px] font-semibold",
+                                p.kind === "publish"
+                                  ? "bg-secondary-container text-on-secondary-container"
+                                  : "bg-tertiary-container text-on-tertiary-container",
+                              ]}
+                            >
+                              {p.kind === "publish"
+                                ? isZh
+                                  ? "发布"
+                                  : "New"
+                                : isZh
+                                  ? "更新"
+                                  : "Edit"}
+                            </span>
+                            <span class="truncate">{p.title}</span>
+                          </a>
+                          <span class="text-on-surface-variant/70 shrink-0 font-mono text-[11px]">
+                            {formatChars(p.chars)}
+                            {isZh ? "字" : ""}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {initialDayDetail.commits.length > 0 && (
+                    <ul class="border-outline-variant/30 space-y-1.5 border-t pt-2.5">
+                      {initialDayDetail.commits.slice(0, 6).map(c => (
+                        <li class="flex items-start gap-2 text-xs">
+                          <code class="bg-surface-container-high text-primary shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold">
+                            {c.hash}
+                          </code>
+                          <span class="text-on-surface-variant line-clamp-1 flex-1">
+                            {c.subject}
+                          </span>
+                          <span class="text-on-surface-variant/60 shrink-0 font-mono text-[10px]">
+                            {c.time}
+                          </span>
+                        </li>
+                      ))}
+                      {initialDayDetail.commits.length > 6 && (
+                        <li class="text-on-surface-variant/70 text-[11px]">
+                          {isZh
+                            ? `另有 ${initialDayDetail.commits.length - 6} 条提交记录`
+                            : `+ ${initialDayDetail.commits.length - 6} more commits`}
+                        </li>
+                      )}
+                    </ul>
+                  )}
+                </>
+              )
+            }
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. LeetCode-style Dual Analytics: Topic Breakdown & Activity Rhythm -->
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <!-- Left: Top Topics / Skills Distribution -->
+        <section
+          class="bg-surface-container-low dark:bg-surface-container rounded-[24px] p-5 sm:p-6"
+        >
+          <div class="mb-4 flex items-center justify-between gap-2">
+            <h2 class="text-on-surface text-base font-bold tracking-tight">
+              {isZh ? "知识领域分布" : "Topic Distribution"}
+            </h2>
+            <span
+              class="bg-surface-container-high text-on-surface-variant rounded-full px-2.5 py-0.5 text-xs font-semibold"
+            >
+              {
+                isZh
+                  ? `Top ${stats.topTags.length}`
+                  : `Top ${stats.topTags.length}`
+              }
+            </span>
+          </div>
+
+          <ul class="space-y-3">
+            {
+              stats.topTags.map((item, idx) => (
+                <li>
+                  <a
+                    href={getRelativeLocaleUrl(locale, `tags/${item.tag}/`)}
+                    class="group block"
+                  >
+                    <div class="mb-1 flex items-center justify-between text-xs">
+                      <span class="text-on-surface group-hover:text-primary font-medium transition-colors">
+                        <span class="opacity-50">#</span>
+                        {item.tagName}
+                      </span>
+                      <span class="text-on-surface-variant font-mono text-[11px] tabular-nums">
+                        {item.count} {isZh ? "篇" : "posts"} ·{" "}
+                        {item.percentOfPosts}%
+                      </span>
+                    </div>
+                    <div class="bg-surface-container-high dark:bg-surface-container-highest h-2 w-full overflow-hidden rounded-full">
+                      <div
+                        class:list={[
+                          "h-full rounded-full transition-all duration-300 group-hover:opacity-85",
+                          idx < 3
+                            ? "bg-primary"
+                            : idx < 6
+                              ? "bg-secondary"
+                              : "bg-tertiary",
+                        ]}
+                        style={`width: ${Math.max(6, item.percentOfPosts)}%`}
+                      />
+                    </div>
+                  </a>
+                </li>
+              ))
+            }
+          </ul>
+        </section>
+
+        <!-- Right: Weekly Rhythm, Daypart Preference & Milestone -->
+        <section
+          class="bg-surface-container-low dark:bg-surface-container flex flex-col justify-between gap-5 rounded-[24px] p-5 sm:p-6"
+        >
+          <div>
+            <div class="mb-4 flex items-center justify-between gap-2">
+              <h2 class="text-on-surface text-base font-bold tracking-tight">
+                {isZh ? "每周活跃节律" : "Weekly Rhythm"}
+              </h2>
+              <span
+                class="bg-surface-container-high text-on-surface-variant rounded-full px-2.5 py-0.5 text-xs font-medium"
+              >
+                {
+                  stats.hasGitHistory
+                    ? isZh
+                      ? "按仓库提交"
+                      : "By commits"
+                    : isZh
+                      ? "按文章发布"
+                      : "By posts"
+                }
+              </span>
+            </div>
+
+            <!-- 7 Vertical M3 Pill Bars -->
+            <div class="grid h-28 grid-cols-7 items-end gap-2 pt-2">
+              {
+                stats.weekdayStats.map((w, idx) => {
+                  const val = stats.hasGitHistory ? w.commitCount : w.postCount;
+                  const heightPct =
+                    val > 0
+                      ? Math.max(14, Math.round((val / maxWeekdayVal) * 100))
+                      : 6;
+                  const isPeak = val === maxWeekdayVal && val > 0;
+                  return (
+                    <div class="flex h-full flex-col items-center justify-end gap-1.5">
+                      <span class="text-on-surface-variant font-mono text-[10px] tabular-nums">
+                        {val}
+                      </span>
+                      <div class="bg-surface-container-high dark:bg-surface-container-highest flex h-16 w-full max-w-7 items-end overflow-hidden rounded-full p-0.5">
+                        <div
+                          class:list={[
+                            "w-full rounded-full transition-all duration-300",
+                            isPeak
+                              ? "bg-primary"
+                              : val > 0
+                                ? "bg-secondary-container dark:bg-primary/45"
+                                : "bg-transparent",
+                          ]}
+                          style={`height: ${heightPct}%`}
+                        />
+                      </div>
+                      <span
+                        class:list={[
+                          "text-[11px] font-medium",
+                          isPeak
+                            ? "text-primary font-bold"
+                            : "text-on-surface-variant",
+                        ]}
+                      >
+                        {weekdayShortLabels[idx]}
+                      </span>
+                    </div>
+                  );
+                })
+              }
+            </div>
+          </div>
+
+          <!-- Daypart Distribution Chips -->
+          <div>
+            <h3
+              class="text-on-surface-variant mb-2.5 text-xs font-semibold tracking-wider uppercase"
+            >
+              {isZh ? "活跃时段偏好" : "Time of Day"}
+            </h3>
+            <div class="grid grid-cols-2 gap-2">
+              {
+                stats.daypartStats.map(dp => {
+                  const count = stats.hasGitHistory
+                    ? dp.commitCount
+                    : dp.postCount;
+                  const pct = Math.round((count / totalDaypartCount) * 100);
+                  return (
+                    <div class="bg-surface-container-high/70 dark:bg-surface-container-highest/50 flex items-center justify-between rounded-xl px-3 py-2 text-xs">
+                      <span class="text-on-surface-variant truncate">
+                        {daypartLabels[dp.key]}
+                      </span>
+                      <span class="text-on-surface ms-1.5 font-mono font-semibold tabular-nums">
+                        {pct}%
+                      </span>
+                    </div>
+                  );
+                })
+              }
+            </div>
+          </div>
+
+          <!-- Longest Article Milestone -->
+          {
+            stats.longestPost && (
+              <a
+                href={stats.longestPost.url}
+                class="group bg-surface-container-lowest/90 dark:bg-surface-container-high/50 hover:bg-secondary-container/50 border-outline-variant/40 flex items-center justify-between gap-3 rounded-2xl border p-3.5 transition-all"
+              >
+                <div class="min-w-0">
+                  <span class="text-primary block text-[11px] font-semibold">
+                    {isZh ? "篇幅之最" : "Longest Post"} ·{" "}
+                    {formatChars(stats.longestPost.chars)}
+                    {isZh ? "字" : " chars"}
+                  </span>
+                  <div class="text-on-surface group-hover:text-primary mt-0.5 truncate text-xs font-semibold transition-colors">
+                    {stats.longestPost.title}
+                  </div>
+                </div>
+                <IconArrowRight class="text-on-surface-variant group-hover:text-primary size-4 shrink-0 transition-transform group-hover:translate-x-0.5 rtl:rotate-180" />
+              </a>
+            )
+          }
+        </section>
+      </div>
+
+      <!-- 4. Recent Activity Timeline (GitHub Activity Feed Style) -->
+      {
+        stats.recentActiveDays.length > 0 && (
+          <section class="bg-surface-container-low dark:bg-surface-container rounded-[24px] p-5 sm:rounded-[28px] sm:p-6">
+            <div class="mb-4 flex items-center justify-between gap-2">
+              <h2 class="text-on-surface text-base font-bold tracking-tight">
+                {isZh ? "近期记录动态" : "Recent Activity"}
+              </h2>
+              <a
+                href={getRelativeLocaleUrl(locale, "archives")}
+                class="text-primary hover:bg-primary/10 inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold transition-colors"
+              >
+                <span>{isZh ? "全部归档" : "All Archives"}</span>
+                <IconArrowRight class="size-3.5 rtl:rotate-180" />
+              </a>
+            </div>
+
+            <ol class="border-outline-variant/50 relative ms-2 space-y-5 border-s-2 ps-5">
+              {stats.recentActiveDays.map(day => (
+                <li class="relative">
+                  <span class="bg-primary ring-surface-container-low dark:ring-surface-container absolute -start-[27px] top-1 size-3 rounded-full ring-4" />
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-on-surface text-sm font-bold">
+                      {day.dateKey}
+                    </span>
+                    {day.commits.length > 0 && (
+                      <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
+                        {day.commits.length} {isZh ? "次提交" : "commits"}
+                      </span>
+                    )}
+                    {day.posts.length > 0 && (
+                      <span class="bg-secondary-container text-on-secondary-container rounded-full px-2 py-0.5 text-[11px] font-semibold">
+                        {day.posts.length} {isZh ? "篇文章" : "posts"}
+                      </span>
+                    )}
+                  </div>
+
+                  {day.posts.length > 0 && (
+                    <ul class="mt-2 space-y-1">
+                      {day.posts.map(p => (
+                        <li class="text-xs">
+                          <a
+                            href={p.url}
+                            class="text-on-surface-variant hover:text-primary inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <span class="text-primary font-semibold">
+                              {p.kind === "publish"
+                                ? isZh
+                                  ? "[发布]"
+                                  : "[New]"
+                                : isZh
+                                  ? "[更新]"
+                                  : "[Updated]"}
+                            </span>
+                            <span class="underline-offset-4 hover:underline">
+                              {p.title}
+                            </span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {day.posts.length === 0 && day.commits.length > 0 && (
+                    <p class="text-on-surface-variant/80 mt-1.5 line-clamp-1 text-xs">
+                      {day.commits[0].subject}
+                      {day.commits.length > 1
+                        ? isZh
+                          ? ` 等 ${day.commits.length} 条提交`
+                          : ` (+${day.commits.length - 1} more)`
+                        : ""}
+                    </p>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </section>
+        )
+      }
+    </div>
+
+    <script
+      type="application/json"
+      id="stats-page-data"
+      set:html={JSON.stringify(clientPayload)}
+    />
+  </Main>
+
+  <Footer />
+</Layout>
+
+<style is:global>
+  :root,
+  [data-theme="light"] {
+    --heatmap-l0: #dfe3e1;
+    --heatmap-l1: #bcebd0;
+    --heatmap-l2: #6dd59c;
+    --heatmap-l3: #2bb673;
+    --heatmap-l4: #12804a;
+  }
+
+  [data-theme="dark"] {
+    --heatmap-l0: #242c2c;
+    --heatmap-l1: #0e4429;
+    --heatmap-l2: #006d32;
+    --heatmap-l3: #26a641;
+    --heatmap-l4: #39d353;
+  }
+
+  .heatmap-cell[data-level="0"],
+  .heatmap-legend-box[data-level="0"] {
+    background-color: var(--heatmap-l0);
+  }
+  .heatmap-cell[data-level="1"],
+  .heatmap-legend-box[data-level="1"] {
+    background-color: var(--heatmap-l1);
+  }
+  .heatmap-cell[data-level="2"],
+  .heatmap-legend-box[data-level="2"] {
+    background-color: var(--heatmap-l2);
+  }
+  .heatmap-cell[data-level="3"],
+  .heatmap-legend-box[data-level="3"] {
+    background-color: var(--heatmap-l3);
+  }
+  .heatmap-cell[data-level="4"],
+  .heatmap-legend-box[data-level="4"] {
+    background-color: var(--heatmap-l4);
+  }
+
+  .heatmap-cell[data-selected="true"] {
+    outline: 2px solid var(--md-primary);
+    outline-offset: 1px;
+    z-index: 2;
+  }
+</style>
+
+<script>
+  interface PostEntry {
+    title: string;
+    url: string;
+    kind: "publish" | "update";
+    chars: number;
+  }
+
+  interface CommitEntry {
+    hash: string;
+    subject: string;
+    time: string;
+  }
+
+  interface DayDetail {
+    dateKey: string;
+    posts: PostEntry[];
+    commits: CommitEntry[];
+  }
+
+  interface ModeSummary {
+    total: number;
+    yearTotal: number;
+    activeDays: number;
+    yearActiveDays: number;
+    currentStreak: number;
+    longestStreak: number;
+    maxDayCount: number;
+    maxDayDate: string | null;
+  }
+
+  interface StatsPayload {
+    locale: string;
+    defaultMode: "commits" | "posts";
+    defaultActiveDate: string;
+    commitSummary: ModeSummary;
+    postSummary: ModeSummary;
+    dayDetails: Record<string, DayDetail>;
+  }
+
+  function escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function initStatsPage() {
+    const dataEl = document.getElementById("stats-page-data");
+    const grid = document.getElementById("heatmap-grid");
+    if (!dataEl || !grid) return;
+
+    let payload: StatsPayload;
+    try {
+      payload = JSON.parse(dataEl.textContent || "{}");
+    } catch {
+      return;
+    }
+
+    const isZh = payload.locale === "zh";
+    let activeMode: "commits" | "posts" = payload.defaultMode;
+    let selectedDate = payload.defaultActiveDate;
+
+    const cells = Array.from(
+      grid.querySelectorAll<HTMLButtonElement>(".heatmap-cell")
+    );
+    const modeBtns = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".heatmap-mode-btn")
+    );
+    const summaryText = document.getElementById("heatmap-summary-text");
+    const peakPill = document.getElementById("heatmap-peak-pill");
+    const longestEl = document.getElementById("kpi-longest-streak");
+    const currentTextEl = document.getElementById("kpi-current-streak-text");
+    const tooltip = document.getElementById("heatmap-tooltip");
+    const scrollContainer = document.getElementById("heatmap-scroll");
+    const inspectorDate = document.getElementById("inspector-date");
+    const inspectorBadges = document.getElementById("inspector-badges");
+    const inspectorContent = document.getElementById("inspector-content");
+
+    // Scroll heatmap to latest weeks on narrow screens
+    if (
+      scrollContainer &&
+      scrollContainer.scrollWidth > scrollContainer.clientWidth
+    ) {
+      scrollContainer.scrollLeft = scrollContainer.scrollWidth;
+    }
+
+    const formatCharLabel = (chars: number) => {
+      if (isZh) {
+        return chars >= 10000
+          ? `${(chars / 10000).toFixed(1)} 万字`
+          : `${chars.toLocaleString("zh-CN")}字`;
+      }
+      return chars >= 1000 ? `${(chars / 1000).toFixed(1)}k` : `${chars}`;
+    };
+
+    function updateSummaryAndCells() {
+      const summary =
+        activeMode === "commits" ? payload.commitSummary : payload.postSummary;
+
+      if (summaryText) {
+        summaryText.textContent =
+          activeMode === "commits"
+            ? isZh
+              ? `近一年共 ${summary.yearTotal} 次提交 · ${summary.yearActiveDays} 天活跃`
+              : `${summary.yearTotal} commits in the last year · ${summary.yearActiveDays} active days`
+            : isZh
+              ? `近一年共 ${summary.yearTotal} 篇创作记录 · ${summary.yearActiveDays} 天活跃`
+              : `${summary.yearTotal} post records in the last year · ${summary.yearActiveDays} active days`;
+      }
+
+      if (peakPill) {
+        peakPill.textContent = summary.maxDayDate
+          ? isZh
+            ? `单日最高 ${summary.maxDayCount} 次 (${summary.maxDayDate})`
+            : `Peak ${summary.maxDayCount} on ${summary.maxDayDate}`
+          : isZh
+            ? "暂无峰值记录"
+            : "No activity yet";
+      }
+
+      if (longestEl) longestEl.textContent = String(summary.longestStreak);
+      if (currentTextEl) {
+        currentTextEl.textContent = isZh
+          ? `当前连续 ${summary.currentStreak} 天`
+          : `Current streak: ${summary.currentStreak}d`;
+      }
+
+      for (const cell of cells) {
+        if (cell.dataset.future === "true") continue;
+        const level =
+          activeMode === "commits"
+            ? cell.dataset.commitLevel
+            : cell.dataset.postLevel;
+        const count =
+          activeMode === "commits"
+            ? cell.dataset.commitCount
+            : cell.dataset.postCount;
+        cell.dataset.level = level ?? "0";
+        cell.setAttribute(
+          "aria-label",
+          `${cell.dataset.date}: ${count ?? "0"}`
+        );
+      }
+
+      for (const btn of modeBtns) {
+        const isCurrent = btn.dataset.heatmapMode === activeMode;
+        btn.setAttribute("aria-selected", isCurrent ? "true" : "false");
+        btn.classList.toggle("bg-primary", isCurrent);
+        btn.classList.toggle("text-on-primary", isCurrent);
+        btn.classList.toggle("shadow-xs", isCurrent);
+        btn.classList.toggle("text-on-surface-variant", !isCurrent);
+        btn.classList.toggle("hover:text-on-surface", !isCurrent);
+      }
+    }
+
+    function renderInspector(dateKey: string) {
+      selectedDate = dateKey;
+      for (const cell of cells) {
+        cell.dataset.selected =
+          cell.dataset.future !== "true" && cell.dataset.date === dateKey
+            ? "true"
+            : "false";
+      }
+
+      const detail = payload.dayDetails[dateKey] ?? {
+        dateKey,
+        posts: [],
+        commits: [],
+      };
+
+      if (inspectorDate) inspectorDate.textContent = dateKey;
+
+      if (inspectorBadges) {
+        const badges: string[] = [];
+        if (detail.commits.length > 0) {
+          badges.push(
+            `<span class="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">${detail.commits.length} ${isZh ? "次提交" : "commits"}</span>`
+          );
+        }
+        if (detail.posts.length > 0) {
+          badges.push(
+            `<span class="bg-primary-container text-on-primary-container rounded-full px-2.5 py-0.5 text-[11px] font-semibold">${detail.posts.length} ${isZh ? "篇文章动态" : "articles"}</span>`
+          );
+        }
+        inspectorBadges.innerHTML = badges.join("");
+      }
+
+      if (!inspectorContent) return;
+
+      if (detail.posts.length === 0 && detail.commits.length === 0) {
+        inspectorContent.innerHTML = `<p class="text-on-surface-variant/75 text-xs">${
+          isZh
+            ? "当日暂无文章或提交记录。"
+            : "No posts or commits recorded on this day."
+        }</p>`;
+        return;
+      }
+
+      const blocks: string[] = [];
+
+      if (detail.posts.length > 0) {
+        const items = detail.posts
+          .map(p => {
+            const badgeClass =
+              p.kind === "publish"
+                ? "bg-secondary-container text-on-secondary-container"
+                : "bg-tertiary-container text-on-tertiary-container";
+            const badgeText =
+              p.kind === "publish"
+                ? isZh
+                  ? "发布"
+                  : "New"
+                : isZh
+                  ? "更新"
+                  : "Edit";
+            return `<li class="flex items-center justify-between gap-2 text-xs">
+              <a href="${escapeHtml(p.url)}" class="text-on-surface hover:text-primary flex min-w-0 items-center gap-2 font-medium transition-colors">
+                <span class="shrink-0 rounded-lg px-1.5 py-0.5 text-[10px] font-semibold ${badgeClass}">${badgeText}</span>
+                <span class="truncate">${escapeHtml(p.title)}</span>
+              </a>
+              <span class="text-on-surface-variant/70 shrink-0 font-mono text-[11px]">${formatCharLabel(p.chars)}</span>
+            </li>`;
+          })
+          .join("");
+        blocks.push(`<ul class="space-y-1.5">${items}</ul>`);
+      }
+
+      if (detail.commits.length > 0) {
+        const borderTop =
+          detail.posts.length > 0
+            ? "border-outline-variant/30 border-t pt-2.5"
+            : "";
+        const items = detail.commits
+          .slice(0, 6)
+          .map(
+            c => `<li class="flex items-start gap-2 text-xs">
+              <code class="bg-surface-container-high text-primary shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold">${escapeHtml(c.hash)}</code>
+              <span class="text-on-surface-variant line-clamp-1 flex-1">${escapeHtml(c.subject)}</span>
+              <span class="text-on-surface-variant/60 shrink-0 font-mono text-[10px]">${escapeHtml(c.time)}</span>
+            </li>`
+          )
+          .join("");
+        const more =
+          detail.commits.length > 6
+            ? `<li class="text-on-surface-variant/70 text-[11px]">${
+                isZh
+                  ? `另有 ${detail.commits.length - 6} 条提交记录`
+                  : `+ ${detail.commits.length - 6} more commits`
+              }</li>`
+            : "";
+        blocks.push(
+          `<ul class="space-y-1.5 ${borderTop}">${items}${more}</ul>`
+        );
+      }
+
+      inspectorContent.innerHTML = blocks.join("");
+    }
+
+    function showTooltip(cell: HTMLButtonElement) {
+      if (!tooltip || cell.dataset.future === "true") return;
+      const dateKey = cell.dataset.date || "";
+      const commitCount = Number(cell.dataset.commitCount || "0");
+      const postCount = Number(cell.dataset.postCount || "0");
+
+      const text = isZh
+        ? activeMode === "commits"
+          ? `${dateKey} · ${commitCount} 次提交${postCount > 0 ? ` / ${postCount} 篇文章` : ""}`
+          : `${dateKey} · ${postCount} 篇动态${commitCount > 0 ? ` / ${commitCount} 次提交` : ""}`
+        : activeMode === "commits"
+          ? `${dateKey} · ${commitCount} commits${postCount > 0 ? ` / ${postCount} posts` : ""}`
+          : `${dateKey} · ${postCount} posts${commitCount > 0 ? ` / ${commitCount} commits` : ""}`;
+
+      tooltip.textContent = text;
+      tooltip.classList.remove("hidden");
+
+      const rect = cell.getBoundingClientRect();
+      tooltip.style.left = `${rect.left + rect.width / 2}px`;
+      tooltip.style.top = `${rect.top - 8}px`;
+    }
+
+    function hideTooltip() {
+      tooltip?.classList.add("hidden");
+    }
+
+    for (const btn of modeBtns) {
+      btn.onclick = () => {
+        const mode = btn.dataset.heatmapMode as "commits" | "posts" | undefined;
+        if (!mode || mode === activeMode) return;
+        activeMode = mode;
+        updateSummaryAndCells();
+        renderInspector(selectedDate);
+      };
+    }
+
+    for (const cell of cells) {
+      if (cell.dataset.future === "true") continue;
+      cell.onmouseenter = () => showTooltip(cell);
+      cell.onfocus = () => showTooltip(cell);
+      cell.onmouseleave = hideTooltip;
+      cell.onblur = hideTooltip;
+      cell.onclick = () => {
+        const d = cell.dataset.date;
+        if (d) renderInspector(d);
+      };
+    }
+
+    scrollContainer?.addEventListener("scroll", hideTooltip, { passive: true });
+  }
+
+  document.addEventListener("astro:page-load", initStatsPage);
+</script>

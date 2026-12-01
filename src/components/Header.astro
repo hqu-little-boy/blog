@@ -139,6 +139,14 @@ const isActive = (path: string) => {
             {t.nav.compile}
           </a>
         </li>
+        <li class="col-span-2 sm:col-span-1">
+          <a
+            href={getRelativeLocaleUrl(locale, "stats")}
+            class:list={{ "active-nav": isActive("/stats") }}
+          >
+            {t.nav.stats}
+          </a>
+        </li>
         {
           features.showArchives && (
             <li class="col-span-2 sm:col-span-1">

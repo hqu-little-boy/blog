@@ -8,6 +8,7 @@ export default {
     about: "关于",
     tools: "渲染",
     compile: "编译",
+    stats: "统计",
     archives: "归档",
     search: "搜索",
   },
@@ -65,6 +66,9 @@ export default {
 
     compileTitle: "在线编译器",
     compileDesc: "支持 C、C++ 与 Rust 的在线编译运行与汇编查看。",
+
+    statsTitle: "创作统计",
+    statsDesc: "记录每日提交、文章产出、连续活跃天数与知识领域分布。",
 
     searchTitle: "搜索",
     searchDesc: "输入关键词搜索文章...",

@@ -6,6 +6,7 @@ export interface UIStrings {
     about: string;
     tools: string;
     compile: string;
+    stats: string;
     archives: string;
     search: string;
   };
@@ -63,6 +64,9 @@ export interface UIStrings {
 
     compileTitle: string;
     compileDesc: string;
+
+    statsTitle: string;
+    statsDesc: string;
 
     searchTitle: string;
     searchDesc: string;
