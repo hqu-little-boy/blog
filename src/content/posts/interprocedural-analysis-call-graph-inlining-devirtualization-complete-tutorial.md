@@ -15,7 +15,7 @@ tags:
   - LLVM
   - C++
   - 教程
-description: 面向初学者与进阶者的编译器过程间分析（Interprocedural Analysis）全链路深度指南。以 Cornell CS6120 Lecture 12 为主干，系统补齐跨越函数边界所需掌握的硬件 ABI 调用栈瓶颈、调用图（Call Graph）与 Tarjan SCC 逆拓扑遍历、间接调用“鸡生蛋”动态迭代构造、开放世界 vs 封闭世界（Full LTO / ThinLTO / JIT 乐观假设与去优化）、函数内联（三步 IR 机械变换、SSA 多返回汇合、后内联优化雪崩、成本收益与 PGO 启发式）、虚函数表（vptr/vtable）与去虚拟化（精确类型传播、CHA、RTA、守卫式投机去虚拟化与内联缓存）、上下文敏感分析（消除不可达路径、k-CFA 的 O(n^k) 复杂度推导、对象敏感、参数上下文与过程摘要 Summary），以及 IPCP、逃逸分析/SROA、别名分析衔接与 LLVM CGSCCPassManager/HotSpot 工程实践；对每个首次出现的术语给出零门槛解释，配备 12 张 Graphviz 与 Mermaid 可视化图表，并附带编译实测通过的完整 C++17 实验源码与进阶自查题。
+description: 面向初学者与进阶者的编译器过程间分析（Interprocedural Analysis）全链路深度指南。以 Cornell CS6120 Lecture 12 为主干，系统补齐跨越函数边界所需掌握的硬件 ABI 调用栈瓶颈、调用图（Call Graph）与 Tarjan SCC 逆拓扑遍历、间接调用“鸡生蛋”动态迭代构造、开放世界 vs 封闭世界（Full LTO / ThinLTO / JIT 乐观假设与去优化）、函数内联（三步 IR 机械变换、SSA 多返回汇合、后内联优化雪崩、成本收益与 PGO 启发式）、虚函数表（vptr/vtable）与去虚拟化（精确类型传播、CHA、RTA、守卫式投机去虚拟化与内联缓存）、上下文敏感分析（消除不可达路径、k-CFA 的 O(n^k) 复杂度推导、对象敏感、参数上下文与过程摘要 Summary），以及 IPCP、逃逸分析/SROA、别名分析衔接与 LLVM CGSCCPassManager/HotSpot 工程实践；对每个首次出现的术语给出零门槛解释，配备 12 张 Graphviz 与 Mermaid 可视化图表，并在各核心章节内嵌独立可编译运行的 C++17 源码实验与实测输出，文末附进阶自查题。
 ---
 
 > **导读**：在前面的编译器优化系列教程中，我们已经把**单个函数内部**的武器库打磨得相当锋利：
@@ -29,7 +29,7 @@ description: 面向初学者与进阶者的编译器过程间分析（Interproce
 > - 而号称“过程间优化之王”的**函数内联（Inlining）**，为什么能“给局部分析与全局分析赋予过程间超能力”？同样，为什么一味全盘内联又会让程序跑得更慢？
 > - 当多个调用点调用同一个辅助函数 `f()` 时，为什么**上下文不敏感**的编译器会被“虚假不可达路径”误导，而 **k 帧调用上下文敏感分析** 为什么会遭遇 $O(n^k)$ 的指数级复杂度爆炸？
 >
-> 本文将以 **Cornell CS6120: Interprocedural Analysis** 为核心主干，系统展开**掌握过程间分析所必需的全套底层原理、数据结构、算法权衡与工业级编译器实现（LLVM / GCC / HotSpot JVM）**。文中对**每一个首次出现的专业术语**均给出零门槛通俗解释，配备 **12 张 Graphviz 与 Mermaid 交互式图表**，文末附带**编译实测通过的 C++17 完整实验代码**及 8 道深度思考题。
+> 本文将以 **Cornell CS6120: Interprocedural Analysis** 为核心主干，系统展开**掌握过程间分析所必需的全套底层原理、数据结构、算法权衡与工业级编译器实现（LLVM / GCC / HotSpot JVM）**。文中对**每一个首次出现的专业术语**均给出零门槛通俗解释，配备 **12 张 Graphviz 与 Mermaid 交互式图表**，并在**对应章节随学随练独立可编译运行的 C++17 实验代码**，文末附带 8 道深度思考题。
 
 ---
 
@@ -71,7 +71,7 @@ flowchart TD
     P4 --> P5["五、虚函数与去虚拟化（Devirtualization）<br/>vptr/vtable 布局、CHA vs RTA、守卫去虚拟化与 IC"]
     P5 --> P6["六、上下文敏感分析与过程摘要<br/>不可达路径、k-CFA 复杂度 O(n^k)、对象敏感与 Summary"]
     P6 --> P7["七、扩展生态与工业界流水线<br/>IPCP、逃逸分析/SROA、别名分析衔接、LLVM/GCC/HotSpot"]
-    P7 --> P8["八、完整 C++17 实验源码实测 & 思考题解析"]
+    P7 --> P8["八、关键要点总结 & 思考题深度解析"]
 
     style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
     style P1 fill:#f8fafc,stroke:#64748b
@@ -276,7 +276,171 @@ digraph CallGraphSCC {
 > **初学者重要纠偏：怎么在调用图里判断“死函数（Dead Function）”？**
 > 很多初学者写的第一个 `isDeadFunction(func)` 会去查：“有没有别的函数调用 `func`（非自环入度是否为 0）？”
 > 看上面图里红色的 `deadA <-> deadB` 孤岛！`deadA` 被 `deadB` 调用、`deadB` 又被 `deadA` 调用，它们**各自的入度都不为 0**，但从入口 `main` 出发**永远走不到它们**！
-> 因此，**正确的封闭世界死函数判定标准是“从程序入口根集合（Roots，如 `main`、导出表、中断向量表）做图可达性（Reachability）遍历，不可达的节点才是死函数！”**（我们在文末实验 1 中专门验证了这两种判法的区别。）
+> 因此，**正确的封闭世界死函数判定标准是“从程序入口根集合（Roots，如 `main`、导出表、中断向量表）做图可达性（Reachability）遍历，不可达的节点才是死函数！”**（我们在下面 2.5 节的独立实验中专门验证了这两种判法的区别。）
+
+### 2.5 动手实操：C++17 调用图、入口可达性死函数判定与 Tarjan SCC 实现
+
+下面这段独立可运行的 C++17 代码实现了调用图构建、朴素入度判法 vs `main` 可达性判法对比，以及 LLVM `CGSCCPassManager` 使用的 Tarjan SCC 自底向上排序（`exp1_call_graph_scc.cpp`）：
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <set>
+#include <stack>
+#include <string>
+#include <vector>
+
+class CallGraph {
+private:
+    std::map<std::string, std::vector<std::string>> adj;
+    std::set<std::string> nodes;
+
+    void tarjanDFS(const std::string& u, int& timer,
+                   std::map<std::string, int>& dfn,
+                   std::map<std::string, int>& low,
+                   std::set<std::string>& inStack,
+                   std::stack<std::string>& st,
+                   std::vector<std::vector<std::string>>& sccs) const {
+        dfn[u] = low[u] = ++timer;
+        st.push(u);
+        inStack.insert(u);
+
+        auto it = adj.find(u);
+        if (it != adj.end()) {
+            for (const auto& v : it->second) {
+                if (!dfn.count(v)) {
+                    tarjanDFS(v, timer, dfn, low, inStack, st, sccs);
+                    low[u] = std::min(low[u], low[v]);
+                } else if (inStack.count(v)) {
+                    low[u] = std::min(low[u], dfn[v]);
+                }
+            }
+        }
+
+        if (low[u] == dfn[u]) {
+            std::vector<std::string> scc;
+            while (true) {
+                std::string x = st.top();
+                st.pop();
+                inStack.erase(x);
+                scc.push_back(x);
+                if (x == u) break;
+            }
+            sccs.push_back(scc);
+        }
+    }
+
+public:
+    void addFunction(const std::string& fn) {
+        nodes.insert(fn);
+        adj.try_emplace(fn, std::vector<std::string>{});
+    }
+
+    void addCall(const std::string& caller, const std::string& callee) {
+        addFunction(caller);
+        addFunction(callee);
+        adj[caller].push_back(callee);
+    }
+
+    // 仅看非自环入度 (朴素方法：遇到互递归死孤岛 deadA <-> deadB 会漏判)
+    bool hasZeroNonSelfIncoming(const std::string& fn, bool closedWorld) const {
+        if (!closedWorld) return false;
+        for (const auto& [caller, callees] : adj) {
+            if (caller == fn) continue;
+            for (const auto& c : callees) {
+                if (c == fn) return false;
+            }
+        }
+        return true;
+    }
+
+    // 从入口集合 (如 main) 出发的真实可达性遍历 (封闭世界 DCE 的正确判据)
+    std::set<std::string> computeReachable(const std::vector<std::string>& roots) const {
+        std::set<std::string> visited;
+        std::stack<std::string> worklist;
+        for (const auto& r : roots) {
+            if (nodes.count(r) && !visited.count(r)) {
+                visited.insert(r);
+                worklist.push(r);
+            }
+        }
+        while (!worklist.empty()) {
+            std::string cur = worklist.top();
+            worklist.pop();
+            auto it = adj.find(cur);
+            if (it == adj.end()) continue;
+            for (const auto& nxt : it->second) {
+                if (!visited.count(nxt)) {
+                    visited.insert(nxt);
+                    worklist.push(nxt);
+                }
+            }
+        }
+        return visited;
+    }
+
+    // 计算 Tarjan SCC (天然输出自底向上的逆拓扑序！)
+    std::vector<std::vector<std::string>> computeBottomUpSCCs() const {
+        int timer = 0;
+        std::map<std::string, int> dfn, low;
+        std::set<std::string> inStack;
+        std::stack<std::string> st;
+        std::vector<std::vector<std::string>> sccs;
+        for (const auto& fn : nodes) {
+            if (!dfn.count(fn)) {
+                tarjanDFS(fn, timer, dfn, low, inStack, st, sccs);
+            }
+        }
+        return sccs;
+    }
+};
+
+int main() {
+    CallGraph cg;
+    cg.addCall("main", "g");
+    cg.addCall("main", "f");
+    cg.addCall("g", "f");
+    // 构造不可达的互递归孤岛: deadA <-> deadB
+    cg.addCall("deadA", "deadB");
+    cg.addCall("deadB", "deadA");
+    cg.addFunction("orphan");
+
+    auto reachable = cg.computeReachable({"main"});
+    std::cout << "[封闭世界可达性 vs 朴素入度]\n";
+    for (const auto& fn : {"f", "g", "orphan", "deadA", "deadB"}) {
+        bool zeroIn = cg.hasZeroNonSelfIncoming(fn, true);
+        bool deadByReach = (reachable.count(fn) == 0);
+        std::cout << "  函数 " << fn << ": 朴素无外部入度=" << (zeroIn ? "是" : "否")
+                  << ", 从 main 不可达(真正死函数)=" << (deadByReach ? "是" : "否") << "\n";
+    }
+
+    auto sccs = cg.computeBottomUpSCCs();
+    std::cout << "[Tarjan SCC 自底向上处理序]\n  ";
+    for (size_t i = 0; i < sccs.size(); ++i) {
+        std::cout << "{";
+        for (size_t j = 0; j < sccs[i].size(); ++j) {
+            if (j) std::cout << ", ";
+            std::cout << sccs[i][j];
+        }
+        std::cout << "}" << (i + 1 < sccs.size() ? " -> " : "\n");
+    }
+    return 0;
+}
+```
+
+编译命令：`g++ -std=c++17 -O2 -Wall -Wextra exp1_call_graph_scc.cpp -o exp1_call_graph_scc && ./exp1_call_graph_scc`，实测输出：
+
+```text
+[封闭世界可达性 vs 朴素入度]
+  函数 f: 朴素无外部入度=否, 从 main 不可达(真正死函数)=否
+  函数 g: 朴素无外部入度=否, 从 main 不可达(真正死函数)=否
+  函数 orphan: 朴素无外部入度=是, 从 main 不可达(真正死函数)=是
+  函数 deadA: 朴素无外部入度=否, 从 main 不可达(真正死函数)=是
+  函数 deadB: 朴素无外部入度=否, 从 main 不可达(真正死函数)=是
+[Tarjan SCC 自底向上处理序]
+  {deadB, deadA} -> {f} -> {g} -> {main} -> {orphan}
+```
 
 ---
 
@@ -495,6 +659,195 @@ flowchart TD
     style Reject fill:#fef2f2,stroke:#dc2626
 ```
 
+### 4.4 动手实操：C++17 三步函数内联与后内联常量折叠/DCE 实现
+
+下面这段独立可运行的 C++17 代码演示了三步机械内联过程，以及当实参为常量 `10` 时，局部常量折叠 + DCE 如何把内联后的多条指令直接化简为单一常量 `421`（`exp2_inlining_opt.cpp`）：
+
+```cpp
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Inst {
+    std::string op;   // "const", "id", "add", "mul", "ret"
+    std::string dest;
+    std::string arg1;
+    std::string arg2;
+};
+
+struct IRFunc {
+    std::string name;
+    std::vector<std::string> params;
+    std::vector<Inst> body;
+};
+
+class Inliner {
+    int counter = 0;
+
+    std::string rename(const std::string& prefix, const std::string& orig) {
+        return prefix + "_" + orig + "_" + std::to_string(counter++);
+    }
+
+public:
+    // 将 callee 内联到调用点: callDest = call callee(callArgs...)
+    std::vector<Inst> inlineCall(const IRFunc& callee,
+                                 const std::string& callDest,
+                                 const std::vector<std::string>& callArgs) {
+        std::vector<Inst> out;
+        std::map<std::string, std::string> varMap;
+        std::string prefix = callee.name + "_inl";
+
+        // 1. 实参 -> 形参绑定
+        for (size_t i = 0; i < callee.params.size(); ++i) {
+            std::string pNew = rename(prefix, callee.params[i]);
+            varMap[callee.params[i]] = pNew;
+            out.push_back({"id", pNew, callArgs[i], ""});
+        }
+
+        auto mapArg = [&](const std::string& a) -> std::string {
+            if (a.empty()) return "";
+            auto it = varMap.find(a);
+            return (it != varMap.end()) ? it->second : a;
+        };
+
+        // 2 & 3. 指令克隆、变量重命名与返回值映射
+        for (const auto& inst : callee.body) {
+            if (inst.op == "ret") {
+                out.push_back({"id", callDest, mapArg(inst.arg1), ""});
+                continue;
+            }
+            Inst ni = inst;
+            ni.arg1 = mapArg(inst.arg1);
+            ni.arg2 = mapArg(inst.arg2);
+            if (!inst.dest.empty()) {
+                std::string dNew = rename(prefix, inst.dest);
+                varMap[inst.dest] = dNew;
+                ni.dest = dNew;
+            }
+            out.push_back(ni);
+        }
+        return out;
+    }
+
+    // 内联后紧跟局部分析: 复制传播 + 常量折叠 + 逆向死代码消除 (DCE)
+    static std::vector<Inst> localConstFoldAndDCE(const std::vector<Inst>& insts,
+                                                  const std::string& liveOutVar) {
+        std::map<std::string, int> constVal;
+        std::map<std::string, std::string> copyAlias;
+        std::vector<Inst> folded;
+
+        auto resolve = [&](std::string s) {
+            while (copyAlias.count(s)) s = copyAlias[s];
+            return s;
+        };
+        auto isInt = [](const std::string& s, int& v) {
+            if (s.empty()) return false;
+            char* end = nullptr;
+            long val = std::strtol(s.c_str(), &end, 10);
+            if (*end == '\0') {
+                v = static_cast<int>(val);
+                return true;
+            }
+            return false;
+        };
+
+        for (auto inst : insts) {
+            inst.arg1 = resolve(inst.arg1);
+            inst.arg2 = resolve(inst.arg2);
+
+            if (inst.op == "const") {
+                int v = 0;
+                if (isInt(inst.arg1, v)) constVal[inst.dest] = v;
+                folded.push_back(inst);
+            } else if (inst.op == "id") {
+                int v = 0;
+                if (constVal.count(inst.arg1)) {
+                    constVal[inst.dest] = constVal[inst.arg1];
+                    folded.push_back({"const", inst.dest, std::to_string(constVal[inst.dest]), ""});
+                } else if (isInt(inst.arg1, v)) {
+                    constVal[inst.dest] = v;
+                    folded.push_back({"const", inst.dest, inst.arg1, ""});
+                } else {
+                    copyAlias[inst.dest] = inst.arg1;
+                    folded.push_back(inst);
+                }
+            } else if (inst.op == "mul" || inst.op == "add") {
+                int v1 = 0, v2 = 0;
+                bool ok1 = constVal.count(inst.arg1) ? (v1 = constVal[inst.arg1], true)
+                                                     : isInt(inst.arg1, v1);
+                bool ok2 = constVal.count(inst.arg2) ? (v2 = constVal[inst.arg2], true)
+                                                     : isInt(inst.arg2, v2);
+                if (ok1 && ok2) {
+                    int res = (inst.op == "mul") ? (v1 * v2) : (v1 + v2);
+                    constVal[inst.dest] = res;
+                    folded.push_back({"const", inst.dest, std::to_string(res), ""});
+                } else {
+                    folded.push_back(inst);
+                }
+            }
+        }
+
+        // 逆向活跃性 DCE: 只保留对 liveOutVar 有贡献的指令
+        std::set<std::string> live{liveOutVar};
+        std::vector<Inst> keptReversed;
+        for (int i = static_cast<int>(folded.size()) - 1; i >= 0; --i) {
+            const auto& inst = folded[i];
+            if (live.count(inst.dest)) {
+                keptReversed.push_back(inst);
+                live.erase(inst.dest);
+                if (inst.op != "const") {
+                    if (!inst.arg1.empty()) live.insert(inst.arg1);
+                    if (!inst.arg2.empty()) live.insert(inst.arg2);
+                }
+            }
+        }
+        std::reverse(keptReversed.begin(), keptReversed.end());
+        return keptReversed;
+    }
+};
+
+int main() {
+    IRFunc foo{"foo", {"x"}, {
+        {"mul", "y", "x", "42"},
+        {"add", "z", "y", "1"},
+        {"ret", "", "z", ""}
+    }};
+
+    Inliner inliner;
+    auto inlDyn = inliner.inlineCall(foo, "res_dyn", {"a"});
+    auto inlConst = inliner.inlineCall(foo, "res_const", {"10"});
+    auto afterOpt = Inliner::localConstFoldAndDCE(inlConst, "res_const");
+
+    std::cout << "[场景 A - 常规内联 (实参 a -> res_dyn)]\n";
+    for (const auto& i : inlDyn) {
+        std::cout << "  " << i.dest << " = " << i.op << " " << i.arg1
+                  << (i.arg2.empty() ? "" : ", " + i.arg2) << "\n";
+    }
+
+    std::cout << "[场景 B - 常量实参 foo(10) 内联 + 局部常量折叠/DCE 后]\n";
+    for (const auto& i : afterOpt) {
+        std::cout << "  " << i.dest << " = " << i.op << " " << i.arg1 << "\n";
+    }
+    return 0;
+}
+```
+
+编译命令：`g++ -std=c++17 -O2 -Wall -Wextra exp2_inlining_opt.cpp -o exp2_inlining_opt && ./exp2_inlining_opt`，实测输出：
+
+```text
+[场景 A - 常规内联 (实参 a -> res_dyn)]
+  foo_inl_x_0 = id a
+  foo_inl_y_1 = mul foo_inl_x_0, 42
+  foo_inl_z_2 = add foo_inl_y_1, 1
+  res_dyn = id foo_inl_z_2
+[场景 B - 常量实参 foo(10) 内联 + 局部常量折叠/DCE 后]
+  res_const = const 421
+```
+
 ---
 
 ## 五、虚函数调用与去虚拟化（Devirtualization）
@@ -605,6 +958,125 @@ flowchart TD
     style Static fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
     style Guard fill:#eff6ff,stroke:#2563eb
     style Keep fill:#fef2f2,stroke:#dc2626
+```
+
+### 5.3 动手实操：C++17 CHA 与 RTA 去虚拟化精度对比实现
+
+下面这段独立可运行的 C++17 代码对比了 CHA（只看类继承树）与 RTA（过滤掉全程序从未 `new` 过的子类）在去虚拟化上的精度差异（`exp3_devirtualization.cpp`）：
+
+```cpp
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+class DevirtAnalyzer {
+    struct ClassInfo {
+        std::string name;
+        std::string parent;
+        std::vector<std::string> children;
+        std::map<std::string, std::string> methods;
+    };
+    std::map<std::string, ClassInfo> hierarchy;
+    std::set<std::string> instantiatedClasses; // RTA 记录全程序实际 new 过的类
+
+    void collectSubclasses(const std::string& cls, std::vector<std::string>& out) const {
+        out.push_back(cls);
+        auto it = hierarchy.find(cls);
+        if (it == hierarchy.end()) return;
+        for (const auto& child : it->second.children) {
+            collectSubclasses(child, out);
+        }
+    }
+
+    std::string lookupMethod(std::string cls, const std::string& method) const {
+        while (!cls.empty()) {
+            auto it = hierarchy.find(cls);
+            if (it == hierarchy.end()) break;
+            auto mit = it->second.methods.find(method);
+            if (mit != it->second.methods.end()) return mit->second;
+            cls = it->second.parent;
+        }
+        return "";
+    }
+
+public:
+    void addClass(const std::string& name, const std::string& parent = "") {
+        hierarchy[name].name = name;
+        hierarchy[name].parent = parent;
+        if (!parent.empty()) hierarchy[parent].children.push_back(name);
+    }
+
+    void addMethod(const std::string& cls, const std::string& m, const std::string& impl) {
+        hierarchy[cls].methods[m] = impl;
+    }
+
+    void markInstantiated(const std::string& cls) {
+        instantiatedClasses.insert(cls);
+    }
+
+    // CHA: 查看静态类型及其所有子类中可能的实现
+    std::string resolveCHA(const std::string& staticType, const std::string& method) const {
+        std::vector<std::string> subs;
+        collectSubclasses(staticType, subs);
+        std::set<std::string> impls;
+        for (const auto& c : subs) {
+            std::string impl = lookupMethod(c, method);
+            if (!impl.empty()) impls.insert(impl);
+        }
+        if (impls.size() == 1) return *impls.begin() + " (CHA 静态去虚拟化)";
+        return "virtual_call(" + std::to_string(impls.size()) + " 个 CHA 候选目标)";
+    }
+
+    // RTA: 仅统计程序里实际被 new 实例化过的子类实现
+    std::string resolveRTA(const std::string& staticType, const std::string& method) const {
+        std::vector<std::string> subs;
+        collectSubclasses(staticType, subs);
+        std::set<std::string> impls;
+        for (const auto& c : subs) {
+            if (instantiatedClasses.count(c)) {
+                std::string impl = lookupMethod(c, method);
+                if (!impl.empty()) impls.insert(impl);
+            }
+        }
+        if (impls.size() == 1) return *impls.begin() + " (RTA 静态去虚拟化)";
+        return "virtual_call(" + std::to_string(impls.size()) + " 个 RTA 活跃目标)";
+    }
+};
+
+int main() {
+    DevirtAnalyzer dv;
+    dv.addClass("Shape");
+    dv.addClass("Circle", "Shape");
+    dv.addClass("Square", "Shape");
+    dv.addClass("Triangle", "Shape");
+
+    dv.addMethod("Shape", "area", "Shape::area");
+    dv.addMethod("Circle", "area", "Circle::area");
+    dv.addMethod("Square", "area", "Square::area");
+    // Triangle 未重写 area，继承 Shape::area；全程序最初仅 new Circle()
+    dv.markInstantiated("Circle");
+
+    std::cout << "[CHA vs RTA 去虚拟化精度对比]\n";
+    std::cout << "  Shape* p 调用 p->area():\n";
+    std::cout << "    CHA 结果: " << dv.resolveCHA("Shape", "area") << "\n";
+    std::cout << "    RTA 结果 (仅实例化了 Circle): " << dv.resolveRTA("Shape", "area") << "\n";
+
+    dv.markInstantiated("Square");
+    std::cout << "  新增实例化 Square 后 RTA 结果: " << dv.resolveRTA("Shape", "area") << "\n";
+    return 0;
+}
+```
+
+编译命令：`g++ -std=c++17 -O2 -Wall -Wextra exp3_devirtualization.cpp -o exp3_devirtualization && ./exp3_devirtualization`，实测输出：
+
+```text
+[CHA vs RTA 去虚拟化精度对比]
+  Shape* p 调用 p->area():
+    CHA 结果: virtual_call(3 个 CHA 候选目标)
+    RTA 结果 (仅实例化了 Circle): Circle::area (RTA 静态去虚拟化)
+  新增实例化 Square 后 RTA 结果: virtual_call(2 个 RTA 活跃目标)
 ```
 
 ---
@@ -725,6 +1197,63 @@ flowchart TD
 - 当回到 `g1()`（已知 $b = \text{true}$）调用 `f()` 时，直接套用公式得出 $\Delta i = +1$；
 - 当回到 `g2()`（已知 $b = \text{false}$）调用 `f()` 时，直接套用公式得出 $\Delta i = 0$，无需重跑 `f` 内部的控制流分析，立刻安全删掉 `g2` 里的调用！
 
+### 6.5 动手实操：C++17 上下文无关 vs 1-CFA 上下文敏感与过程摘要实现
+
+下面这段独立可运行的 C++17 代码分别演示了全局状态 `g1/g2 -> f` 与参数回流 `id(10)/id(20)` 在 `0-CFA` 和 `1-CFA + Summary` 下的分析精度差异（`exp4_context_sensitivity.cpp`）：
+
+```cpp
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+
+int main() {
+    // 场景 A: 全局状态传递 g1(b=true)->f / g2(b=false)->f
+    // 过程摘要 Summary(f): (b == true) -> modifies_i = true; (b == false) -> modifies_i = false
+    auto f_summary = [](bool b_in) { return b_in; };
+
+    std::cout << "[场景 A - 全局状态上下文敏感分析 (g1/g2 -> f)]\n";
+    bool insens_f = f_summary(true) || f_summary(false);
+    std::cout << "  0-CFA 上下文不敏感: g1->f 修改 i? " << (insens_f ? "是" : "否")
+              << " | g2->f 修改 i? " << (insens_f ? "是" : "否") << "\n";
+    std::cout << "  1-CFA + 过程摘要:  g1(b=true)->f 修改 i? " << (f_summary(true) ? "是" : "否")
+              << " | g2(b=false)->f 修改 i? " << (f_summary(false) ? "是" : "否 (可消除!)") << "\n";
+
+    // 场景 B: 恒等函数 id(x) 在 L1 传入 10，在 L2 传入 20
+    std::map<std::string, std::set<int>> zeroCFA_idReturn;
+    zeroCFA_idReturn["id"].insert(10);
+    zeroCFA_idReturn["id"].insert(20);
+
+    std::map<std::pair<std::string, std::string>, std::set<int>> oneCFA_idReturn;
+    oneCFA_idReturn[{"id", "L1"}].insert(10);
+    oneCFA_idReturn[{"id", "L2"}].insert(20);
+
+    std::cout << "[场景 B - 恒等函数 id(x) 参数回流精度]\n";
+    std::cout << "  0-CFA 混合返回集合: x@L1 可能是 {";
+    for (auto it = zeroCFA_idReturn["id"].begin(); it != zeroCFA_idReturn["id"].end(); ++it) {
+        if (it != zeroCFA_idReturn["id"].begin()) std::cout << ", ";
+        std::cout << *it;
+    }
+    std::cout << "} (无法常量折叠!)\n";
+    std::cout << "  1-CFA 精确区分: a@L1 = {" << *oneCFA_idReturn[{"id", "L1"}].begin()
+              << "}, c@L2 = {" << *oneCFA_idReturn[{"id", "L2"}].begin()
+              << "} (L1 与 L2 均成功常量折叠!)\n";
+    return 0;
+}
+```
+
+编译命令：`g++ -std=c++17 -O2 -Wall -Wextra exp4_context_sensitivity.cpp -o exp4_context_sensitivity && ./exp4_context_sensitivity`，实测输出：
+
+```text
+[场景 A - 全局状态上下文敏感分析 (g1/g2 -> f)]
+  0-CFA 上下文不敏感: g1->f 修改 i? 是 | g2->f 修改 i? 是
+  1-CFA + 过程摘要:  g1(b=true)->f 修改 i? 是 | g2(b=false)->f 修改 i? 否 (可消除!)
+[场景 B - 恒等函数 id(x) 参数回流精度]
+  0-CFA 混合返回集合: x@L1 可能是 {10, 20} (无法常量折叠!)
+  1-CFA 精确区分: a@L1 = {10}, c@L2 = {20} (L1 与 L2 均成功常量折叠!)
+```
+
 ---
 
 ## 七、过程间分析生态全景与工业级编译器实现
@@ -784,516 +1313,7 @@ digraph LLVMCGSCCPipeline {
 
 ---
 
-## 八、完整 C++17 实验代码与实测输出
-
-纸上得来终觉浅。下面我们把本教程四大核心算法——
-1. **调用图构建 + 入口可达性真死函数分析 vs 朴素入度判法 + Tarjan SCC 自底向上排序**；
-2. **三步机械内联器 + 内联后局部常量折叠与死代码消除雪崩**；
-3. **CHA vs RTA 去虚拟化精度对比**；
-4. **上下文无关（0-CFA）vs 1-CFA 调用点敏感与过程摘要分析**
-
-——全部整合在一个零依赖、可直接用 `g++` 编译运行的 C++17 实验程序中。
-
-### 完整实验源码 (`interprocedural_lab.cpp`)
-
-```cpp
-#include <algorithm>
-#include <cstdlib>
-#include <iostream>
-#include <map>
-#include <set>
-#include <sstream>
-#include <stack>
-#include <string>
-#include <utility>
-#include <vector>
-
-// ============================================================================
-// 实验 1: 调用图 (Call Graph)、可达性死函数消除与 Tarjan SCC 强连通分量缩点
-// ============================================================================
-class CallGraph {
-private:
-    std::map<std::string, std::vector<std::string>> adj;
-    std::set<std::string> nodes;
-
-    void tarjanDFS(const std::string& u, int& timer,
-                   std::map<std::string, int>& dfn,
-                   std::map<std::string, int>& low,
-                   std::set<std::string>& inStack,
-                   std::stack<std::string>& st,
-                   std::vector<std::vector<std::string>>& sccs) const {
-        dfn[u] = low[u] = ++timer;
-        st.push(u);
-        inStack.insert(u);
-
-        auto it = adj.find(u);
-        if (it != adj.end()) {
-            for (const auto& v : it->second) {
-                if (!dfn.count(v)) {
-                    tarjanDFS(v, timer, dfn, low, inStack, st, sccs);
-                    low[u] = std::min(low[u], low[v]);
-                } else if (inStack.count(v)) {
-                    low[u] = std::min(low[u], dfn[v]);
-                }
-            }
-        }
-
-        if (low[u] == dfn[u]) {
-            std::vector<std::string> scc;
-            while (true) {
-                std::string x = st.top();
-                st.pop();
-                inStack.erase(x);
-                scc.push_back(x);
-                if (x == u) break;
-            }
-            sccs.push_back(scc);
-        }
-    }
-
-public:
-    void addFunction(const std::string& fn) {
-        nodes.insert(fn);
-        adj.try_emplace(fn, std::vector<std::string>{});
-    }
-
-    void addCall(const std::string& caller, const std::string& callee) {
-        addFunction(caller);
-        addFunction(callee);
-        adj[caller].push_back(callee);
-    }
-
-    // 仅看非自环入度 (朴素方法：遇到互递归死循环 A <-> B 会漏判)
-    bool hasZeroNonSelfIncoming(const std::string& fn, bool closedWorld) const {
-        if (!closedWorld) return false;
-        for (const auto& [caller, callees] : adj) {
-            if (caller == fn) continue;
-            for (const auto& c : callees) {
-                if (c == fn) return false;
-            }
-        }
-        return true;
-    }
-
-    // 从入口集合 (如 main) 出发的真实可达性集合 (封闭世界死代码消除的正确标准)
-    std::set<std::string> computeReachable(const std::vector<std::string>& roots) const {
-        std::set<std::string> visited;
-        std::stack<std::string> worklist;
-        for (const auto& r : roots) {
-            if (nodes.count(r) && !visited.count(r)) {
-                visited.insert(r);
-                worklist.push(r);
-            }
-        }
-        while (!worklist.empty()) {
-            std::string cur = worklist.top();
-            worklist.pop();
-            auto it = adj.find(cur);
-            if (it == adj.end()) continue;
-            for (const auto& nxt : it->second) {
-                if (!visited.count(nxt)) {
-                    visited.insert(nxt);
-                    worklist.push(nxt);
-                }
-            }
-        }
-        return visited;
-    }
-
-    // 计算 Tarjan SCC (输出顺序天然就是自底向上的逆拓扑序！非常适合内联与函数摘要)
-    std::vector<std::vector<std::string>> computeBottomUpSCCs() const {
-        int timer = 0;
-        std::map<std::string, int> dfn, low;
-        std::set<std::string> inStack;
-        std::stack<std::string> st;
-        std::vector<std::vector<std::string>> sccs;
-        for (const auto& fn : nodes) {
-            if (!dfn.count(fn)) {
-                tarjanDFS(fn, timer, dfn, low, inStack, st, sccs);
-            }
-        }
-        return sccs;
-    }
-};
-
-void demo_call_graph() {
-    CallGraph cg;
-    cg.addCall("main", "g");
-    cg.addCall("main", "f");
-    cg.addCall("g", "f");
-    // 构造一个不可达的互递归孤岛: deadA <-> deadB
-    cg.addCall("deadA", "deadB");
-    cg.addCall("deadB", "deadA");
-    cg.addFunction("orphan");
-
-    auto reachable = cg.computeReachable({"main"});
-    std::cout << "[实验 1A - 封闭世界可达性 vs 朴素入度]\n";
-    for (const auto& fn : {"f", "g", "orphan", "deadA", "deadB"}) {
-        bool zeroIn = cg.hasZeroNonSelfIncoming(fn, true);
-        bool deadByReach = (reachable.count(fn) == 0);
-        std::cout << "  函数 " << fn << ": 朴素无外部入度=" << (zeroIn ? "是" : "否")
-                  << ", 从 main 不可达(真正死函数)=" << (deadByReach ? "是" : "否") << "\n";
-    }
-
-    auto sccs = cg.computeBottomUpSCCs();
-    std::cout << "[实验 1B - Tarjan SCC 自底向上处理序 (LLVM CGSCCPassManager 顺序)]\n  ";
-    for (size_t i = 0; i < sccs.size(); ++i) {
-        std::cout << "{";
-        for (size_t j = 0; j < sccs[i].size(); ++j) {
-            if (j) std::cout << ", ";
-            std::cout << sccs[i][j];
-        }
-        std::cout << "}" << (i + 1 < sccs.size() ? " -> " : "\n");
-    }
-}
-
-// ============================================================================
-// 实验 2: 函数内联 (Inlining) + 内联解锁的常量折叠与死代码消除
-// ============================================================================
-struct Inst {
-    std::string op;   // "const", "id", "add", "mul", "ret"
-    std::string dest;
-    std::string arg1;
-    std::string arg2;
-};
-
-struct IRFunc {
-    std::string name;
-    std::vector<std::string> params;
-    std::vector<Inst> body;
-};
-
-class Inliner {
-    int counter = 0;
-
-    std::string rename(const std::string& prefix, const std::string& orig) {
-        return prefix + "_" + orig + "_" + std::to_string(counter++);
-    }
-
-public:
-    // 将 callee 内联到调用点: callDest = call callee(callArgs...)
-    std::vector<Inst> inlineCall(const IRFunc& callee,
-                                 const std::string& callDest,
-                                 const std::vector<std::string>& callArgs) {
-        std::vector<Inst> out;
-        std::map<std::string, std::string> varMap;
-        std::string prefix = callee.name + "_inl";
-
-        // 1. 实参 -> 形参绑定
-        for (size_t i = 0; i < callee.params.size(); ++i) {
-            std::string pNew = rename(prefix, callee.params[i]);
-            varMap[callee.params[i]] = pNew;
-            out.push_back({"id", pNew, callArgs[i], ""});
-        }
-
-        auto mapArg = [&](const std::string& a) -> std::string {
-            if (a.empty()) return "";
-            auto it = varMap.find(a);
-            return (it != varMap.end()) ? it->second : a;
-        };
-
-        // 2 & 3. 指令克隆、变量重命名与返回值映射
-        for (const auto& inst : callee.body) {
-            if (inst.op == "ret") {
-                out.push_back({"id", callDest, mapArg(inst.arg1), ""});
-                continue;
-            }
-            Inst ni = inst;
-            ni.arg1 = mapArg(inst.arg1);
-            ni.arg2 = mapArg(inst.arg2);
-            if (!inst.dest.empty()) {
-                std::string dNew = rename(prefix, inst.dest);
-                varMap[inst.dest] = dNew;
-                ni.dest = dNew;
-            }
-            out.push_back(ni);
-        }
-        return out;
-    }
-
-    // 简化版局部优化: 复制传播 + 常量折叠 + 死代码消除 (展示内联赋予局部分析的超能力)
-    static std::vector<Inst> localConstFoldAndDCE(const std::vector<Inst>& insts,
-                                                  const std::string& liveOutVar) {
-        std::map<std::string, int> constVal;
-        std::map<std::string, std::string> copyAlias;
-        std::vector<Inst> folded;
-
-        auto resolve = [&](std::string s) {
-            while (copyAlias.count(s)) s = copyAlias[s];
-            return s;
-        };
-        auto isInt = [](const std::string& s, int& v) {
-            if (s.empty()) return false;
-            char* end = nullptr;
-            long val = std::strtol(s.c_str(), &end, 10);
-            if (*end == '\0') {
-                v = static_cast<int>(val);
-                return true;
-            }
-            return false;
-        };
-
-        for (auto inst : insts) {
-            inst.arg1 = resolve(inst.arg1);
-            inst.arg2 = resolve(inst.arg2);
-
-            if (inst.op == "const") {
-                int v = 0;
-                if (isInt(inst.arg1, v)) constVal[inst.dest] = v;
-                folded.push_back(inst);
-            } else if (inst.op == "id") {
-                int v = 0;
-                if (constVal.count(inst.arg1)) {
-                    constVal[inst.dest] = constVal[inst.arg1];
-                    folded.push_back({"const", inst.dest, std::to_string(constVal[inst.dest]), ""});
-                } else if (isInt(inst.arg1, v)) {
-                    constVal[inst.dest] = v;
-                    folded.push_back({"const", inst.dest, inst.arg1, ""});
-                } else {
-                    copyAlias[inst.dest] = inst.arg1;
-                    folded.push_back(inst);
-                }
-            } else if (inst.op == "mul" || inst.op == "add") {
-                int v1 = 0, v2 = 0;
-                bool ok1 = constVal.count(inst.arg1) ? (v1 = constVal[inst.arg1], true)
-                                                     : isInt(inst.arg1, v1);
-                bool ok2 = constVal.count(inst.arg2) ? (v2 = constVal[inst.arg2], true)
-                                                     : isInt(inst.arg2, v2);
-                if (ok1 && ok2) {
-                    int res = (inst.op == "mul") ? (v1 * v2) : (v1 + v2);
-                    constVal[inst.dest] = res;
-                    folded.push_back({"const", inst.dest, std::to_string(res), ""});
-                } else {
-                    folded.push_back(inst);
-                }
-            }
-        }
-
-        // 逆向活跃性 DCE: 只保留对 liveOutVar 有贡献的指令
-        std::set<std::string> live{liveOutVar};
-        std::vector<Inst> keptReversed;
-        for (int i = static_cast<int>(folded.size()) - 1; i >= 0; --i) {
-            const auto& inst = folded[i];
-            if (live.count(inst.dest)) {
-                keptReversed.push_back(inst);
-                live.erase(inst.dest);
-                if (inst.op != "const") {
-                    if (!inst.arg1.empty()) live.insert(inst.arg1);
-                    if (!inst.arg2.empty()) live.insert(inst.arg2);
-                }
-            }
-        }
-        std::reverse(keptReversed.begin(), keptReversed.end());
-        return keptReversed;
-    }
-};
-
-void demo_inlining() {
-    IRFunc foo{"foo", {"x"}, {
-        {"mul", "y", "x", "42"},
-        {"add", "z", "y", "1"},
-        {"ret", "", "z", ""}
-    }};
-
-    Inliner inliner;
-    // 场景 A: 动态参数 "a"
-    auto inlDyn = inliner.inlineCall(foo, "res_dyn", {"a"});
-    // 场景 B: 常量参数 "10" (展示内联后触发常量折叠+DCE!)
-    auto inlConst = inliner.inlineCall(foo, "res_const", {"10"});
-    auto afterOpt = Inliner::localConstFoldAndDCE(inlConst, "res_const");
-
-    std::cout << "\n[实验 2A - 常规内联 (实参 a -> res_dyn)]\n";
-    for (const auto& i : inlDyn) {
-        std::cout << "  " << i.dest << " = " << i.op << " " << i.arg1
-                  << (i.arg2.empty() ? "" : ", " + i.arg2) << "\n";
-    }
-    std::cout << "[实验 2B - 常量实参 foo(10) 内联 + 局部常量折叠/DCE 后]\n";
-    for (const auto& i : afterOpt) {
-        std::cout << "  " << i.dest << " = " << i.op << " " << i.arg1 << "\n";
-    }
-}
-
-// ============================================================================
-// 实验 3: 去虚拟化分析 (精确类型传播 + CHA + RTA)
-// ============================================================================
-class DevirtAnalyzer {
-    struct ClassInfo {
-        std::string name;
-        std::string parent;
-        std::vector<std::string> children;
-        std::map<std::string, std::string> methods;
-    };
-    std::map<std::string, ClassInfo> hierarchy;
-    std::set<std::string> instantiatedClasses; // RTA 记录实际 new 过的类
-
-    void collectSubclasses(const std::string& cls, std::vector<std::string>& out) const {
-        out.push_back(cls);
-        auto it = hierarchy.find(cls);
-        if (it == hierarchy.end()) return;
-        for (const auto& child : it->second.children) {
-            collectSubclasses(child, out);
-        }
-    }
-
-    std::string lookupMethod(std::string cls, const std::string& method) const {
-        while (!cls.empty()) {
-            auto it = hierarchy.find(cls);
-            if (it == hierarchy.end()) break;
-            auto mit = it->second.methods.find(method);
-            if (mit != it->second.methods.end()) return mit->second;
-            cls = it->second.parent;
-        }
-        return "";
-    }
-
-public:
-    void addClass(const std::string& name, const std::string& parent = "") {
-        hierarchy[name].name = name;
-        hierarchy[name].parent = parent;
-        if (!parent.empty()) hierarchy[parent].children.push_back(name);
-    }
-
-    void addMethod(const std::string& cls, const std::string& m, const std::string& impl) {
-        hierarchy[cls].methods[m] = impl;
-    }
-
-    void markInstantiated(const std::string& cls) {
-        instantiatedClasses.insert(cls);
-    }
-
-    std::string resolveCHA(const std::string& staticType, const std::string& method) const {
-        std::vector<std::string> subs;
-        collectSubclasses(staticType, subs);
-        std::set<std::string> impls;
-        for (const auto& c : subs) {
-            std::string impl = lookupMethod(c, method);
-            if (!impl.empty()) impls.insert(impl);
-        }
-        if (impls.size() == 1) return *impls.begin() + " (CHA 静态去虚拟化)";
-        return "virtual_call(" + std::to_string(impls.size()) + " 个 CHA 目标)";
-    }
-
-    std::string resolveRTA(const std::string& staticType, const std::string& method) const {
-        std::vector<std::string> subs;
-        collectSubclasses(staticType, subs);
-        std::set<std::string> impls;
-        for (const auto& c : subs) {
-            if (instantiatedClasses.count(c)) {
-                std::string impl = lookupMethod(c, method);
-                if (!impl.empty()) impls.insert(impl);
-            }
-        }
-        if (impls.size() == 1) return *impls.begin() + " (RTA 静态去虚拟化)";
-        return "virtual_call(" + std::to_string(impls.size()) + " 个 RTA 活跃目标)";
-    }
-};
-
-void demo_devirtualization() {
-    DevirtAnalyzer dv;
-    dv.addClass("Shape");
-    dv.addClass("Circle", "Shape");
-    dv.addClass("Square", "Shape");
-    dv.addClass("Triangle", "Shape");
-
-    dv.addMethod("Shape", "area", "Shape::area");
-    dv.addMethod("Circle", "area", "Circle::area");
-    dv.addMethod("Square", "area", "Square::area");
-    // Triangle 未重写 area，继承自 Shape::area；但假设全程序从未 new Triangle() 或 new Square()
-    dv.markInstantiated("Circle");
-
-    std::cout << "\n[实验 3 - CHA vs RTA 去虚拟化精度对比]\n";
-    std::cout << "  Shape* p 调用 p->area():\n";
-    std::cout << "    CHA 结果: " << dv.resolveCHA("Shape", "area") << "\n";
-    std::cout << "    RTA 结果 (仅实例化了 Circle): " << dv.resolveRTA("Shape", "area") << "\n";
-
-    dv.markInstantiated("Square");
-    std::cout << "  新增实例化 Square 后 RTA 结果: " << dv.resolveRTA("Shape", "area") << "\n";
-}
-
-// ============================================================================
-// 实验 4: 上下文不敏感 vs k-CFA 调用上下文敏感分析 (含过程摘要)
-// ============================================================================
-void demo_context_sensitivity() {
-    // 上下文不敏感 (0-CFA): 对同一被调函数合并所有调用点的入参状态
-    std::map<std::string, std::set<int>> zeroCFA_idReturn;
-    zeroCFA_idReturn["id"].insert(10); // 来自 main@L1: id(10)
-    zeroCFA_idReturn["id"].insert(20); // 来自 main@L2: id(20)
-
-    // 1-CFA (1 帧调用点上下文): 用 (callee, callsite) 区分返回集合
-    std::map<std::pair<std::string, std::string>, std::set<int>> oneCFA_idReturn;
-    oneCFA_idReturn[{"id", "L1"}].insert(10);
-    oneCFA_idReturn[{"id", "L2"}].insert(20);
-
-    // 过程摘要 Summary(f): (b == true) -> modifies_i = true; (b == false) -> modifies_i = false
-    auto f_summary = [](bool b_in) { return b_in; };
-
-    std::cout << "\n[实验 4A - 全局状态上下文敏感分析 (g1/g2 -> f)]\n";
-    bool insens_f = f_summary(true) || f_summary(false);
-    std::cout << "  0-CFA 上下文不敏感: g1 调用 f 修改 i? " << (insens_f ? "是" : "否")
-              << " | g2 调用 f 修改 i? " << (insens_f ? "是" : "否") << "\n";
-    std::cout << "  1-CFA + 过程摘要:  g1(b=true)->f 修改 i? " << (f_summary(true) ? "是" : "否")
-              << " | g2(b=false)->f 修改 i? " << (f_summary(false) ? "是" : "否") << "\n";
-
-    std::cout << "[实验 4B - 恒等函数 id(x) 参数回流精度 (0-CFA vs 1-CFA)]\n";
-    std::cout << "  0-CFA 混合返回集合: x@L1 可能是 {";
-    for (auto it = zeroCFA_idReturn["id"].begin(); it != zeroCFA_idReturn["id"].end(); ++it) {
-        if (it != zeroCFA_idReturn["id"].begin()) std::cout << ", ";
-        std::cout << *it;
-    }
-    std::cout << "} (无法常量折叠!)\n";
-    std::cout << "  1-CFA 精确区分: x@L1 = {" << *oneCFA_idReturn[{"id", "L1"}].begin()
-              << "}, y@L2 = {" << *oneCFA_idReturn[{"id", "L2"}].begin()
-              << "} (L1 与 L2 均成功常量折叠!)\n";
-}
-
-int main() {
-    demo_call_graph();
-    demo_inlining();
-    demo_devirtualization();
-    demo_context_sensitivity();
-    return 0;
-}
-```
-
-### 编译与实测输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra interprocedural_lab.cpp -o interprocedural_lab && ./interprocedural_lab` 编译运行，实测输出如下：
-
-```text
-[实验 1A - 封闭世界可达性 vs 朴素入度]
-  函数 f: 朴素无外部入度=否, 从 main 不可达(真正死函数)=否
-  函数 g: 朴素无外部入度=否, 从 main 不可达(真正死函数)=否
-  函数 orphan: 朴素无外部入度=是, 从 main 不可达(真正死函数)=是
-  函数 deadA: 朴素无外部入度=否, 从 main 不可达(真正死函数)=是
-  函数 deadB: 朴素无外部入度=否, 从 main 不可达(真正死函数)=是
-[实验 1B - Tarjan SCC 自底向上处理序 (LLVM CGSCCPassManager 顺序)]
-  {deadB, deadA} -> {f} -> {g} -> {main} -> {orphan}
-
-[实验 2A - 常规内联 (实参 a -> res_dyn)]
-  foo_inl_x_0 = id a
-  foo_inl_y_1 = mul foo_inl_x_0, 42
-  foo_inl_z_2 = add foo_inl_y_1, 1
-  res_dyn = id foo_inl_z_2
-[实验 2B - 常量实参 foo(10) 内联 + 局部常量折叠/DCE 后]
-  res_const = const 421
-
-[实验 3 - CHA vs RTA 去虚拟化精度对比]
-  Shape* p 调用 p->area():
-    CHA 结果: virtual_call(3 个 CHA 目标)
-    RTA 结果 (仅实例化了 Circle): Circle::area (RTA 静态去虚拟化)
-  新增实例化 Square 后 RTA 结果: virtual_call(2 个 RTA 活跃目标)
-
-[实验 4A - 全局状态上下文敏感分析 (g1/g2 -> f)]
-  0-CFA 上下文不敏感: g1 调用 f 修改 i? 是 | g2 调用 f 修改 i? 是
-  1-CFA + 过程摘要:  g1(b=true)->f 修改 i? 是 | g2(b=false)->f 修改 i? 否
-[实验 4B - 恒等函数 id(x) 参数回流精度 (0-CFA vs 1-CFA)]
-  0-CFA 混合返回集合: x@L1 可能是 {10, 20} (无法常量折叠!)
-  1-CFA 精确区分: x@L1 = {10}, y@L2 = {20} (L1 与 L2 均成功常量折叠!)
-```
-
----
-
-## 九、关键要点总结
+## 八、关键要点总结
 
 1. **过程间分析打破函数边界黑盒**：通过调用图、开放/封闭世界建模、内联、去虚拟化与上下文敏感，让编译器看清跨函数的真实控制流与数据流。
 2. **调用图是基础，且需要与指针分析联动**：直接调用一目了然，间接调用（函数指针/虚函数）则依赖 CHA、RTA 与动态不动点迭代。按 **Tarjan SCC 逆拓扑序（自底向上）** 遍历是工业界（如 LLVM）的标准范式。
@@ -1303,7 +1323,7 @@ int main() {
 
 ---
 
-## 十、思考题与深度解析
+## 九、思考题与深度解析
 
 1. **为什么内联被认为是“给局部分析和全局分析赋予过程间超能力”的技术？**
    <details>
@@ -1363,7 +1383,7 @@ int main() {
 
 ---
 
-## 十一、参考资料与延伸阅读
+## 十、参考资料与延伸阅读
 
 1. Cornell CS6120 (Advanced Compilers): *Lecture 12 — Interprocedural Analysis*
 2. Keith D. Cooper & Linda Torczon: *Engineering a Compiler* (Chapter 9 & 10: Interprocedural Analysis & Inlining)
