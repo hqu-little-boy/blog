@@ -1,7 +1,7 @@
 ---
 author: hqu-little-boy
 pubDatetime: 2026-11-30T11:00:00Z
-modDatetime: 2026-11-30T12:35:00Z
+modDatetime: 2026-12-01T16:45:00Z
 title: 编译器数据流分析完全指南：从可达定义、Worklist 算法到单调性与 C++17 通用求解器实战
 featured: false
 draft: false
@@ -14,7 +14,7 @@ tags:
   - AI编译器
   - C++
   - 教程
-description: 面向初学者的编译器数据流分析系统教程（基于 Cornell CS6120 P5、可达定义深度剖析与 18 种编译器优化全景映射）。从局部优化的视野极限出发，手把手讲解 Definition/Use/Reach/Available/Kill 五大基础术语，结合近 20 张 Graphviz 与 Mermaid 可视化图表，深入拆解可达定义、通用数据流四步框架、Worklist 迭代求解、前向/后向分析与活跃变量、单调性与格论收敛保证、MOP 解，以及它与 SSA/LLVM/MLIR 的内在联系；进一步从第一性原理出发系统串联 CP/CF/DCE/DSE/CSE/PRE/LICM/强度削弱/寄存器分配/指令调度/SCCP/值域分析等 18 类优化及 AI/NPU 编译器（SMEM/AG/DMA/Ping-Pong Buffer）实战映射，文末附完整 C++17 源码、开发者知识地图、四阶段学习路线与自查题。
+description: 面向初学者的编译器数据流分析系统教程（基于 Cornell CS6120 P5、可达定义深度剖析与 18 种编译器优化全景映射）。从局部优化的视野极限出发，手把手讲解 Definition/Use/Reach/Available/Kill 五大基础术语，结合近 20 张 Graphviz 与 Mermaid 可视化图表，深入拆解可达定义、通用数据流四步框架、Worklist 迭代求解、前向/后向分析与活跃变量、单调性与格论收敛保证、MOP 解，以及它与 SSA/LLVM/MLIR 的内在联系；进一步从第一性原理出发系统串联 CP/CF/DCE/DSE/CSE/PRE/LICM/强度削弱/寄存器分配/指令调度/SCCP/值域分析等 18 类优化及 AI/NPU 编译器（SMEM/AG/DMA/Ping-Pong Buffer）实战映射。在对应章节分别嵌入 3 个独立可编译运行的 C++17 实验源码，文末附开发者知识地图、四阶段学习路线与自查题。
 ---
 
 > **导读**：在上一篇[《编译器局部优化完全指南：从死代码消除（DCE）到局部值编号（LVN）》](/posts/local-optimization-dce-and-lvn-complete-tutorial/)中，我们把视线锁定在**单个基本块（Basic Block）**内部，靠线性扫描就能搞定死代码消除和公共子表达式消除。但真实程序里充满了 `if/else` 分支和 `while/for` 循环——**一旦跨出基本块，局部优化就“失明”了**。
@@ -26,7 +26,7 @@ description: 面向初学者的编译器数据流分析系统教程（基于 Cor
 > 1. **核心直觉与通用框架**：当程序来到某条指令时，读取的变量值究竟来自哪条赋值指令？如何用“域 + 方向 + 传输函数 + 合并函数”四步配方与 Worklist 算法统一求解？
 > 2. **数学基石与现代 IR 桥梁**：为什么循环不会死循环（单调性与有限格）？为什么它等价于全路径合并解（MOP）？进入 **SSA（LLVM IR / MLIR）** 时代后，数据流分析还用得着吗？
 > 3. **第一性原理指导 18 大编译器优化与 AI/NPU 映射**：从数据来源、未来活跃性、重复计算、循环演化、数据依赖到值域约束，逐一拆解 CP/DCE/DSE/CSE/PRE/LICM/强度削弱/寄存器分配/指令调度/SCCP 等经典优化，并映射到 NPU 的 **SMEM Buffer 复用、AG 地址生成、DMA 流水线重叠**实战场景。
-> 4. **工程实战与学习路线**：提供完整可编译运行的 **C++17 通用求解器源码与实测输出**、编译器开发者视角的知识地图、四阶段进阶路线与自查题。
+> 4. **随学随练的独立 C++17 实战**：在对应的章节（第 5.3、6.4、8.6 节）分别嵌入**3 个精简、单文件独立可编译运行**的 C++17 实验源码（可达定义、后向活跃变量、通用 `WorklistSolver` 模板），拒绝冗长多合一代码，边学边跑。
 >
 > 全文对**每一个首次出现的专业术语**都给出了通俗解释，配备近 **20 张 Graphviz 与 Mermaid 可视化图表**，帮助你从零彻底吃透数据流分析与编译器优化体系。
 
@@ -64,14 +64,13 @@ description: 面向初学者的编译器数据流分析系统教程（基于 Cor
 ```mermaid
 flowchart TD
     Root["P5: 数据流分析与优化全景指南"] --> S1["一~三、基础与可达定义 (RD)<br/>CFG 全局视角 | Def/Use/Kill | 分支与循环不动点"]
-    Root --> S4["四~五、通用框架与求解引擎<br/>四步配方 + IN/OUT 方程 | Worklist 算法"]
-    Root --> S6["六~八、反向、收敛与家族<br/>活跃变量 | 单调性与 MOP | 可用表达式与值域"]
+    Root --> S4["四~五、通用框架与 Worklist<br/>四步配方 + 方程视角 | 独立代码: 到达定义"]
+    Root --> S6["六~八、反向、收敛与家族<br/>独立代码: 活跃变量 | 单调性与 MOP | 独立代码: 通用求解器"]
     Root --> S9["九、现代编译器桥梁<br/>Def-Use 链 | SSA / LLVM / MLIR | 内存别名"]
     Root --> S10["十~十一、第一性原理指导 18 大优化<br/>来源 / 活跃 / 冗余 / 循环 / 依赖 / AI-NPU 映射"]
-    Root --> S12["十二、C++17 工程实战<br/>可达定义 | 活跃变量 | 通用 Worklist 模板"]
-    Root --> S13["十三、开发者体系与学习路线<br/>知识地图 | 四阶段路线 | 自查题"]
+    Root --> S12["十二、开发者体系与学习路线<br/>知识地图 | 四阶段路线 | 自查题"]
 
-    S1 --> S4 --> S6 --> S9 --> S10 --> S12 --> S13
+    S1 --> S4 --> S6 --> S9 --> S10 --> S12
 
     style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
     style S1 fill:#f0fdf4,stroke:#16a34a
@@ -79,8 +78,7 @@ flowchart TD
     style S6 fill:#f3e8ff,stroke:#9333ea
     style S9 fill:#fdf2f8,stroke:#db2777
     style S10 fill:#fff7ed,stroke:#ea580c
-    style S12 fill:#fef2f2,stroke:#dc2626
-    style S13 fill:#ecfeff,stroke:#0891b2
+    style S12 fill:#ecfeff,stroke:#0891b2
 ```
 
 ---
@@ -614,6 +612,165 @@ flowchart TD
 2. **有限终止性**：只要传输函数满足**单调性**且值域高度有限（第 7 节会证明），算法保证在有限步内停机。
 3. **天然支持循环**：不需要针对 `while` 或 `for` 写任何特殊逻辑！只要 CFG 里有回边，更新就会自然沿着回边把循环头重新推进 `worklist`，直到稳态。
 
+### 5.3 C++17 实战：独立运行的到达定义求解器
+
+光看伪代码容易眼高手低，下面是一份**单独完整可编译运行**的 C++17 源码，直接求解第 1 节与第 3.3 节中的经典分支 CFG（含入口参数 `arg:cond0`）：
+
+保存为 `reaching_definitions_demo.cpp`：
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Definition {
+    int id;
+    std::string var;
+    std::string block;
+    bool operator<(const Definition& o) const { return id < o.id; }
+    bool operator==(const Definition& o) const {
+        return id == o.id && var == o.var && block == o.block;
+    }
+};
+
+using DefSet = std::set<Definition>;
+
+struct BasicBlock {
+    std::string name;
+    std::vector<Definition> defs;   // gen: 本块产生的新定义
+    std::vector<std::string> kills; // kill: 本块覆盖的变量名
+};
+
+class ReachingDefinitions {
+    std::vector<BasicBlock> blocks;
+    std::map<std::string, std::vector<std::string>> succ, pred;
+    std::map<std::string, DefSet> in_set, out_set;
+
+public:
+    void addBlock(const BasicBlock& b) { blocks.push_back(b); }
+
+    void addEdge(const std::string& from, const std::string& to) {
+        succ[from].push_back(to);
+        pred[to].push_back(from);
+    }
+
+    // 传输函数: OUT[B] = (IN[B] - kill(B)) ∪ gen(B)
+    DefSet transfer(const std::string& name, const DefSet& in) const {
+        DefSet out = in;
+        for (const auto& b : blocks) {
+            if (b.name == name) {
+                for (const auto& k : b.kills) {
+                    for (auto it = out.begin(); it != out.end();) {
+                        if (it->var == k) it = out.erase(it);
+                        else ++it;
+                    }
+                }
+                for (const auto& d : b.defs) out.insert(d);
+                break;
+            }
+        }
+        return out;
+    }
+
+    // 合并函数: 所有前驱出口的并集
+    DefSet merge(const std::vector<DefSet>& pred_sets) const {
+        DefSet result;
+        for (const auto& s : pred_sets) {
+            result.insert(s.begin(), s.end());
+        }
+        return result;
+    }
+
+    void solve(const DefSet& entryInit = {}) {
+        for (const auto& b : blocks) {
+            in_set[b.name] = {};
+            out_set[b.name] = {};
+        }
+        std::vector<std::string> worklist;
+        for (const auto& b : blocks) worklist.push_back(b.name);
+
+        while (!worklist.empty()) {
+            std::string b = worklist.back();
+            worklist.pop_back();
+
+            std::vector<DefSet> ps;
+            for (const auto& p : pred[b]) ps.push_back(out_set[p]);
+            DefSet new_in = ps.empty() ? entryInit : merge(ps);
+            DefSet new_out = transfer(b, new_in);
+
+            if (new_out != out_set[b]) {
+                in_set[b] = new_in;
+                out_set[b] = new_out;
+                for (const auto& s : succ[b]) {
+                    if (std::find(worklist.begin(), worklist.end(), s) == worklist.end()) {
+                        worklist.push_back(s);
+                    }
+                }
+            } else {
+                in_set[b] = new_in;
+            }
+        }
+    }
+
+    void print() const {
+        for (const auto& b : blocks) {
+            std::cout << "Block " << b.name << ":\n  IN:  {";
+            bool first = true;
+            for (const auto& d : in_set.at(b.name)) {
+                if (!first) std::cout << ", ";
+                std::cout << d.block << ":" << d.var << d.id;
+                first = false;
+            }
+            std::cout << "}\n  OUT: {";
+            first = true;
+            for (const auto& d : out_set.at(b.name)) {
+                if (!first) std::cout << ", ";
+                std::cout << d.block << ":" << d.var << d.id;
+                first = false;
+            }
+            std::cout << "}\n";
+        }
+    }
+};
+
+int main() {
+    ReachingDefinitions rd;
+    rd.addBlock({"B1", {{1, "a", "B1"}, {2, "b", "B1"}}, {}});
+    rd.addBlock({"left", {{3, "a", "left"}, {4, "c", "left"}}, {"a"}});
+    rd.addBlock({"right", {{5, "b", "right"}, {6, "c", "right"}}, {"b"}});
+    rd.addBlock({"end", {{7, "d", "end"}}, {}});
+    rd.addEdge("B1", "left");
+    rd.addEdge("B1", "right");
+    rd.addEdge("left", "end");
+    rd.addEdge("right", "end");
+
+    // 假设 arg:cond0 为函数入口参数定义
+    rd.solve({{0, "cond", "arg"}});
+    rd.print();
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra reaching_definitions_demo.cpp -o reaching_definitions_demo && ./reaching_definitions_demo` 编译运行，实测输出：
+
+```text
+Block B1:
+  IN:  {arg:cond0}
+  OUT: {arg:cond0, B1:a1, B1:b2}
+Block left:
+  IN:  {arg:cond0, B1:a1, B1:b2}
+  OUT: {arg:cond0, B1:b2, left:a3, left:c4}
+Block right:
+  IN:  {arg:cond0, B1:a1, B1:b2}
+  OUT: {arg:cond0, B1:a1, right:b5, right:c6}
+Block end:
+  IN:  {arg:cond0, B1:a1, B1:b2, left:a3, left:c4, right:b5, right:c6}
+  OUT: {arg:cond0, B1:a1, B1:b2, left:a3, left:c4, right:b5, right:c6, end:d7}
+```
+
 ---
 
 ## 六、把方向倒过来：前向分析、后向分析与活跃变量（Live Variables）
@@ -704,6 +861,141 @@ digraph ForwardVsBackward {
 > 1. `pred` 换成 `succ`（从后继读取 `IN[S]` 来合并出 `new_OUT`）；
 > 2. `transfer(B, new_OUT)` 算出的是 `new_IN`；
 > 3. 当 `new_IN != IN[B]` 时，把所有**前驱 `pred(B)`** 加入 `worklist`。
+
+### 6.4 C++17 实战：独立运行的后向活跃变量求解器
+
+将下方代码单独保存为 `live_variables_demo.cpp`，即可直接验证上面 `B1 -> B2 -> B3` 的后向推演过程：
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using VarSet = std::set<std::string>;
+
+struct BasicBlock {
+    std::string name;
+    std::vector<std::string> uses; // 块内向上暴露使用的变量
+    std::vector<std::string> defs; // 块内重新定义的变量
+};
+
+class LiveVariables {
+    std::vector<BasicBlock> blocks;
+    std::map<std::string, std::vector<std::string>> succ, pred;
+    std::map<std::string, VarSet> in_set, out_set;
+
+public:
+    void addBlock(const BasicBlock& b) { blocks.push_back(b); }
+
+    void addEdge(const std::string& from, const std::string& to) {
+        succ[from].push_back(to);
+        pred[to].push_back(from);
+    }
+
+    // 后向传输: IN[B] = use(B) ∪ (OUT[B] - def(B))
+    VarSet transfer(const std::string& name, const VarSet& out) const {
+        for (const auto& b : blocks) {
+            if (b.name == name) {
+                VarSet in = out;
+                for (const auto& d : b.defs) in.erase(d);
+                for (const auto& u : b.uses) in.insert(u);
+                return in;
+            }
+        }
+        return {};
+    }
+
+    // 后向合并: 所有后继入口活跃变量的并集
+    VarSet merge(const std::vector<VarSet>& succ_sets) const {
+        VarSet result;
+        for (const auto& s : succ_sets) {
+            result.insert(s.begin(), s.end());
+        }
+        return result;
+    }
+
+    void solve() {
+        for (const auto& b : blocks) {
+            in_set[b.name] = {};
+            out_set[b.name] = {};
+        }
+        std::vector<std::string> worklist;
+        for (const auto& b : blocks) worklist.push_back(b.name);
+
+        while (!worklist.empty()) {
+            std::string b = worklist.back();
+            worklist.pop_back();
+
+            std::vector<VarSet> ss;
+            for (const auto& s : succ[b]) ss.push_back(in_set[s]);
+            VarSet new_out = ss.empty() ? VarSet{} : merge(ss);
+            VarSet new_in = transfer(b, new_out);
+
+            if (new_in != in_set[b]) {
+                in_set[b] = new_in;
+                out_set[b] = new_out;
+                for (const auto& p : pred[b]) {
+                    if (std::find(worklist.begin(), worklist.end(), p) == worklist.end()) {
+                        worklist.push_back(p);
+                    }
+                }
+            } else {
+                out_set[b] = new_out;
+            }
+        }
+    }
+
+    void print() const {
+        for (const auto& b : blocks) {
+            std::cout << "Block " << b.name << ":\n  IN:  {";
+            bool first = true;
+            for (const auto& v : in_set.at(b.name)) {
+                if (!first) std::cout << ", ";
+                std::cout << v;
+                first = false;
+            }
+            std::cout << "}\n  OUT: {";
+            first = true;
+            for (const auto& v : out_set.at(b.name)) {
+                if (!first) std::cout << ", ";
+                std::cout << v;
+                first = false;
+            }
+            std::cout << "}\n";
+        }
+    }
+};
+
+int main() {
+    LiveVariables lv;
+    lv.addBlock({"B1", {}, {"x", "y"}});
+    lv.addBlock({"B2", {"x", "y"}, {"z", "y"}});
+    lv.addBlock({"B3", {"z", "y"}, {}});
+    lv.addEdge("B1", "B2");
+    lv.addEdge("B2", "B3");
+
+    lv.solve();
+    lv.print();
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra live_variables_demo.cpp -o live_variables_demo && ./live_variables_demo` 编译运行，实测输出：
+
+```text
+Block B1:
+  IN:  {}
+  OUT: {x, y}
+Block B2:
+  IN:  {x, y}
+  OUT: {y, z}
+Block B3:
+  IN:  {y, z}
+  OUT: {}
+```
 
 ---
 
@@ -841,6 +1133,239 @@ $$OUT_{MOP}[b_n] = \prod_{\text{所有从 } entry \text{ 到 } b_n \text{ 的路
 | **非常忙表达式** | 表达式将来是否**必然**会算？（Must） | 表达式集合 | 后向 | 交集 $\cap$ | $IN = \text{use} \cup (OUT - \text{kill})$ |
 | **常量传播** | 变量是否等于唯一确定的常数？ | 变量 $\to \{\top, c, \bot\}$ | 前向 | 逐变量 meet | 按赋值表达式求值更新 |
 | **区间分析** | 变量的数值范围上下界是多少？ | 变量 $\to [low, high]$ | 前向 | 逐变量区间并包 | 按算术/分支约束更新区间 |
+
+### 8.6 C++17 实战：独立运行的通用 `WorklistSolver<Domain>` 模板
+
+学完整个数据流家族后，你就会发现：无论是**前向并集（带回边 `while` 循环的可达定义）**、**前向交集（需要内部块初始化为全集 $\top$ 的可用表达式）**，还是**后向活跃变量**，底层核心都可以抽成同一个泛型模板 `WorklistSolver<Domain>`！
+
+将下方代码保存为独立文件 `worklist_solver_demo.cpp`：
+
+```cpp
+#include <algorithm>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+struct CFG {
+    std::vector<std::string> blocks;
+    std::map<std::string, std::vector<std::string>> succ, pred;
+
+    void addBlock(const std::string& n) { blocks.push_back(n); }
+    void addEdge(const std::string& f, const std::string& t) {
+        succ[f].push_back(t);
+        pred[t].push_back(f);
+    }
+    const std::vector<std::string>& getPred(const std::string& b) const {
+        static const std::vector<std::string> empty;
+        auto it = pred.find(b);
+        return it != pred.end() ? it->second : empty;
+    }
+    const std::vector<std::string>& getSucc(const std::string& b) const {
+        static const std::vector<std::string> empty;
+        auto it = succ.find(b);
+        return it != succ.end() ? it->second : empty;
+    }
+};
+
+template <typename Domain>
+class WorklistSolver {
+public:
+    using TransferFn = std::function<Domain(const std::string&, const Domain&)>;
+    using MergeFn = std::function<Domain(const std::vector<Domain>&)>;
+    struct Result {
+        std::map<std::string, Domain> in, out;
+    };
+
+    // 前向求解器: IN[B] = merge(OUT[pred]), OUT[B] = transfer(B, IN[B])
+    static Result solveForward(const CFG& cfg, Domain boundaryInit, Domain interiorInit,
+                               TransferFn transfer, MergeFn merge) {
+        Result res;
+        for (const auto& b : cfg.blocks) {
+            res.in[b] = interiorInit;
+            res.out[b] = interiorInit;
+        }
+        std::vector<std::string> wl(cfg.blocks.begin(), cfg.blocks.end());
+        while (!wl.empty()) {
+            std::string b = wl.back();
+            wl.pop_back();
+            std::vector<Domain> ps;
+            for (const auto& p : cfg.getPred(b)) ps.push_back(res.out.at(p));
+            Domain new_in = ps.empty() ? boundaryInit : merge(ps);
+            Domain new_out = transfer(b, new_in);
+            if (new_out != res.out.at(b)) {
+                res.in[b] = new_in;
+                res.out[b] = new_out;
+                for (const auto& s : cfg.getSucc(b)) {
+                    if (std::find(wl.begin(), wl.end(), s) == wl.end()) wl.push_back(s);
+                }
+            } else {
+                res.in[b] = new_in;
+            }
+        }
+        return res;
+    }
+
+    // 后向求解器: OUT[B] = merge(IN[succ]), IN[B] = transfer(B, OUT[B])
+    static Result solveBackward(const CFG& cfg, Domain boundaryInit, Domain interiorInit,
+                                TransferFn transfer, MergeFn merge) {
+        Result res;
+        for (const auto& b : cfg.blocks) {
+            res.in[b] = interiorInit;
+            res.out[b] = interiorInit;
+        }
+        std::vector<std::string> wl(cfg.blocks.begin(), cfg.blocks.end());
+        while (!wl.empty()) {
+            std::string b = wl.back();
+            wl.pop_back();
+            std::vector<Domain> ss;
+            for (const auto& s : cfg.getSucc(b)) ss.push_back(res.in.at(s));
+            Domain new_out = ss.empty() ? boundaryInit : merge(ss);
+            Domain new_in = transfer(b, new_out);
+            if (new_in != res.in.at(b)) {
+                res.in[b] = new_in;
+                res.out[b] = new_out;
+                for (const auto& p : cfg.getPred(b)) {
+                    if (std::find(wl.begin(), wl.end(), p) == wl.end()) wl.push_back(p);
+                }
+            } else {
+                res.out[b] = new_out;
+            }
+        }
+        return res;
+    }
+};
+
+static void printResult(const CFG& cfg, const WorklistSolver<std::set<std::string>>::Result& res) {
+    for (const auto& b : cfg.blocks) {
+        std::cout << "Block " << b << ":\n  IN:  {";
+        bool first = true;
+        for (const auto& item : res.in.at(b)) {
+            if (!first) std::cout << ", ";
+            std::cout << item;
+            first = false;
+        }
+        std::cout << "}\n  OUT: {";
+        first = true;
+        for (const auto& item : res.out.at(b)) {
+            if (!first) std::cout << ", ";
+            std::cout << item;
+            first = false;
+        }
+        std::cout << "}\n";
+    }
+}
+
+int main() {
+    using StrSet = std::set<std::string>;
+
+    // 示例 A：带回边的 while 循环 CFG 上的到达定义（前向 + 并集）
+    CFG loopCfg;
+    loopCfg.addBlock("entry");
+    loopCfg.addBlock("cond");
+    loopCfg.addBlock("body");
+    loopCfg.addBlock("exit");
+    loopCfg.addEdge("entry", "cond");
+    loopCfg.addEdge("cond", "body");
+    loopCfg.addEdge("body", "cond"); // 回边 (Back Edge)
+    loopCfg.addEdge("cond", "exit");
+
+    auto rdRes = WorklistSolver<StrSet>::solveForward(
+        loopCfg, StrSet{}, StrSet{},
+        [](const std::string& blk, const StrSet& in) {
+            StrSet out = in;
+            if (blk == "entry") out.insert("d1(a=0)");
+            else if (blk == "body") {
+                out.erase("d1(a=0)");
+                out.insert("d2(a=a+1)");
+            }
+            return out;
+        },
+        [](const std::vector<StrSet>& preds) {
+            StrSet merged;
+            for (const auto& s : preds) merged.insert(s.begin(), s.end());
+            return merged;
+        });
+
+    std::cout << "=== Loop CFG: Reaching Definitions (Forward + Union) ===\n";
+    printResult(loopCfg, rdRes);
+
+    // 示例 B：同一份 solver 求解可用表达式（前向 + 交集，内部块初始化为全集 ⊤）
+    CFG aeCfg;
+    aeCfg.addBlock("B1");
+    aeCfg.addBlock("then");
+    aeCfg.addBlock("else");
+    aeCfg.addBlock("merge");
+    aeCfg.addEdge("B1", "then");
+    aeCfg.addEdge("B1", "else");
+    aeCfg.addEdge("then", "merge");
+    aeCfg.addEdge("else", "merge");
+
+    StrSet allExprs = {"x+y", "a*b"};
+    auto aeRes = WorklistSolver<StrSet>::solveForward(
+        aeCfg,
+        StrSet{},  // boundaryInit: 入口前无任何可用表达式
+        allExprs,  // interiorInit: 内部块初始化为全集 ⊤
+        [](const std::string& blk, const StrSet& in) {
+            StrSet out = in;
+            if (blk == "B1") out.insert("x+y");          // 计算 x+y
+            else if (blk == "then") out.insert("a*b");   // 仅 then 计算 a*b
+            else if (blk == "else") out.erase("a*b");    // else 改写操作数，kill a*b
+            return out;
+        },
+        [](const std::vector<StrSet>& preds) {
+            StrSet merged = preds.front();
+            for (size_t i = 1; i < preds.size(); ++i) {
+                for (auto it = merged.begin(); it != merged.end();) {
+                    if (preds[i].count(*it) == 0) it = merged.erase(it);
+                    else ++it;
+                }
+            }
+            return merged;
+        });
+
+    std::cout << "\n=== Branch CFG: Available Expressions (Forward + Intersection) ===\n";
+    printResult(aeCfg, aeRes);
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra worklist_solver_demo.cpp -o worklist_solver_demo && ./worklist_solver_demo` 编译运行，实测输出：
+
+```text
+=== Loop CFG: Reaching Definitions (Forward + Union) ===
+Block entry:
+  IN:  {}
+  OUT: {d1(a=0)}
+Block cond:
+  IN:  {d1(a=0), d2(a=a+1)}
+  OUT: {d1(a=0), d2(a=a+1)}
+Block body:
+  IN:  {d1(a=0), d2(a=a+1)}
+  OUT: {d2(a=a+1)}
+Block exit:
+  IN:  {d1(a=0), d2(a=a+1)}
+  OUT: {d1(a=0), d2(a=a+1)}
+
+=== Branch CFG: Available Expressions (Forward + Intersection) ===
+Block B1:
+  IN:  {}
+  OUT: {x+y}
+Block then:
+  IN:  {x+y}
+  OUT: {a*b, x+y}
+Block else:
+  IN:  {x+y}
+  OUT: {x+y}
+Block merge:
+  IN:  {x+y}
+  OUT: {x+y}
+```
+
+> [!TIP] 为什么 `WorklistSolver` 要区分 `boundaryInit` 与 `interiorInit`？
+> 看上面示例 B（可用表达式）：入口块前什么都还没算，所以 `boundaryInit = {}`；但为了防止循环回边或分支交集 $\cap$ 过早把表达式误杀，内部块的 `interiorInit` 必须初始化为**全集 $\top$**！把这两个初始值拆开，前向/后向、May/Must 才能真正共用同一套求解引擎。
 
 ---
 
@@ -1479,491 +2004,9 @@ digraph NPU_PingPong_DMA {
 
 ---
 
-## 十二、C++17 完整实战：手写可达定义、活跃变量与通用 Worklist 求解器
+## 十二、从编译器开发者视角建立知识体系、学习路线与自查题
 
-光说不练假把式。下面给出一个**单文件完整可编译运行**的 C++17 演示程序，包含三大核心模块：
-1. **`ReachingDefinitions`**：实现可达定义分析（前向 + 并集），测试第 1 节经典分支 CFG；
-2. **`LiveVariables`**：实现活跃变量分析（后向 + 并集），测试 3 基本块链；
-3. **`WorklistSolver<Domain>`**：将“域、边界初始值、传输函数、合并函数”彻底解耦的**通用模板求解器**（同时提供前向 `solveForward` 和后向 `solveBackward`），并在第 3.4 节的**带回边 `while` 循环 CFG** 上直接验证不动点收敛！
-
-将以下代码保存为 `dataflow_demo.cpp`：
-
-```cpp
-#include <algorithm>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <set>
-#include <string>
-#include <vector>
-
-// ==========================================
-// 1. 到达定义分析 (Reaching Definitions)
-// ==========================================
-struct Definition {
-    int id;
-    std::string var;
-    std::string block;
-    bool operator<(const Definition& o) const { return id < o.id; }
-    bool operator==(const Definition& o) const {
-        return id == o.id && var == o.var && block == o.block;
-    }
-};
-
-using DefSet = std::set<Definition>;
-
-struct RDBlock {
-    std::string name;
-    std::vector<Definition> defs;   // gen: 本块产生的定义
-    std::vector<std::string> kills; // kill: 本块覆盖的变量名
-};
-
-class ReachingDefinitions {
-    std::vector<RDBlock> blocks;
-    std::map<std::string, std::vector<std::string>> succ, pred;
-    std::map<std::string, DefSet> in_set, out_set;
-
-public:
-    void addBlock(const RDBlock& b) { blocks.push_back(b); }
-
-    void addEdge(const std::string& from, const std::string& to) {
-        succ[from].push_back(to);
-        pred[to].push_back(from);
-    }
-
-    // 传输函数: OUT[B] = (IN[B] - kill(B)) ∪ gen(B)
-    DefSet transfer(const std::string& name, const DefSet& in) const {
-        DefSet out = in;
-        for (const auto& b : blocks) {
-            if (b.name == name) {
-                // kill: 移除被当前块覆盖变量的所有旧定义
-                for (const auto& k : b.kills) {
-                    for (auto it = out.begin(); it != out.end();) {
-                        if (it->var == k) {
-                            it = out.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                }
-                // gen: 加入本块产生的新定义
-                for (const auto& d : b.defs) {
-                    out.insert(d);
-                }
-                break;
-            }
-        }
-        return out;
-    }
-
-    // 合并函数: 所有前驱输出的并集
-    DefSet merge(const std::vector<DefSet>& pred_sets) const {
-        DefSet result;
-        for (const auto& s : pred_sets) {
-            for (const auto& d : s) {
-                result.insert(d);
-            }
-        }
-        return result;
-    }
-
-    void solve() {
-        for (const auto& b : blocks) {
-            in_set[b.name] = {};
-            out_set[b.name] = {};
-        }
-        std::vector<std::string> worklist;
-        for (const auto& b : blocks) {
-            worklist.push_back(b.name);
-        }
-
-        while (!worklist.empty()) {
-            std::string b = worklist.back();
-            worklist.pop_back();
-
-            std::vector<DefSet> ps;
-            for (const auto& p : pred[b]) {
-                ps.push_back(out_set[p]);
-            }
-            DefSet new_in = ps.empty() ? DefSet{} : merge(ps);
-            DefSet new_out = transfer(b, new_in);
-
-            if (new_out != out_set[b]) {
-                in_set[b] = new_in;
-                out_set[b] = new_out;
-                for (const auto& s : succ[b]) {
-                    if (std::find(worklist.begin(), worklist.end(), s) == worklist.end()) {
-                        worklist.push_back(s);
-                    }
-                }
-            } else {
-                in_set[b] = new_in;
-            }
-        }
-    }
-
-    void print() const {
-        for (const auto& b : blocks) {
-            std::cout << "Block " << b.name << ":\n  IN:  {";
-            bool first = true;
-            for (const auto& d : in_set.at(b.name)) {
-                if (!first) std::cout << ", ";
-                std::cout << d.block << ":" << d.var << d.id;
-                first = false;
-            }
-            std::cout << "}\n  OUT: {";
-            first = true;
-            for (const auto& d : out_set.at(b.name)) {
-                if (!first) std::cout << ", ";
-                std::cout << d.block << ":" << d.var << d.id;
-                first = false;
-            }
-            std::cout << "}\n";
-        }
-    }
-};
-
-// ==========================================
-// 2. 活跃变量分析 (Live Variables, 后向分析)
-// ==========================================
-using VarSet = std::set<std::string>;
-
-struct LVBlock {
-    std::string name;
-    std::vector<std::string> uses; // 块内向上暴露使用的变量
-    std::vector<std::string> defs; // 块内重新定义的变量
-};
-
-class LiveVariables {
-    std::vector<LVBlock> blocks;
-    std::map<std::string, std::vector<std::string>> succ, pred;
-    std::map<std::string, VarSet> in_set, out_set;
-
-public:
-    void addBlock(const LVBlock& b) { blocks.push_back(b); }
-
-    void addEdge(const std::string& from, const std::string& to) {
-        succ[from].push_back(to);
-        pred[to].push_back(from);
-    }
-
-    // 后向传输: IN[B] = use(B) ∪ (OUT[B] - def(B))
-    VarSet transfer(const std::string& name, const VarSet& out) const {
-        for (const auto& b : blocks) {
-            if (b.name == name) {
-                VarSet in = out;
-                for (const auto& d : b.defs) in.erase(d);
-                for (const auto& u : b.uses) in.insert(u);
-                return in;
-            }
-        }
-        return {};
-    }
-
-    // 后向合并: 所有后继入口的并集
-    VarSet merge(const std::vector<VarSet>& succ_sets) const {
-        VarSet result;
-        for (const auto& s : succ_sets) {
-            for (const auto& v : s) result.insert(v);
-        }
-        return result;
-    }
-
-    void solve() {
-        for (const auto& b : blocks) {
-            in_set[b.name] = {};
-            out_set[b.name] = {};
-        }
-        std::vector<std::string> worklist;
-        for (const auto& b : blocks) {
-            worklist.push_back(b.name);
-        }
-
-        while (!worklist.empty()) {
-            std::string b = worklist.back();
-            worklist.pop_back();
-
-            std::vector<VarSet> ss;
-            for (const auto& s : succ[b]) {
-                ss.push_back(in_set[s]);
-            }
-            VarSet new_out = ss.empty() ? VarSet{} : merge(ss);
-            VarSet new_in = transfer(b, new_out);
-
-            if (new_in != in_set[b]) {
-                in_set[b] = new_in;
-                out_set[b] = new_out;
-                for (const auto& p : pred[b]) {
-                    if (std::find(worklist.begin(), worklist.end(), p) == worklist.end()) {
-                        worklist.push_back(p);
-                    }
-                }
-            } else {
-                out_set[b] = new_out;
-            }
-        }
-    }
-
-    void print() const {
-        for (const auto& b : blocks) {
-            std::cout << "Block " << b.name << ":\n  IN:  {";
-            bool first = true;
-            for (const auto& v : in_set.at(b.name)) {
-                if (!first) std::cout << ", ";
-                std::cout << v;
-                first = false;
-            }
-            std::cout << "}\n  OUT: {";
-            first = true;
-            for (const auto& v : out_set.at(b.name)) {
-                if (!first) std::cout << ", ";
-                std::cout << v;
-                first = false;
-            }
-            std::cout << "}\n";
-        }
-    }
-};
-
-// ==========================================
-// 3. 通用 Worklist 求解器模板 (支持前向 & 后向)
-// ==========================================
-struct CFG {
-    std::vector<std::string> blocks;
-    std::map<std::string, std::vector<std::string>> succ, pred;
-
-    void addBlock(const std::string& n) { blocks.push_back(n); }
-    void addEdge(const std::string& f, const std::string& t) {
-        succ[f].push_back(t);
-        pred[t].push_back(f);
-    }
-    const std::vector<std::string>& getPred(const std::string& b) const {
-        static const std::vector<std::string> empty;
-        auto it = pred.find(b);
-        return it != pred.end() ? it->second : empty;
-    }
-    const std::vector<std::string>& getSucc(const std::string& b) const {
-        static const std::vector<std::string> empty;
-        auto it = succ.find(b);
-        return it != succ.end() ? it->second : empty;
-    }
-};
-
-template <typename Domain>
-class WorklistSolver {
-public:
-    using TransferFn = std::function<Domain(const std::string&, const Domain&)>;
-    using MergeFn = std::function<Domain(const std::vector<Domain>&)>;
-    struct Result {
-        std::map<std::string, Domain> in, out;
-    };
-
-    // 前向分析求解器
-    static Result solveForward(const CFG& cfg, Domain boundaryInit, Domain interiorInit,
-                               TransferFn transfer, MergeFn merge) {
-        Result res;
-        for (const auto& b : cfg.blocks) {
-            res.in[b] = interiorInit;
-            res.out[b] = interiorInit;
-        }
-        std::vector<std::string> wl(cfg.blocks.begin(), cfg.blocks.end());
-        while (!wl.empty()) {
-            std::string b = wl.back();
-            wl.pop_back();
-            std::vector<Domain> ps;
-            for (const auto& p : cfg.getPred(b)) {
-                ps.push_back(res.out.at(p));
-            }
-            Domain new_in = ps.empty() ? boundaryInit : merge(ps);
-            Domain new_out = transfer(b, new_in);
-            if (new_out != res.out.at(b)) {
-                res.in[b] = new_in;
-                res.out[b] = new_out;
-                for (const auto& s : cfg.getSucc(b)) {
-                    if (std::find(wl.begin(), wl.end(), s) == wl.end()) {
-                        wl.push_back(s);
-                    }
-                }
-            } else {
-                res.in[b] = new_in;
-            }
-        }
-        return res;
-    }
-
-    // 后向分析求解器
-    static Result solveBackward(const CFG& cfg, Domain boundaryInit, Domain interiorInit,
-                                TransferFn transfer, MergeFn merge) {
-        Result res;
-        for (const auto& b : cfg.blocks) {
-            res.in[b] = interiorInit;
-            res.out[b] = interiorInit;
-        }
-        std::vector<std::string> wl(cfg.blocks.begin(), cfg.blocks.end());
-        while (!wl.empty()) {
-            std::string b = wl.back();
-            wl.pop_back();
-            std::vector<Domain> ss;
-            for (const auto& s : cfg.getSucc(b)) {
-                ss.push_back(res.in.at(s));
-            }
-            Domain new_out = ss.empty() ? boundaryInit : merge(ss);
-            Domain new_in = transfer(b, new_out);
-            if (new_in != res.in.at(b)) {
-                res.in[b] = new_in;
-                res.out[b] = new_out;
-                for (const auto& p : cfg.getPred(b)) {
-                    if (std::find(wl.begin(), wl.end(), p) == wl.end()) {
-                        wl.push_back(p);
-                    }
-                }
-            } else {
-                res.out[b] = new_out;
-            }
-        }
-        return res;
-    }
-};
-
-int main() {
-    std::cout << "=== Test 1: Reaching Definitions (Branch CFG) ===\n";
-    ReachingDefinitions rd;
-    rd.addBlock({"B1", {{1, "a", "B1"}, {2, "b", "B1"}}, {}});
-    rd.addBlock({"left", {{3, "a", "left"}, {4, "c", "left"}}, {"a"}});
-    rd.addBlock({"right", {{5, "b", "right"}, {6, "c", "right"}}, {"b"}});
-    rd.addBlock({"end", {{7, "d", "end"}}, {}});
-    rd.addEdge("B1", "left");
-    rd.addEdge("B1", "right");
-    rd.addEdge("left", "end");
-    rd.addEdge("right", "end");
-    rd.solve();
-    rd.print();
-
-    std::cout << "\n=== Test 2: Live Variables (Backward Analysis) ===\n";
-    LiveVariables lv;
-    lv.addBlock({"B1", {}, {"x", "y"}});
-    lv.addBlock({"B2", {"x", "y"}, {"z", "y"}});
-    lv.addBlock({"B3", {"z", "y"}, {}});
-    lv.addEdge("B1", "B2");
-    lv.addEdge("B2", "B3");
-    lv.solve();
-    lv.print();
-
-    std::cout << "\n=== Test 3: Generic WorklistSolver on Loop CFG (Reaching Definitions) ===\n";
-    // while 循环示例:
-    // entry: d1: a = 0
-    // cond:  (判断条件)
-    // body:  u1: print(a); d2: a = a + 1  (kill d1, gen d2)
-    // exit:  (退出)
-    CFG loopCfg;
-    loopCfg.addBlock("entry");
-    loopCfg.addBlock("cond");
-    loopCfg.addBlock("body");
-    loopCfg.addBlock("exit");
-    loopCfg.addEdge("entry", "cond");
-    loopCfg.addEdge("cond", "body");
-    loopCfg.addEdge("body", "cond"); // 回边 (Back Edge)
-    loopCfg.addEdge("cond", "exit");
-
-    using StrSet = std::set<std::string>;
-    auto loopResult = WorklistSolver<StrSet>::solveForward(
-        loopCfg,
-        StrSet{}, // 入口边界: 空集
-        StrSet{}, // 内部块初始值: 空集
-        [](const std::string& blk, const StrSet& in) -> StrSet {
-            StrSet out = in;
-            if (blk == "entry") {
-                out.insert("d1(a=0)");
-            } else if (blk == "body") {
-                // kill a 的旧定义，gen d2
-                out.erase("d1(a=0)");
-                out.insert("d2(a=a+1)");
-            }
-            return out;
-        },
-        [](const std::vector<StrSet>& preds) -> StrSet {
-            StrSet merged;
-            for (const auto& s : preds) {
-                merged.insert(s.begin(), s.end());
-            }
-            return merged;
-        });
-
-    for (const auto& b : loopCfg.blocks) {
-        std::cout << "Block " << b << ":\n  IN:  {";
-        bool first = true;
-        for (const auto& d : loopResult.in[b]) {
-            if (!first) std::cout << ", ";
-            std::cout << d;
-            first = false;
-        }
-        std::cout << "}\n  OUT: {";
-        first = true;
-        for (const auto& d : loopResult.out[b]) {
-            if (!first) std::cout << ", ";
-            std::cout << d;
-            first = false;
-        }
-        std::cout << "}\n";
-    }
-
-    return 0;
-}
-```
-
-### 编译命令与实测输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra dataflow_demo.cpp -o dataflow_demo && ./dataflow_demo` 编译运行，实测零警告通过，输出如下：
-
-```text
-=== Test 1: Reaching Definitions (Branch CFG) ===
-Block B1:
-  IN:  {}
-  OUT: {B1:a1, B1:b2}
-Block left:
-  IN:  {B1:a1, B1:b2}
-  OUT: {B1:b2, left:a3, left:c4}
-Block right:
-  IN:  {B1:a1, B1:b2}
-  OUT: {B1:a1, right:b5, right:c6}
-Block end:
-  IN:  {B1:a1, B1:b2, left:a3, left:c4, right:b5, right:c6}
-  OUT: {B1:a1, B1:b2, left:a3, left:c4, right:b5, right:c6, end:d7}
-
-=== Test 2: Live Variables (Backward Analysis) ===
-Block B1:
-  IN:  {}
-  OUT: {x, y}
-Block B2:
-  IN:  {x, y}
-  OUT: {y, z}
-Block B3:
-  IN:  {y, z}
-  OUT: {}
-
-=== Test 3: Generic WorklistSolver on Loop CFG (Reaching Definitions) ===
-Block entry:
-  IN:  {}
-  OUT: {d1(a=0)}
-Block cond:
-  IN:  {d1(a=0), d2(a=a+1)}
-  OUT: {d1(a=0), d2(a=a+1)}
-Block body:
-  IN:  {d1(a=0), d2(a=a+1)}
-  OUT: {d2(a=a+1)}
-Block exit:
-  IN:  {d1(a=0), d2(a=a+1)}
-  OUT: {d1(a=0), d2(a=a+1)}
-```
-
-> [!TIP] 细节观察：关于 Test 1 与第 3.3 节手算的微妙差异
-> 注意 Test 1 中 `B1` 的 `IN` 是 `{}`（未显式放入函数参数 `cond1`），若想把入口参数也纳入分析，只需用 `WorklistSolver::solveForward` 把 `boundaryInit` 设为包含 `{cond1}` 的集合即可——这也是为什么通用模板里专门把 `boundaryInit`（边界初始值）和 `interiorInit`（内部块初始值）拆成两个参数的原因（做 Available Expressions 时内部块需要初始化为全集 $\top$，而入口边界仍是 $\emptyset$）！
-
----
-
-## 十三、从编译器开发者视角建立知识体系、学习路线与自查题
-
-### 13.1 编译器开发者视角：按“核心提问”构建知识地图
+### 12.1 编译器开发者视角：按“核心提问”构建知识地图
 
 作为编译器工程师，不应该死记硬背几十个零散优化的名字，而应该**按“编译器为了做决策，需要向程序问什么问题？”来组织知识体系**。下面这张 **Mermaid** 全景图把程序分析与优化落地串联在一起：
 
@@ -1989,7 +2032,7 @@ flowchart TD
     style Q5 fill:#fdf2f8,stroke:#db2777
 ```
 
-### 13.2 面向 AI 编译器与 NPU 后端的四阶段学习路线
+### 12.2 面向 AI 编译器与 NPU 后端的四阶段学习路线
 
 如果你的目标是深入 **AI 编译器（MLIR/LLVM）、NPU 后端与推理性能优化**，建议按下面四阶段循序渐进：
 
@@ -2011,7 +2054,7 @@ flowchart TD
 
 *(注：`Dominance`、`Alias Analysis`、`Scalar Evolution` 等并不完全等同于经典位向量数据流方程，但在真实编译器工程中，它们与数据流分析共同构成了优化 Pass 的分析底座。)*
 
-### 13.3 五道核心概念自查题
+### 12.3 五道核心概念自查题
 
 试着不看上面内容，先在心里给出答案，再点开解析核对：
 
@@ -2050,7 +2093,7 @@ flowchart TD
    SSA 确实直接显式化了普通标量 Value 的 Def-Use 关系（无需再跑标量可达定义），但**内存读写依赖（如 `memref.store` / `load`）、指针别名分析、常量传播、区间分析、活跃性分析、NPU 异步 DMA 同步分析**等依然高度依赖数据流分析框架。
    </details>
 
-### 13.4 写给编译器开发者的最后一条思维原则
+### 12.4 写给编译器开发者的最后一条思维原则
 
 收官前，记住三个基础层次的区分：
 - **CFG（控制流图）** 回答的是：程序可能从哪里执行到哪里？
