@@ -73,32 +73,13 @@ const weekdayShortLabels = isZh
   ? ["一", "二", "三", "四", "五", "六", "日"]
   : ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-const daypartLabels: Record<string, string> = isZh
-  ? {
-      morning: "清晨上午 05–12",
-      afternoon: "午后时光 12–18",
-      evening: "晚间创作 18–23",
-      night: "深夜时刻 23–05",
-    }
-  : {
-      morning: "Morning 05–12",
-      afternoon: "Afternoon 12–18",
-      evening: "Evening 18–23",
-      night: "Night 23–05",
-    };
+const topSixTags = stats.topTags.slice(0, 6);
+const recentFiveDays = stats.recentActiveDays.slice(0, 5);
 
 const primaryRhythmValues = stats.weekdayStats.map(w =>
   stats.hasGitHistory ? w.commitCount : w.postCount
 );
 const maxWeekdayVal = Math.max(1, ...primaryRhythmValues);
-
-const totalDaypartCount = Math.max(
-  1,
-  stats.daypartStats.reduce(
-    (sum, d) => sum + (stats.hasGitHistory ? d.commitCount : d.postCount),
-    0
-  )
-);
 
 const initialDayDetail = stats.dayDetails[defaultActiveDate] ?? {
   dateKey: defaultActiveDate,
@@ -125,42 +106,17 @@ const clientPayload = {
   <Breadcrumb />
 
   <Main pageTitle={t.pages.statsTitle} pageDesc={t.pages.statsDesc}>
-    <div class="mt-2 flex flex-col gap-5 sm:gap-6">
-      <!-- 1. KPI Bento Grid (GitHub & LeetCode Summary Style) -->
+    <div class="mt-2 flex flex-col gap-4 sm:gap-5">
+      <!-- 1. Unified M3 Tonal Overview Strip -->
       <section
         aria-label={isZh ? "总览统计" : "Overview Metrics"}
-        class="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-3.5"
+        class="bg-surface-container-low dark:bg-surface-container grid grid-cols-2 gap-x-6 gap-y-5 rounded-[24px] p-5 sm:grid-cols-4 sm:rounded-[28px] sm:px-7 sm:py-6"
       >
-        <!-- Card 1: Total Articles -->
-        <div
-          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-on-surface-variant text-xs font-medium">
-              {isZh ? "累计文章" : "Articles"}
-            </span>
-            <span
-              class="bg-primary-container text-on-primary-container flex size-8 shrink-0 items-center justify-center rounded-full"
-            >
-              <svg
-                class="size-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path
-                  d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"
-                ></path>
-                <polyline points="14 2 14 8 20 8"></polyline>
-                <line x1="16" y1="13" x2="8" y2="13"></line>
-                <line x1="16" y1="17" x2="8" y2="17"></line>
-              </svg>
-            </span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-1.5">
+        <div>
+          <span class="text-on-surface-variant text-xs font-medium">
+            {isZh ? "累计文章" : "Articles"}
+          </span>
+          <div class="mt-1.5 flex items-baseline gap-1">
             <span
               class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
             >
@@ -170,100 +126,51 @@ const clientPayload = {
               {isZh ? "篇" : "posts"}
             </span>
           </div>
-          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
+          <p class="text-on-surface-variant/70 mt-1 text-xs">
             {
-              stats.totalUpdates > 0
-                ? isZh
-                  ? `含 ${stats.totalUpdates} 次修订 · ${stats.totalTags} 标签`
-                  : `${stats.totalUpdates} updates · ${stats.totalTags} tags`
-                : isZh
-                  ? `覆盖 ${stats.totalTags} 个技术标签`
-                  : `${stats.totalTags} unique tags`
+              isZh
+                ? `${stats.totalTags} 个主题标签`
+                : `${stats.totalTags} topics`
             }
           </p>
         </div>
 
-        <!-- Card 2: Total Words -->
-        <div
-          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-on-surface-variant text-xs font-medium">
-              {isZh ? "累计字数" : "Total Words"}
-            </span>
-            <span
-              class="bg-secondary-container text-on-secondary-container flex size-8 shrink-0 items-center justify-center rounded-full"
-            >
-              <svg
-                class="size-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="M12 20h9"></path>
-                <path
-                  d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"
-                ></path>
-              </svg>
-            </span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-1.5">
+        <div>
+          <span class="text-on-surface-variant text-xs font-medium">
+            {isZh ? "累计字数" : "Total Words"}
+          </span>
+          <div class="mt-1.5 flex items-baseline gap-1">
             <span
               class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
             >
               {formatChars(stats.totalChars)}
             </span>
             <span class="text-on-surface-variant text-xs font-medium">
-              {isZh ? "字" : "chars"}
+              {isZh ? "字" : ""}
             </span>
           </div>
-          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
+          <p class="text-on-surface-variant/70 mt-1 text-xs">
             {
               isZh
-                ? `篇均 ${formatChars(stats.avgCharsPerPost)} · 约 ${readingHours}h 阅读`
-                : `Avg ${formatChars(stats.avgCharsPerPost)} · ~${readingHours}h read`
+                ? `篇均 ${formatChars(stats.avgCharsPerPost)} · ${readingHours}h`
+                : `Avg ${formatChars(stats.avgCharsPerPost)} · ${readingHours}h`
             }
           </p>
         </div>
 
-        <!-- Card 3: Total Commits / Active Records -->
-        <div
-          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-on-surface-variant text-xs font-medium">
-              {
-                stats.hasGitHistory
-                  ? isZh
-                    ? "仓库提交"
-                    : "Commits"
-                  : isZh
-                    ? "活跃天数"
-                    : "Active Days"
-              }
-            </span>
-            <span
-              class="bg-tertiary-container text-on-tertiary-container flex size-8 shrink-0 items-center justify-center rounded-full"
-            >
-              <svg
-                class="size-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <circle cx="12" cy="12" r="3"></circle>
-                <line x1="3" y1="12" x2="9" y2="12"></line>
-                <line x1="15" y1="12" x2="21" y2="12"></line>
-              </svg>
-            </span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-1.5">
+        <div>
+          <span class="text-on-surface-variant text-xs font-medium">
+            {
+              stats.hasGitHistory
+                ? isZh
+                  ? "累计提交"
+                  : "Commits"
+                : isZh
+                  ? "活跃天数"
+                  : "Active Days"
+            }
+          </span>
+          <div class="mt-1.5 flex items-baseline gap-1">
             <span
               class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
             >
@@ -285,46 +192,24 @@ const clientPayload = {
               }
             </span>
           </div>
-          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
+          <p class="text-on-surface-variant/70 mt-1 text-xs">
             {
               stats.hasGitHistory
                 ? isZh
-                  ? `${stats.commitSummary.activeDays} 天有提交 · 峰值 ${stats.commitSummary.maxDayCount} 次`
-                  : `${stats.commitSummary.activeDays} active days · peak ${stats.commitSummary.maxDayCount}`
+                  ? `${stats.commitSummary.activeDays} 天活跃 · 峰值 ${stats.commitSummary.maxDayCount}`
+                  : `${stats.commitSummary.activeDays} active · peak ${stats.commitSummary.maxDayCount}`
                 : isZh
                   ? `单日最多 ${stats.postSummary.maxDayCount} 篇`
-                  : `Peak ${stats.postSummary.maxDayCount} posts/day`
+                  : `Peak ${stats.postSummary.maxDayCount}/day`
             }
           </p>
         </div>
 
-        <!-- Card 4: Streak (LeetCode Style) -->
-        <div
-          class="bg-surface-container-low dark:bg-surface-container hover:bg-surface-container dark:hover:bg-surface-container-high rounded-[24px] p-4 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] sm:p-5"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-on-surface-variant text-xs font-medium">
-              {isZh ? "连续记录" : "Max Streak"}
-            </span>
-            <span
-              class="flex size-8 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
-            >
-              <svg
-                class="size-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path
-                  d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"
-                ></path>
-              </svg>
-            </span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-1.5">
+        <div>
+          <span class="text-on-surface-variant text-xs font-medium">
+            {isZh ? "最长连续" : "Best Streak"}
+          </span>
+          <div class="mt-1.5 flex items-baseline gap-1">
             <span
               id="kpi-longest-streak"
               class="text-on-surface text-2xl font-bold tracking-tight tabular-nums sm:text-3xl"
@@ -332,70 +217,50 @@ const clientPayload = {
               {primarySummary.longestStreak}
             </span>
             <span class="text-on-surface-variant text-xs font-medium">
-              {isZh ? "天最长" : "days best"}
+              {isZh ? "天" : "days"}
             </span>
           </div>
-          <p class="text-on-surface-variant/80 mt-1.5 truncate text-[11px]">
-            <span id="kpi-current-streak-text">
-              {
-                isZh
-                  ? `当前连续 ${primarySummary.currentStreak} 天`
-                  : `Current streak: ${primarySummary.currentStreak}d`
-              }
-            </span>
+          <p
+            id="kpi-current-streak-text"
+            class="text-on-surface-variant/70 mt-1 text-xs"
+          >
+            {
+              isZh
+                ? `当前连续 ${primarySummary.currentStreak} 天`
+                : `Current ${primarySummary.currentStreak}d`
+            }
           </p>
         </div>
       </section>
 
-      <!-- 2. Green Contribution Heatmap Card (GitHub / LeetCode Profile Style) -->
+      <!-- 2. Green Contribution Heatmap Card -->
       <section
         id="stats-heatmap-card"
-        class="bg-surface-container-low dark:bg-surface-container relative rounded-[24px] p-5 shadow-xs sm:rounded-[28px] sm:p-6"
+        class="bg-surface-container-low dark:bg-surface-container relative rounded-[24px] p-5 sm:rounded-[28px] sm:p-6"
       >
-        <!-- Header & Mode Switcher -->
         <div
           class="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"
         >
-          <div class="flex items-center gap-3">
-            <div
-              class="flex size-9 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+          <div>
+            <h2
+              class="text-on-surface text-base font-semibold tracking-tight sm:text-lg"
             >
-              <svg
-                class="size-4.5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <rect x="3" y="4" width="18" height="18" rx="3"></rect>
-                <line x1="16" y1="2" x2="16" y2="6"></line>
-                <line x1="8" y1="2" x2="8" y2="6"></line>
-                <line x1="3" y1="10" x2="21" y2="10"></line>
-              </svg>
-            </div>
-            <div>
-              <h2
-                class="text-on-surface text-base font-bold tracking-tight sm:text-lg"
-              >
-                {isZh ? "每日记录热力图" : "Contribution Calendar"}
-              </h2>
-              <p
-                id="heatmap-summary-text"
-                class="text-on-surface-variant text-xs font-medium"
-              >
-                {
-                  defaultMode === "commits"
-                    ? isZh
-                      ? `近一年共 ${stats.commitSummary.yearTotal} 次提交 · ${stats.commitSummary.yearActiveDays} 天活跃`
-                      : `${stats.commitSummary.yearTotal} commits in the last year · ${stats.commitSummary.yearActiveDays} active days`
-                    : isZh
-                      ? `近一年共 ${stats.postSummary.yearTotal} 篇创作记录 · ${stats.postSummary.yearActiveDays} 天活跃`
-                      : `${stats.postSummary.yearTotal} post records in the last year · ${stats.postSummary.yearActiveDays} active days`
-                }
-              </p>
-            </div>
+              {isZh ? "每日记录" : "Contribution Activity"}
+            </h2>
+            <p
+              id="heatmap-summary-text"
+              class="text-on-surface-variant mt-0.5 text-xs"
+            >
+              {
+                defaultMode === "commits"
+                  ? isZh
+                    ? `近一年共 ${stats.commitSummary.yearTotal} 次提交 · ${stats.commitSummary.yearActiveDays} 天活跃`
+                    : `${stats.commitSummary.yearTotal} commits in the last year · ${stats.commitSummary.yearActiveDays} active days`
+                  : isZh
+                    ? `近一年共 ${stats.postSummary.yearTotal} 篇创作记录 · ${stats.postSummary.yearActiveDays} 天活跃`
+                    : `${stats.postSummary.yearTotal} post records in the last year · ${stats.postSummary.yearActiveDays} active days`
+              }
+            </p>
           </div>
 
           {
@@ -411,9 +276,9 @@ const clientPayload = {
                   data-heatmap-mode="commits"
                   aria-selected={defaultMode === "commits" ? "true" : "false"}
                   class:list={[
-                    "heatmap-mode-btn cursor-pointer rounded-full px-3.5 py-1 text-xs font-semibold transition-all duration-200 active:scale-95",
+                    "heatmap-mode-btn cursor-pointer rounded-full px-3.5 py-1 text-xs font-medium transition-all duration-200 active:scale-95",
                     defaultMode === "commits"
-                      ? "bg-primary text-on-primary shadow-xs"
+                      ? "bg-secondary-container text-on-secondary-container font-semibold shadow-xs"
                       : "text-on-surface-variant hover:text-on-surface",
                   ]}
                 >
@@ -425,9 +290,9 @@ const clientPayload = {
                   data-heatmap-mode="posts"
                   aria-selected={defaultMode === "posts" ? "true" : "false"}
                   class:list={[
-                    "heatmap-mode-btn cursor-pointer rounded-full px-3.5 py-1 text-xs font-semibold transition-all duration-200 active:scale-95",
+                    "heatmap-mode-btn cursor-pointer rounded-full px-3.5 py-1 text-xs font-medium transition-all duration-200 active:scale-95",
                     defaultMode === "posts"
-                      ? "bg-primary text-on-primary shadow-xs"
+                      ? "bg-secondary-container text-on-secondary-container font-semibold shadow-xs"
                       : "text-on-surface-variant hover:text-on-surface",
                   ]}
                 >
@@ -441,9 +306,9 @@ const clientPayload = {
         <!-- Heatmap Matrix -->
         <div class="relative mt-5">
           <div class="flex items-start gap-2">
-            <!-- Weekday Labels (Mon / Wed / Fri aligned with rows 1, 3, 5) -->
+            <!-- Weekday Labels -->
             <div
-              class="text-on-surface-variant/75 mt-[18px] grid shrink-0 grid-rows-7 gap-[2px] text-[10px] leading-[10px] font-medium select-none"
+              class="text-on-surface-variant/70 mt-[18px] grid shrink-0 grid-rows-7 gap-[2px] text-[10px] leading-[10px] font-medium select-none"
               aria-hidden="true"
             >
               <span class="h-[10px]"></span>
@@ -464,12 +329,11 @@ const clientPayload = {
             <!-- Scrollable 53-Week Grid -->
             <div
               id="heatmap-scroll"
-              class="source-scroll min-w-0 flex-1 overflow-x-auto pb-1.5"
+              class="source-scroll min-w-0 flex-1 overflow-x-auto pb-1"
             >
               <div class="inline-block min-w-max">
-                <!-- Month Header Row -->
                 <div
-                  class="text-on-surface-variant/80 mb-1.5 grid h-3 grid-cols-[repeat(53,10px)] gap-[2px] text-[10px] leading-3 font-medium select-none"
+                  class="text-on-surface-variant/75 mb-1.5 grid h-3 grid-cols-[repeat(53,10px)] gap-[2px] text-[10px] leading-3 font-medium select-none"
                   aria-hidden="true"
                 >
                   {
@@ -484,7 +348,6 @@ const clientPayload = {
                   }
                 </div>
 
-                <!-- 53x7 Contribution Cells -->
                 <div
                   id="heatmap-grid"
                   class="grid grid-flow-col grid-rows-7 gap-[2px]"
@@ -542,39 +405,29 @@ const clientPayload = {
           <div
             id="heatmap-tooltip"
             role="tooltip"
-            class="bg-on-surface text-surface pointer-events-none fixed z-50 hidden -translate-x-1/2 -translate-y-full rounded-xl px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shadow-md"
+            class="bg-on-surface text-surface pointer-events-none fixed z-50 hidden -translate-x-1/2 -translate-y-full rounded-xl px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shadow-md"
           >
           </div>
         </div>
 
-        <!-- Legend & Active Mode Quick Chips -->
+        <!-- Subtle Legend & Peak Info -->
         <div
-          class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+          class="text-on-surface-variant/75 mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px]"
         >
-          <div
-            class="text-on-surface-variant flex flex-wrap items-center gap-1.5"
-          >
-            <span
-              id="heatmap-peak-pill"
-              class="bg-surface-container-high dark:bg-surface-container-highest/70 rounded-full px-2.5 py-0.5 font-medium"
-            >
-              {
-                primarySummary.maxDayDate
-                  ? isZh
-                    ? `单日最高 ${primarySummary.maxDayCount} 次 (${primarySummary.maxDayDate})`
-                    : `Peak ${primarySummary.maxDayCount} on ${primarySummary.maxDayDate}`
-                  : isZh
-                    ? "暂无峰值记录"
-                    : "No activity yet"
-              }
-            </span>
-            <span class="text-on-surface-variant/70 hidden sm:inline">
-              {isZh ? "· 点击方格查看当日明细" : "· Click a square to inspect"}
-            </span>
-          </div>
+          <span id="heatmap-peak-pill">
+            {
+              primarySummary.maxDayDate
+                ? isZh
+                  ? `单日峰值 ${primarySummary.maxDayCount} 次（${primarySummary.maxDayDate}）`
+                  : `Peak ${primarySummary.maxDayCount} on ${primarySummary.maxDayDate}`
+                : isZh
+                  ? "点击方格查看当日明细"
+                  : "Click a square to inspect"
+            }
+          </span>
 
           <div
-            class="text-on-surface-variant flex items-center gap-1.5 select-none"
+            class="flex items-center gap-1.5 select-none"
             aria-label={isZh ? "活跃度图例" : "Activity intensity legend"}
           >
             <span>{isZh ? "少" : "Less"}</span>
@@ -597,50 +450,44 @@ const clientPayload = {
           </div>
         </div>
 
-        <!-- Selected Day Inspector Panel -->
+        <!-- Inline Selected Day Details (Hairline separated, no nested box) -->
         <div
           id="heatmap-day-inspector"
-          class="bg-surface-container-lowest/90 dark:bg-surface-container-high/50 border-outline-variant/40 mt-4 rounded-2xl border p-4 transition-all"
+          class="border-outline-variant/25 mt-4 border-t pt-4"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <span
-                id="inspector-date"
-                class="text-on-surface text-sm font-bold tracking-tight"
-              >
-                {initialDayDetail.dateKey}
-              </span>
-              <span
-                id="inspector-badges"
-                class="flex flex-wrap items-center gap-1.5"
-              >
-                {
-                  initialDayDetail.commits.length > 0 && (
-                    <span class="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
-                      {initialDayDetail.commits.length}{" "}
-                      {isZh ? "次提交" : "commits"}
-                    </span>
-                  )
-                }
-                {
-                  initialDayDetail.posts.length > 0 && (
-                    <span class="bg-primary-container text-on-primary-container rounded-full px-2.5 py-0.5 text-[11px] font-semibold">
-                      {initialDayDetail.posts.length}{" "}
-                      {isZh ? "篇文章动态" : "articles"}
-                    </span>
-                  )
-                }
-              </span>
-            </div>
+            <span
+              id="inspector-date"
+              class="text-on-surface text-sm font-semibold"
+            >
+              {initialDayDetail.dateKey}
+            </span>
+            <span
+              id="inspector-summary"
+              class="text-on-surface-variant text-xs font-medium"
+            >
+              {
+                [
+                  initialDayDetail.commits.length > 0
+                    ? `${initialDayDetail.commits.length} ${isZh ? "次提交" : "commits"}`
+                    : "",
+                  initialDayDetail.posts.length > 0
+                    ? `${initialDayDetail.posts.length} ${isZh ? "篇文章" : "posts"}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || (isZh ? "无记录" : "No activity")
+              }
+            </span>
           </div>
 
-          <div id="inspector-content" class="mt-3 space-y-2.5">
+          <div id="inspector-content" class="mt-2.5 space-y-2">
             {
               initialDayDetail.posts.length === 0 &&
               initialDayDetail.commits.length === 0 ? (
-                <p class="text-on-surface-variant/75 text-xs">
+                <p class="text-on-surface-variant/70 text-xs">
                   {isZh
-                    ? "当日暂无文章或提交记录。"
+                    ? "当日暂无文章或提交记录，点击其他绿色方格可查看详情。"
                     : "No posts or commits recorded on this day."}
                 </p>
               ) : (
@@ -648,19 +495,12 @@ const clientPayload = {
                   {initialDayDetail.posts.length > 0 && (
                     <ul class="space-y-1.5">
                       {initialDayDetail.posts.map(p => (
-                        <li class="flex items-center justify-between gap-2 text-xs">
+                        <li class="flex items-center justify-between gap-3 text-xs">
                           <a
                             href={p.url}
                             class="text-on-surface hover:text-primary flex min-w-0 items-center gap-2 font-medium transition-colors"
                           >
-                            <span
-                              class:list={[
-                                "shrink-0 rounded-lg px-1.5 py-0.5 text-[10px] font-semibold",
-                                p.kind === "publish"
-                                  ? "bg-secondary-container text-on-secondary-container"
-                                  : "bg-tertiary-container text-on-tertiary-container",
-                              ]}
-                            >
+                            <span class="text-primary shrink-0 text-[11px] font-semibold">
                               {p.kind === "publish"
                                 ? isZh
                                   ? "发布"
@@ -671,7 +511,7 @@ const clientPayload = {
                             </span>
                             <span class="truncate">{p.title}</span>
                           </a>
-                          <span class="text-on-surface-variant/70 shrink-0 font-mono text-[11px]">
+                          <span class="text-on-surface-variant/65 shrink-0 font-mono text-[11px]">
                             {formatChars(p.chars)}
                             {isZh ? "字" : ""}
                           </span>
@@ -681,25 +521,25 @@ const clientPayload = {
                   )}
 
                   {initialDayDetail.commits.length > 0 && (
-                    <ul class="border-outline-variant/30 space-y-1.5 border-t pt-2.5">
-                      {initialDayDetail.commits.slice(0, 6).map(c => (
-                        <li class="flex items-start gap-2 text-xs">
-                          <code class="bg-surface-container-high text-primary shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold">
+                    <ul class="space-y-1">
+                      {initialDayDetail.commits.slice(0, 4).map(c => (
+                        <li class="flex items-baseline gap-2 text-xs">
+                          <code class="text-primary shrink-0 font-mono text-[11px]">
                             {c.hash}
                           </code>
                           <span class="text-on-surface-variant line-clamp-1 flex-1">
                             {c.subject}
                           </span>
-                          <span class="text-on-surface-variant/60 shrink-0 font-mono text-[10px]">
+                          <span class="text-on-surface-variant/55 shrink-0 font-mono text-[11px]">
                             {c.time}
                           </span>
                         </li>
                       ))}
-                      {initialDayDetail.commits.length > 6 && (
-                        <li class="text-on-surface-variant/70 text-[11px]">
+                      {initialDayDetail.commits.length > 4 && (
+                        <li class="text-on-surface-variant/65 text-[11px]">
                           {isZh
-                            ? `另有 ${initialDayDetail.commits.length - 6} 条提交记录`
-                            : `+ ${initialDayDetail.commits.length - 6} more commits`}
+                            ? `另有 ${initialDayDetail.commits.length - 4} 条提交`
+                            : `+ ${initialDayDetail.commits.length - 4} more commits`}
                         </li>
                       )}
                     </ul>
@@ -711,30 +551,32 @@ const clientPayload = {
         </div>
       </section>
 
-      <!-- 3. LeetCode-style Dual Analytics: Topic Breakdown & Activity Rhythm -->
+      <!-- 3. Calm Two-Column Insights: Top Topics & Weekly Rhythm -->
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <!-- Left: Top Topics / Skills Distribution -->
+        <!-- Left: Top 6 Topics -->
         <section
-          class="bg-surface-container-low dark:bg-surface-container rounded-[24px] p-5 sm:p-6"
+          class="bg-surface-container-low dark:bg-surface-container rounded-[24px] p-5 sm:rounded-[28px] sm:p-6"
         >
           <div class="mb-4 flex items-center justify-between gap-2">
-            <h2 class="text-on-surface text-base font-bold tracking-tight">
-              {isZh ? "知识领域分布" : "Topic Distribution"}
+            <h2 class="text-on-surface text-base font-semibold tracking-tight">
+              {isZh ? "常写主题" : "Top Topics"}
             </h2>
-            <span
-              class="bg-surface-container-high text-on-surface-variant rounded-full px-2.5 py-0.5 text-xs font-semibold"
+            <a
+              href={getRelativeLocaleUrl(locale, "tags")}
+              class="text-on-surface-variant hover:text-primary inline-flex items-center gap-1 text-xs font-medium transition-colors"
             >
-              {
-                isZh
-                  ? `Top ${stats.topTags.length}`
-                  : `Top ${stats.topTags.length}`
-              }
-            </span>
+              <span
+                >{
+                  isZh ? `共 ${stats.totalTags} 个` : `${stats.totalTags} all`
+                }</span
+              >
+              <IconArrowRight class="size-3.5 rtl:rotate-180" />
+            </a>
           </div>
 
           <ul class="space-y-3">
             {
-              stats.topTags.map((item, idx) => (
+              topSixTags.map(item => (
                 <li>
                   <a
                     href={getRelativeLocaleUrl(locale, `tags/${item.tag}/`)}
@@ -745,22 +587,14 @@ const clientPayload = {
                         <span class="opacity-50">#</span>
                         {item.tagName}
                       </span>
-                      <span class="text-on-surface-variant font-mono text-[11px] tabular-nums">
-                        {item.count} {isZh ? "篇" : "posts"} ·{" "}
-                        {item.percentOfPosts}%
+                      <span class="text-on-surface-variant/80 font-mono text-[11px] tabular-nums">
+                        {item.count} {isZh ? "篇" : "posts"}
                       </span>
                     </div>
-                    <div class="bg-surface-container-high dark:bg-surface-container-highest h-2 w-full overflow-hidden rounded-full">
+                    <div class="bg-surface-container-high dark:bg-surface-container-highest h-1.5 w-full overflow-hidden rounded-full">
                       <div
-                        class:list={[
-                          "h-full rounded-full transition-all duration-300 group-hover:opacity-85",
-                          idx < 3
-                            ? "bg-primary"
-                            : idx < 6
-                              ? "bg-secondary"
-                              : "bg-tertiary",
-                        ]}
-                        style={`width: ${Math.max(6, item.percentOfPosts)}%`}
+                        class="bg-primary/85 group-hover:bg-primary h-full rounded-full transition-all duration-300"
+                        style={`width: ${Math.max(8, item.percentOfPosts)}%`}
                       />
                     </div>
                   </a>
@@ -770,32 +604,31 @@ const clientPayload = {
           </ul>
         </section>
 
-        <!-- Right: Weekly Rhythm, Daypart Preference & Milestone -->
+        <!-- Right: Weekly Rhythm -->
         <section
-          class="bg-surface-container-low dark:bg-surface-container flex flex-col justify-between gap-5 rounded-[24px] p-5 sm:p-6"
+          class="bg-surface-container-low dark:bg-surface-container flex flex-col justify-between gap-4 rounded-[24px] p-5 sm:rounded-[28px] sm:p-6"
         >
           <div>
             <div class="mb-4 flex items-center justify-between gap-2">
-              <h2 class="text-on-surface text-base font-bold tracking-tight">
-                {isZh ? "每周活跃节律" : "Weekly Rhythm"}
-              </h2>
-              <span
-                class="bg-surface-container-high text-on-surface-variant rounded-full px-2.5 py-0.5 text-xs font-medium"
+              <h2
+                class="text-on-surface text-base font-semibold tracking-tight"
               >
+                {isZh ? "周内节律" : "Weekly Rhythm"}
+              </h2>
+              <span class="text-on-surface-variant text-xs">
                 {
                   stats.hasGitHistory
                     ? isZh
-                      ? "按仓库提交"
+                      ? "按提交分布"
                       : "By commits"
                     : isZh
-                      ? "按文章发布"
+                      ? "按发布分布"
                       : "By posts"
                 }
               </span>
             </div>
 
-            <!-- 7 Vertical M3 Pill Bars -->
-            <div class="grid h-28 grid-cols-7 items-end gap-2 pt-2">
+            <div class="grid h-36 grid-cols-7 items-end gap-2 pt-2">
               {
                 stats.weekdayStats.map((w, idx) => {
                   const val = stats.hasGitHistory ? w.commitCount : w.postCount;
@@ -806,17 +639,17 @@ const clientPayload = {
                   const isPeak = val === maxWeekdayVal && val > 0;
                   return (
                     <div class="flex h-full flex-col items-center justify-end gap-1.5">
-                      <span class="text-on-surface-variant font-mono text-[10px] tabular-nums">
+                      <span class="text-on-surface-variant/80 font-mono text-[10px] tabular-nums">
                         {val}
                       </span>
-                      <div class="bg-surface-container-high dark:bg-surface-container-highest flex h-16 w-full max-w-7 items-end overflow-hidden rounded-full p-0.5">
+                      <div class="bg-surface-container-high dark:bg-surface-container-highest flex h-24 w-full max-w-6 items-end overflow-hidden rounded-full p-0.5">
                         <div
                           class:list={[
                             "w-full rounded-full transition-all duration-300",
                             isPeak
                               ? "bg-primary"
                               : val > 0
-                                ? "bg-secondary-container dark:bg-primary/45"
+                                ? "bg-secondary-container dark:bg-primary/40"
                                 : "bg-transparent",
                           ]}
                           style={`height: ${heightPct}%`}
@@ -824,10 +657,10 @@ const clientPayload = {
                       </div>
                       <span
                         class:list={[
-                          "text-[11px] font-medium",
+                          "text-[11px]",
                           isPeak
-                            ? "text-primary font-bold"
-                            : "text-on-surface-variant",
+                            ? "text-primary font-semibold"
+                            : "text-on-surface-variant font-medium",
                         ]}
                       >
                         {weekdayShortLabels[idx]}
@@ -839,135 +672,81 @@ const clientPayload = {
             </div>
           </div>
 
-          <!-- Daypart Distribution Chips -->
-          <div>
-            <h3
-              class="text-on-surface-variant mb-2.5 text-xs font-semibold tracking-wider uppercase"
-            >
-              {isZh ? "活跃时段偏好" : "Time of Day"}
-            </h3>
-            <div class="grid grid-cols-2 gap-2">
-              {
-                stats.daypartStats.map(dp => {
-                  const count = stats.hasGitHistory
-                    ? dp.commitCount
-                    : dp.postCount;
-                  const pct = Math.round((count / totalDaypartCount) * 100);
-                  return (
-                    <div class="bg-surface-container-high/70 dark:bg-surface-container-highest/50 flex items-center justify-between rounded-xl px-3 py-2 text-xs">
-                      <span class="text-on-surface-variant truncate">
-                        {daypartLabels[dp.key]}
-                      </span>
-                      <span class="text-on-surface ms-1.5 font-mono font-semibold tabular-nums">
-                        {pct}%
-                      </span>
-                    </div>
-                  );
-                })
-              }
-            </div>
-          </div>
-
-          <!-- Longest Article Milestone -->
           {
             stats.longestPost && (
-              <a
-                href={stats.longestPost.url}
-                class="group bg-surface-container-lowest/90 dark:bg-surface-container-high/50 hover:bg-secondary-container/50 border-outline-variant/40 flex items-center justify-between gap-3 rounded-2xl border p-3.5 transition-all"
-              >
-                <div class="min-w-0">
-                  <span class="text-primary block text-[11px] font-semibold">
-                    {isZh ? "篇幅之最" : "Longest Post"} ·{" "}
-                    {formatChars(stats.longestPost.chars)}
-                    {isZh ? "字" : " chars"}
-                  </span>
-                  <div class="text-on-surface group-hover:text-primary mt-0.5 truncate text-xs font-semibold transition-colors">
-                    {stats.longestPost.title}
-                  </div>
-                </div>
-                <IconArrowRight class="text-on-surface-variant group-hover:text-primary size-4 shrink-0 transition-transform group-hover:translate-x-0.5 rtl:rotate-180" />
-              </a>
+              <div class="border-outline-variant/25 flex items-center justify-between gap-2 border-t pt-3 text-xs">
+                <span class="text-on-surface-variant shrink-0">
+                  {isZh ? "篇幅之最" : "Longest"}
+                </span>
+                <a
+                  href={stats.longestPost.url}
+                  class="text-on-surface hover:text-primary truncate font-medium transition-colors"
+                  title={stats.longestPost.title}
+                >
+                  {stats.longestPost.title}
+                </a>
+              </div>
             )
           }
         </section>
       </div>
 
-      <!-- 4. Recent Activity Timeline (GitHub Activity Feed Style) -->
+      <!-- 4. Minimal Recent Activity List -->
       {
-        stats.recentActiveDays.length > 0 && (
+        recentFiveDays.length > 0 && (
           <section class="bg-surface-container-low dark:bg-surface-container rounded-[24px] p-5 sm:rounded-[28px] sm:p-6">
-            <div class="mb-4 flex items-center justify-between gap-2">
-              <h2 class="text-on-surface text-base font-bold tracking-tight">
-                {isZh ? "近期记录动态" : "Recent Activity"}
+            <div class="mb-3 flex items-center justify-between gap-2">
+              <h2 class="text-on-surface text-base font-semibold tracking-tight">
+                {isZh ? "近期记录" : "Recent Activity"}
               </h2>
               <a
                 href={getRelativeLocaleUrl(locale, "archives")}
-                class="text-primary hover:bg-primary/10 inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold transition-colors"
+                class="text-on-surface-variant hover:text-primary inline-flex items-center gap-1 text-xs font-medium transition-colors"
               >
-                <span>{isZh ? "全部归档" : "All Archives"}</span>
+                <span>{isZh ? "查看归档" : "Archives"}</span>
                 <IconArrowRight class="size-3.5 rtl:rotate-180" />
               </a>
             </div>
 
-            <ol class="border-outline-variant/50 relative ms-2 space-y-5 border-s-2 ps-5">
-              {stats.recentActiveDays.map(day => (
-                <li class="relative">
-                  <span class="bg-primary ring-surface-container-low dark:ring-surface-container absolute -start-[27px] top-1 size-3 rounded-full ring-4" />
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-on-surface text-sm font-bold">
-                      {day.dateKey}
-                    </span>
-                    {day.commits.length > 0 && (
-                      <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
-                        {day.commits.length} {isZh ? "次提交" : "commits"}
-                      </span>
-                    )}
-                    {day.posts.length > 0 && (
-                      <span class="bg-secondary-container text-on-secondary-container rounded-full px-2 py-0.5 text-[11px] font-semibold">
-                        {day.posts.length} {isZh ? "篇文章" : "posts"}
-                      </span>
-                    )}
+            <ul class="divide-outline-variant/20 divide-y">
+              {recentFiveDays.map(day => (
+                <li class="flex flex-col gap-1.5 py-3 first:pt-1 last:pb-0 sm:flex-row sm:items-baseline sm:gap-5">
+                  <div class="text-on-surface-variant shrink-0 font-mono text-xs sm:w-24">
+                    {day.dateKey}
                   </div>
-
-                  {day.posts.length > 0 && (
-                    <ul class="mt-2 space-y-1">
-                      {day.posts.map(p => (
-                        <li class="text-xs">
+                  <div class="min-w-0 flex-1 space-y-1">
+                    {day.posts.length > 0 ? (
+                      day.posts.map(p => (
+                        <div class="text-xs sm:text-sm">
                           <a
                             href={p.url}
-                            class="text-on-surface-variant hover:text-primary inline-flex items-center gap-1.5 transition-colors"
+                            class="text-on-surface hover:text-primary line-clamp-1 font-medium transition-colors"
                           >
-                            <span class="text-primary font-semibold">
-                              {p.kind === "publish"
-                                ? isZh
-                                  ? "[发布]"
-                                  : "[New]"
-                                : isZh
-                                  ? "[更新]"
-                                  : "[Updated]"}
-                            </span>
-                            <span class="underline-offset-4 hover:underline">
-                              {p.title}
-                            </span>
+                            {p.title}
                           </a>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {day.posts.length === 0 && day.commits.length > 0 && (
-                    <p class="text-on-surface-variant/80 mt-1.5 line-clamp-1 text-xs">
-                      {day.commits[0].subject}
-                      {day.commits.length > 1
-                        ? isZh
-                          ? ` 等 ${day.commits.length} 条提交`
-                          : ` (+${day.commits.length - 1} more)`
-                        : ""}
+                        </div>
+                      ))
+                    ) : (
+                      <p class="text-on-surface-variant line-clamp-1 text-xs sm:text-sm">
+                        {day.commits[0]?.subject}
+                      </p>
+                    )}
+                    <p class="text-on-surface-variant/70 text-[11px]">
+                      {[
+                        day.commits.length > 0
+                          ? `${day.commits.length} ${isZh ? "次提交" : "commits"}`
+                          : "",
+                        day.posts.length > 0
+                          ? `${day.posts.length} ${isZh ? "篇文章" : "posts"}`
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
                     </p>
-                  )}
+                  </div>
                 </li>
               ))}
-            </ol>
+            </ul>
           </section>
         )
       }
@@ -1106,10 +885,9 @@ const clientPayload = {
     const tooltip = document.getElementById("heatmap-tooltip");
     const scrollContainer = document.getElementById("heatmap-scroll");
     const inspectorDate = document.getElementById("inspector-date");
-    const inspectorBadges = document.getElementById("inspector-badges");
+    const inspectorSummary = document.getElementById("inspector-summary");
     const inspectorContent = document.getElementById("inspector-content");
 
-    // Scroll heatmap to latest weeks on narrow screens
     if (
       scrollContainer &&
       scrollContainer.scrollWidth > scrollContainer.clientWidth
@@ -1144,18 +922,18 @@ const clientPayload = {
       if (peakPill) {
         peakPill.textContent = summary.maxDayDate
           ? isZh
-            ? `单日最高 ${summary.maxDayCount} 次 (${summary.maxDayDate})`
+            ? `单日峰值 ${summary.maxDayCount} 次（${summary.maxDayDate}）`
             : `Peak ${summary.maxDayCount} on ${summary.maxDayDate}`
           : isZh
-            ? "暂无峰值记录"
-            : "No activity yet";
+            ? "点击方格查看当日明细"
+            : "Click a square to inspect";
       }
 
       if (longestEl) longestEl.textContent = String(summary.longestStreak);
       if (currentTextEl) {
         currentTextEl.textContent = isZh
           ? `当前连续 ${summary.currentStreak} 天`
-          : `Current streak: ${summary.currentStreak}d`;
+          : `Current ${summary.currentStreak}d`;
       }
 
       for (const cell of cells) {
@@ -1178,8 +956,9 @@ const clientPayload = {
       for (const btn of modeBtns) {
         const isCurrent = btn.dataset.heatmapMode === activeMode;
         btn.setAttribute("aria-selected", isCurrent ? "true" : "false");
-        btn.classList.toggle("bg-primary", isCurrent);
-        btn.classList.toggle("text-on-primary", isCurrent);
+        btn.classList.toggle("bg-secondary-container", isCurrent);
+        btn.classList.toggle("text-on-secondary-container", isCurrent);
+        btn.classList.toggle("font-semibold", isCurrent);
         btn.classList.toggle("shadow-xs", isCurrent);
         btn.classList.toggle("text-on-surface-variant", !isCurrent);
         btn.classList.toggle("hover:text-on-surface", !isCurrent);
@@ -1203,27 +982,24 @@ const clientPayload = {
 
       if (inspectorDate) inspectorDate.textContent = dateKey;
 
-      if (inspectorBadges) {
-        const badges: string[] = [];
+      if (inspectorSummary) {
+        const parts: string[] = [];
         if (detail.commits.length > 0) {
-          badges.push(
-            `<span class="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">${detail.commits.length} ${isZh ? "次提交" : "commits"}</span>`
-          );
+          parts.push(`${detail.commits.length} ${isZh ? "次提交" : "commits"}`);
         }
         if (detail.posts.length > 0) {
-          badges.push(
-            `<span class="bg-primary-container text-on-primary-container rounded-full px-2.5 py-0.5 text-[11px] font-semibold">${detail.posts.length} ${isZh ? "篇文章动态" : "articles"}</span>`
-          );
+          parts.push(`${detail.posts.length} ${isZh ? "篇文章" : "posts"}`);
         }
-        inspectorBadges.innerHTML = badges.join("");
+        inspectorSummary.textContent =
+          parts.join(" · ") || (isZh ? "无记录" : "No activity");
       }
 
       if (!inspectorContent) return;
 
       if (detail.posts.length === 0 && detail.commits.length === 0) {
-        inspectorContent.innerHTML = `<p class="text-on-surface-variant/75 text-xs">${
+        inspectorContent.innerHTML = `<p class="text-on-surface-variant/70 text-xs">${
           isZh
-            ? "当日暂无文章或提交记录。"
+            ? "当日暂无文章或提交记录，点击其他绿色方格可查看详情。"
             : "No posts or commits recorded on this day."
         }</p>`;
         return;
@@ -1234,11 +1010,7 @@ const clientPayload = {
       if (detail.posts.length > 0) {
         const items = detail.posts
           .map(p => {
-            const badgeClass =
-              p.kind === "publish"
-                ? "bg-secondary-container text-on-secondary-container"
-                : "bg-tertiary-container text-on-tertiary-container";
-            const badgeText =
+            const kindLabel =
               p.kind === "publish"
                 ? isZh
                   ? "发布"
@@ -1246,12 +1018,12 @@ const clientPayload = {
                 : isZh
                   ? "更新"
                   : "Edit";
-            return `<li class="flex items-center justify-between gap-2 text-xs">
+            return `<li class="flex items-center justify-between gap-3 text-xs">
               <a href="${escapeHtml(p.url)}" class="text-on-surface hover:text-primary flex min-w-0 items-center gap-2 font-medium transition-colors">
-                <span class="shrink-0 rounded-lg px-1.5 py-0.5 text-[10px] font-semibold ${badgeClass}">${badgeText}</span>
+                <span class="text-primary shrink-0 text-[11px] font-semibold">${kindLabel}</span>
                 <span class="truncate">${escapeHtml(p.title)}</span>
               </a>
-              <span class="text-on-surface-variant/70 shrink-0 font-mono text-[11px]">${formatCharLabel(p.chars)}</span>
+              <span class="text-on-surface-variant/65 shrink-0 font-mono text-[11px]">${formatCharLabel(p.chars)}</span>
             </li>`;
           })
           .join("");
@@ -1259,31 +1031,25 @@ const clientPayload = {
       }
 
       if (detail.commits.length > 0) {
-        const borderTop =
-          detail.posts.length > 0
-            ? "border-outline-variant/30 border-t pt-2.5"
-            : "";
         const items = detail.commits
-          .slice(0, 6)
+          .slice(0, 4)
           .map(
-            c => `<li class="flex items-start gap-2 text-xs">
-              <code class="bg-surface-container-high text-primary shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold">${escapeHtml(c.hash)}</code>
+            c => `<li class="flex items-baseline gap-2 text-xs">
+              <code class="text-primary shrink-0 font-mono text-[11px]">${escapeHtml(c.hash)}</code>
               <span class="text-on-surface-variant line-clamp-1 flex-1">${escapeHtml(c.subject)}</span>
-              <span class="text-on-surface-variant/60 shrink-0 font-mono text-[10px]">${escapeHtml(c.time)}</span>
+              <span class="text-on-surface-variant/55 shrink-0 font-mono text-[11px]">${escapeHtml(c.time)}</span>
             </li>`
           )
           .join("");
         const more =
-          detail.commits.length > 6
-            ? `<li class="text-on-surface-variant/70 text-[11px]">${
+          detail.commits.length > 4
+            ? `<li class="text-on-surface-variant/65 text-[11px]">${
                 isZh
-                  ? `另有 ${detail.commits.length - 6} 条提交记录`
-                  : `+ ${detail.commits.length - 6} more commits`
+                  ? `另有 ${detail.commits.length - 4} 条提交`
+                  : `+ ${detail.commits.length - 4} more commits`
               }</li>`
             : "";
-        blocks.push(
-          `<ul class="space-y-1.5 ${borderTop}">${items}${more}</ul>`
-        );
+        blocks.push(`<ul class="space-y-1">${items}${more}</ul>`);
       }
 
       inspectorContent.innerHTML = blocks.join("");
