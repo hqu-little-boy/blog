@@ -1,6 +1,7 @@
 ---
 author: hqu-little-boy
 pubDatetime: 2026-11-30T12:42:00Z
+modDatetime: 2026-12-01T16:37:05Z
 title: 编译器全局控制流分析与优化完全指南：从支配树、支配边界、逆后序到自然循环与 LICM
 featured: false
 draft: false
@@ -14,7 +15,7 @@ tags:
   - MLIR
   - C++
   - 教程
-description: 面向初学者的编译器全局控制流分析与循环优化系统教程（基于 Cornell CS6120 P7 与深度答疑整理）。从零讲解 CFG、前驱/后继、支配（Dom）、严格支配、直接支配（idom）、支配树、支配边界（DF）与后支配等核心术语；结合 20 张 Graphviz 与 Mermaid 可视化图表，手把手推导支配集合迭代算法与全集初始化的数学原因、剖析 O(MN²) 复杂度与逆后序（RPO）在可规约 CFG 上加速至单轮收敛的图论本质；深入拆解强连通但非自然循环的多入口反例及四种改造方案、可规约 vs 不可规约 CFG、循环不变代码外提（LICM）与投机优化安全边界，并打通 MLIR Block Argument、DominanceInfo 与 NPU 异步硬件陷阱，文末附完整可运行 C++17 源码与自查题。
+description: 面向初学者的编译器全局控制流分析与循环优化系统教程（基于 Cornell CS6120 P7 与深度答疑整理）。从零讲解 CFG、前驱/后继、支配（Dom）、严格支配、直接支配（idom）、支配树、支配边界（DF）与后支配等核心术语；结合 20 张 Graphviz 与 Mermaid 可视化图表，手把手推导支配集合迭代算法与全集初始化的数学原因、剖析 O(MN²) 复杂度与逆后序（RPO）在可规约 CFG 上加速至单轮收敛的图论本质；深入拆解强连通但非自然循环的多入口反例及四种改造方案、可规约 vs 不可规约 CFG、循环不变代码外提（LICM）与投机优化安全边界，打通 MLIR Block Argument、DominanceInfo 与 NPU 异步硬件陷阱，并在各章节随附独立可编译运行的 C++17 实验源码与自查题。
 ---
 
 > **导读**：在上一篇[《编译器数据流分析完全指南：从可达定义、Worklist 算法到单调性与 C++17 通用求解器实战》](/posts/data-flow-analysis-reaching-definitions-to-worklist-complete-tutorial/)中，我们用“域 + 方向 + 传输函数 + 合并函数”这套框架回答了“变量的值可能从哪里来”。但仅仅知道数据怎么流动还不够——编译器还必须看懂**程序的控制流骨架**：
@@ -30,9 +31,9 @@ description: 面向初学者的编译器全局控制流分析与循环优化系�
 > 3. **逆后序（RPO）加速本质**：为什么遍历顺序改变就能大幅减少外层循环轮数？带环的 CFG 为什么还能单轮有效收敛？为什么说“从 $O(n^2)$ 降到 $O(n)$”需要区分节点访问次数与集合运算成本？
 > 4. **自然循环与可规约 CFG**：深度剖析经典的“强连通但不是自然循环”多入口反例与“单入口但不强连通”反例，给出 4 种改造手法与基于回边的自动提取算法。
 > 5. **循环不变代码外提（LICM）与投机优化**：从 Preheader 构造、不变指令标记到 4 条生死攸关的安全搬移条件。
-> 6. **现代 IR 桥梁与 C++17 工程实战**：打通 LLVM IR / MLIR Block Argument、`mlir::DominanceInfo`、AI NPU 异步硬件调度陷阱，并附带**完整编译实测通过的 C++17 源码**与自查练习。
+> 6. **现代 IR 桥梁**：打通 LLVM IR / MLIR Block Argument、`mlir::DominanceInfo` 与 AI NPU 异步硬件调度陷阱。
 >
-> 全文对**每一个首次出现的专业术语**都给出了通俗解释，并配备 **20 张 Graphviz 与 Mermaid 可视化图表**（均支持缩放、拖拽与查看源码），帮助你从零构建扎实直观的编译器控制流分析体系。
+> 全文对**每一个首次出现的专业术语**都给出了通俗解释，配备 **20 张 Graphviz 与 Mermaid 可视化图表**（均支持缩放、拖拽与查看源码），并在每一章结尾配有**短小精悍、独立可编译运行的 C++17 实验源码与实测输出**，随学随练，告别“一眼几百行大文件”的阅读负担。
 
 ---
 
@@ -70,12 +71,12 @@ description: 面向初学者的编译器全局控制流分析与循环优化系�
 
 ```mermaid
 flowchart TD
-    Root["P7: 全局控制流分析与优化全景"] --> S1["一、基础骨架<br/>CFG / 前驱后继 / 支配与支配树"]
-    Root --> S2["二、支配边界与后支配<br/>DF / 自身边界 / SSA Phi / Post-Dom"]
-    Root --> S3["三、支配算法与 RPO 加速<br/>交集公式 / 全集初始化 / O(MN²) / RPO"]
-    Root --> S4["四、自然循环与可规约 CFG<br/>回边 / 强连通与单入口反例 / 4种改造"]
-    Root --> S5["五、循环优化实战: LICM<br/>Preheader / 不变指令 / 4大安全条件"]
-    Root --> S6["六、现代 IR 与 C++17 工程落地<br/>MLIR BlockArg / NPU 陷阱 / 完整代码"]
+    Root["P7: 全局控制流分析与优化全景"] --> S1["一、基础骨架 + 实战 #1<br/>CFG / Dom / idom / 支配树"]
+    Root --> S2["二、支配边界与后支配 + 实战 #2<br/>DF / 自身边界 / SSA Phi / Post-Dom"]
+    Root --> S3["三、迭代求解与 RPO 加速 + 实战 #3<br/>交集公式 / 全集初始化 / O(MN²) / RPO"]
+    Root --> S4["四、自然循环与可规约 CFG + 实战 #4<br/>回边 / 强连通与单入口反例 / 4种改造"]
+    Root --> S5["五、循环优化实战: LICM + 实战 #5<br/>Preheader / 不变指令 / 4大安全条件"]
+    Root --> S6["六、现代 IR 与 NPU 陷阱<br/>MLIR BlockArg / DominanceInfo / 异步陷阱"]
 
     S1 --> S2 --> S3 --> S4 --> S5 --> S6
 
@@ -339,6 +340,132 @@ digraph CFGvsDomTree {
 - 想判断 `A` 是否支配 `B`？只需看 `A` 是不是 `B` 在支配树中的祖先（含自身）！
 - 节点 `N` 的**整棵子树**，就是 `N` 所支配的全部节点集合（它的“支配领地”）。例如 `B2` 的子树是 `{B2, B3, B4}`，说明想进入 `then` 或 `endif` 都必须先过 `body`；而 `B3` 是叶子节点，只支配它自己。
 
+### 1.4 动手实战 #1：独立可运行的 C++17 支配集合与直接支配计算
+
+学完概念立刻动手验证。下面这段不足 90 行的独立代码专门用来计算上面那张 6 节点 CFG 的 `Dom(b)` 和直接支配者 `idom(b)`（支配树的父节点）：
+
+```cpp
+// 文件名: 1_dominator_tree.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 1_dominator_tree.cpp -o 1_dominator_tree && ./1_dominator_tree
+#include <algorithm>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <string>
+#include <vector>
+
+struct CFG {
+  int numBlocks;
+  int entry = 0;
+  std::vector<std::string> names;
+  std::vector<std::vector<int>> succs, preds;
+
+  CFG(std::vector<std::string> n)
+      : numBlocks(static_cast<int>(n.size())),
+        names(std::move(n)),
+        succs(numBlocks),
+        preds(numBlocks) {}
+
+  void addEdge(int u, int v) {
+    succs[u].push_back(v);
+    preds[v].push_back(u);
+  }
+};
+
+std::vector<std::set<int>> computeDominators(const CFG& cfg) {
+  std::set<int> all;
+  for (int i = 0; i < cfg.numBlocks; ++i) all.insert(i);
+
+  std::vector<std::set<int>> dom(cfg.numBlocks, all);
+  dom[cfg.entry] = {cfg.entry};
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int v = 0; v < cfg.numBlocks; ++v) {
+      if (v == cfg.entry || cfg.preds[v].empty()) continue;
+      std::set<int> inter = dom[cfg.preds[v][0]];
+      for (size_t i = 1; i < cfg.preds[v].size(); ++i) {
+        std::set<int> tmp;
+        std::set_intersection(inter.begin(), inter.end(),
+                              dom[cfg.preds[v][i]].begin(),
+                              dom[cfg.preds[v][i]].end(),
+                              std::inserter(tmp, tmp.begin()));
+        inter = std::move(tmp);
+      }
+      inter.insert(v);
+      if (inter != dom[v]) {
+        dom[v] = std::move(inter);
+        changed = true;
+      }
+    }
+  }
+  return dom;
+}
+
+std::vector<int> computeIdom(const CFG& cfg,
+                             const std::vector<std::set<int>>& dom) {
+  std::vector<int> idom(cfg.numBlocks, -1);
+  for (int b = 0; b < cfg.numBlocks; ++b) {
+    if (b == cfg.entry) continue;
+    for (int cand : dom[b]) {
+      if (cand == b) continue;
+      bool hasMid = false;
+      for (int other : dom[b]) {
+        if (other != b && other != cand && dom[other].count(cand)) {
+          hasMid = true;
+          break;
+        }
+      }
+      if (!hasMid) {
+        idom[b] = cand;
+        break;
+      }
+    }
+  }
+  return idom;
+}
+
+int main() {
+  // B0(entry)->B1(loop)->B2(body)->{B3(then),B4(endif)}->B1, B1->B5(exit)
+  CFG cfg({"entry", "loop", "body", "then", "endif", "exit"});
+  cfg.addEdge(0, 1);
+  cfg.addEdge(1, 2);
+  cfg.addEdge(1, 5);
+  cfg.addEdge(2, 3);
+  cfg.addEdge(2, 4);
+  cfg.addEdge(3, 4);
+  cfg.addEdge(4, 1);
+
+  auto dom = computeDominators(cfg);
+  auto idom = computeIdom(cfg, dom);
+
+  for (int b = 0; b < cfg.numBlocks; ++b) {
+    std::cout << cfg.names[b] << ": Dom={";
+    bool first = true;
+    for (int d : dom[b]) {
+      if (!first) std::cout << ", ";
+      std::cout << cfg.names[d];
+      first = false;
+    }
+    std::cout << "}, idom=" << (idom[b] == -1 ? "None" : cfg.names[idom[b]])
+              << "\n";
+  }
+  return 0;
+}
+```
+
+实测输出：
+
+```text
+entry: Dom={entry}, idom=None
+loop: Dom={entry, loop}, idom=entry
+body: Dom={entry, loop, body}, idom=loop
+then: Dom={entry, loop, body, then}, idom=body
+endif: Dom={entry, loop, body, endif}, idom=body
+exit: Dom={entry, loop, exit}, idom=loop
+```
+
 ---
 
 ## 二、支配边界（DF）与后支配（Post-Domination）
@@ -527,6 +654,188 @@ digraph DomVsPostDom {
 >
 > 1. 在单出口（或构造虚拟统一 `VirtualExit`）的 CFG 中，把所有边反向并把 `Exit` 当作入口跑一次普通支配分析，就能算出后支配树；
 > 2. 如果函数里存在**死循环（无限循环）**、**`abort()` / 异常抛出（unwind）** 等永远走不到正常 `Exit` 的路径，那么“$A$ 后支配 $B$”只能说明“沿着通往正常出口的路径必经 $A$”，**不能保证实际运行时 $A$ 一定会被执行到**！
+
+### 2.4 动手实战 #2：独立可运行的 C++17 支配边界与后支配计算
+
+下面这段独立源码一次验证两个核心计算：使用 Cytron 沿 `idom` 链向上步进的算法计算**支配边界 `DF`**（亲眼看到 `loop` 出现在 `DF(loop)` 自己里面！），并通过**反转 CFG 边**以 `Exit` 为入口计算 `allocate / computeA / computeB / release` 的**后支配集合**：
+
+```cpp
+// 文件名: 2_df_and_postdom.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 2_df_and_postdom.cpp -o 2_df_and_postdom && ./2_df_and_postdom
+#include <algorithm>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <string>
+#include <vector>
+
+struct CFG {
+  int numBlocks;
+  int entry;
+  std::vector<std::string> names;
+  std::vector<std::vector<int>> succs, preds;
+
+  CFG(std::vector<std::string> n, int e = 0)
+      : numBlocks(static_cast<int>(n.size())),
+        entry(e),
+        names(std::move(n)),
+        succs(numBlocks),
+        preds(numBlocks) {}
+
+  void addEdge(int u, int v) {
+    succs[u].push_back(v);
+    preds[v].push_back(u);
+  }
+};
+
+std::vector<std::set<int>> computeDominators(const CFG& cfg) {
+  std::set<int> all;
+  for (int i = 0; i < cfg.numBlocks; ++i) all.insert(i);
+  std::vector<std::set<int>> dom(cfg.numBlocks, all);
+  dom[cfg.entry] = {cfg.entry};
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int v = 0; v < cfg.numBlocks; ++v) {
+      if (v == cfg.entry || cfg.preds[v].empty()) continue;
+      std::set<int> inter = dom[cfg.preds[v][0]];
+      for (size_t i = 1; i < cfg.preds[v].size(); ++i) {
+        std::set<int> tmp;
+        std::set_intersection(inter.begin(), inter.end(),
+                              dom[cfg.preds[v][i]].begin(),
+                              dom[cfg.preds[v][i]].end(),
+                              std::inserter(tmp, tmp.begin()));
+        inter = std::move(tmp);
+      }
+      inter.insert(v);
+      if (inter != dom[v]) {
+        dom[v] = std::move(inter);
+        changed = true;
+      }
+    }
+  }
+  return dom;
+}
+
+std::vector<int> computeIdom(const CFG& cfg,
+                             const std::vector<std::set<int>>& dom) {
+  std::vector<int> idom(cfg.numBlocks, -1);
+  for (int b = 0; b < cfg.numBlocks; ++b) {
+    if (b == cfg.entry) continue;
+    for (int cand : dom[b]) {
+      if (cand == b) continue;
+      bool hasMid = false;
+      for (int other : dom[b]) {
+        if (other != b && other != cand && dom[other].count(cand)) {
+          hasMid = true;
+          break;
+        }
+      }
+      if (!hasMid) {
+        idom[b] = cand;
+        break;
+      }
+    }
+  }
+  return idom;
+}
+
+// Cytron 算法计算支配边界：对每个汇合点 b，从各前驱沿着 idom 链向上走至 idom[b]
+std::vector<std::set<int>> computeDominanceFrontier(
+    const CFG& cfg, const std::vector<int>& idom) {
+  std::vector<std::set<int>> df(cfg.numBlocks);
+  for (int b = 0; b < cfg.numBlocks; ++b) {
+    if (cfg.preds[b].size() < 2) continue;
+    for (int p : cfg.preds[b]) {
+      int runner = p;
+      while (runner != -1 && runner != idom[b]) {
+        df[runner].insert(b);
+        runner = idom[runner];
+      }
+    }
+  }
+  return df;
+}
+
+// 反转所有控制流边，以 exit 为入口计算后支配集合
+std::vector<std::set<int>> computePostDominators(const CFG& cfg, int exitIdx) {
+  CFG rev(cfg.names, exitIdx);
+  for (int u = 0; u < cfg.numBlocks; ++u) {
+    for (int v : cfg.succs[u]) rev.addEdge(v, u);
+  }
+  return computeDominators(rev);
+}
+
+int main() {
+  // 1. 测试支配边界 (6 节点循环+分支 CFG，注意 loop 出现在 DF(loop) 自己中)
+  CFG cfg1({"entry", "loop", "body", "then", "endif", "exit"}, 0);
+  cfg1.addEdge(0, 1);
+  cfg1.addEdge(1, 2);
+  cfg1.addEdge(1, 5);
+  cfg1.addEdge(2, 3);
+  cfg1.addEdge(2, 4);
+  cfg1.addEdge(3, 4);
+  cfg1.addEdge(4, 1);
+
+  auto dom1 = computeDominators(cfg1);
+  auto idom1 = computeIdom(cfg1, dom1);
+  auto df1 = computeDominanceFrontier(cfg1, idom1);
+
+  std::cout << "=== Dominance Frontier ===\n";
+  for (int b = 0; b < cfg1.numBlocks; ++b) {
+    std::cout << "DF(" << cfg1.names[b] << ") = {";
+    bool first = true;
+    for (int x : df1[b]) {
+      if (!first) std::cout << ", ";
+      std::cout << cfg1.names[x];
+      first = false;
+    }
+    std::cout << "}\n";
+  }
+
+  // 2. 测试后支配 (allocate -> {computeA, computeB} -> release -> Exit)
+  CFG cfg2({"allocate", "computeA", "computeB", "release", "Exit"}, 0);
+  cfg2.addEdge(0, 1);
+  cfg2.addEdge(0, 2);
+  cfg2.addEdge(1, 3);
+  cfg2.addEdge(2, 3);
+  cfg2.addEdge(3, 4);
+
+  auto pdom = computePostDominators(cfg2, 4);
+  std::cout << "\n=== Post-Dominators ===\n";
+  for (int b = 0; b < cfg2.numBlocks; ++b) {
+    std::cout << "PostDom(" << cfg2.names[b] << ") = {";
+    bool first = true;
+    for (int x : pdom[b]) {
+      if (!first) std::cout << ", ";
+      std::cout << cfg2.names[x];
+      first = false;
+    }
+    std::cout << "}\n";
+  }
+  return 0;
+}
+```
+
+实测输出：
+
+```text
+=== Dominance Frontier ===
+DF(entry) = {}
+DF(loop) = {loop}
+DF(body) = {loop}
+DF(then) = {endif}
+DF(endif) = {loop}
+DF(exit) = {}
+
+=== Post-Dominators ===
+PostDom(allocate) = {allocate, release, Exit}
+PostDom(computeA) = {computeA, release, Exit}
+PostDom(computeB) = {computeB, release, Exit}
+PostDom(release) = {release, Exit}
+PostDom(Exit) = {Exit}
+```
 
 ---
 
@@ -786,6 +1095,128 @@ RPO 是 `A -> X -> B -> C`。第一轮算 `B` 时，`C` 还是全集 $U$，于�
 
 顺便一提，RPO 还是几乎所有前向数据流分析（可达定义、可用表达式、常量传播）的通用最佳实践；而对于后向分析（如活跃变量分析），则应该使用**后序（Postorder）**或反向 CFG 的 RPO。
 
+### 3.5 动手实战 #3：独立可运行的 C++17 逆序遍历 vs RPO 迭代轮数对比
+
+口说无凭，跑一段独立的 C++17 程序，直接在钻石图和可规约循环上统计**逆序遍历**与 **RPO** 各自需要几轮外层 `while` 循环：
+
+```cpp
+// 文件名: 3_rpo_speedup.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 3_rpo_speedup.cpp -o 3_rpo_speedup && ./3_rpo_speedup
+#include <algorithm>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <string>
+#include <vector>
+
+struct CFG {
+  int numBlocks;
+  int entry = 0;
+  std::vector<std::string> names;
+  std::vector<std::vector<int>> succs, preds;
+
+  CFG(std::vector<std::string> n)
+      : numBlocks(static_cast<int>(n.size())),
+        names(std::move(n)),
+        succs(numBlocks),
+        preds(numBlocks) {}
+
+  void addEdge(int u, int v) {
+    succs[u].push_back(v);
+    preds[v].push_back(u);
+  }
+};
+
+std::vector<int> computeRPO(const CFG& cfg) {
+  std::vector<bool> vis(cfg.numBlocks, false);
+  std::vector<int> postorder;
+  auto dfs = [&](auto& self, int u) -> void {
+    vis[u] = true;
+    for (int v : cfg.succs[u]) {
+      if (!vis[v]) self(self, v);
+    }
+    postorder.push_back(u);
+  };
+  dfs(dfs, cfg.entry);
+  return std::vector<int>(postorder.rbegin(), postorder.rend());
+}
+
+int countDomRounds(const CFG& cfg, const std::vector<int>& order) {
+  std::set<int> all;
+  for (int i = 0; i < cfg.numBlocks; ++i) all.insert(i);
+  std::vector<std::set<int>> dom(cfg.numBlocks, all);
+  dom[cfg.entry] = {cfg.entry};
+
+  int rounds = 0;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    ++rounds;
+    for (int v : order) {
+      if (v == cfg.entry || cfg.preds[v].empty()) continue;
+      std::set<int> inter = dom[cfg.preds[v][0]];
+      for (size_t i = 1; i < cfg.preds[v].size(); ++i) {
+        std::set<int> tmp;
+        std::set_intersection(inter.begin(), inter.end(),
+                              dom[cfg.preds[v][i]].begin(),
+                              dom[cfg.preds[v][i]].end(),
+                              std::inserter(tmp, tmp.begin()));
+        inter = std::move(tmp);
+      }
+      inter.insert(v);
+      if (inter != dom[v]) {
+        dom[v] = std::move(inter);
+        changed = true;
+      }
+    }
+  }
+  return rounds;
+}
+
+int main() {
+  // 1. 钻石图: A -> B, C; B -> D; C -> D; D -> E
+  CFG diamond({"A", "B", "C", "D", "E"});
+  diamond.addEdge(0, 1);
+  diamond.addEdge(0, 2);
+  diamond.addEdge(1, 3);
+  diamond.addEdge(2, 3);
+  diamond.addEdge(3, 4);
+
+  auto rpo1 = computeRPO(diamond);
+  std::cout << "Diamond RPO: ";
+  for (int x : rpo1) std::cout << diamond.names[x] << " ";
+  std::cout << "\nReverse order rounds: " << countDomRounds(diamond, {4, 3, 2, 1})
+            << ", RPO rounds: " << countDomRounds(diamond, rpo1)
+            << " (1 effective + 1 confirm)\n";
+
+  // 2. 可规约自然循环: A -> H -> B -> L -> H, H -> E
+  CFG loop({"A", "H", "B", "L", "E"});
+  loop.addEdge(0, 1);
+  loop.addEdge(1, 2);
+  loop.addEdge(2, 3);
+  loop.addEdge(3, 1);
+  loop.addEdge(1, 4);
+
+  auto rpo2 = computeRPO(loop);
+  std::cout << "\nLoop RPO: ";
+  for (int x : rpo2) std::cout << loop.names[x] << " ";
+  std::cout << "\nReverse order rounds: " << countDomRounds(loop, {4, 3, 2, 1})
+            << ", RPO rounds: " << countDomRounds(loop, rpo2)
+            << " (1 effective + 1 confirm)\n";
+  return 0;
+}
+```
+
+实测输出：
+
+```text
+Diamond RPO: A C B D E
+Reverse order rounds: 4, RPO rounds: 2 (1 effective + 1 confirm)
+
+Loop RPO: A H E B L
+Reverse order rounds: 4, RPO rounds: 2 (1 effective + 1 confirm)
+```
+
 ---
 
 ## 四、循环分析：回边、自然循环与可规约 CFG
@@ -949,6 +1380,171 @@ L2:
     if (cond2) goto L1;
 ```
 
+### 4.5 动手实战 #4：独立可运行的 C++17 回边检测、自然循环提取与可规约判定
+
+下面这段独立代码同时检验第 1.3 节的 6 节点可规约循环与第 4.2 节的 7 节点多入口反例，自动判断 `Reducible CFG?` 并从回边反搜出自然循环：
+
+```cpp
+// 文件名: 4_natural_loop_and_reducible.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 4_natural_loop_and_reducible.cpp -o 4_natural_loop_and_reducible && ./4_natural_loop_and_reducible
+#include <algorithm>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <stack>
+#include <string>
+#include <vector>
+
+struct CFG {
+  int numBlocks;
+  int entry = 0;
+  std::vector<std::string> names;
+  std::vector<std::vector<int>> succs, preds;
+
+  CFG(std::vector<std::string> n)
+      : numBlocks(static_cast<int>(n.size())),
+        names(std::move(n)),
+        succs(numBlocks),
+        preds(numBlocks) {}
+
+  void addEdge(int u, int v) {
+    succs[u].push_back(v);
+    preds[v].push_back(u);
+  }
+};
+
+std::vector<std::set<int>> computeDominators(const CFG& cfg) {
+  std::set<int> all;
+  for (int i = 0; i < cfg.numBlocks; ++i) all.insert(i);
+  std::vector<std::set<int>> dom(cfg.numBlocks, all);
+  dom[cfg.entry] = {cfg.entry};
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int v = 0; v < cfg.numBlocks; ++v) {
+      if (v == cfg.entry || cfg.preds[v].empty()) continue;
+      std::set<int> inter = dom[cfg.preds[v][0]];
+      for (size_t i = 1; i < cfg.preds[v].size(); ++i) {
+        std::set<int> tmp;
+        std::set_intersection(inter.begin(), inter.end(),
+                              dom[cfg.preds[v][i]].begin(),
+                              dom[cfg.preds[v][i]].end(),
+                              std::inserter(tmp, tmp.begin()));
+        inter = std::move(tmp);
+      }
+      inter.insert(v);
+      if (inter != dom[v]) {
+        dom[v] = std::move(inter);
+        changed = true;
+      }
+    }
+  }
+  return dom;
+}
+
+bool isReducible(const CFG& cfg, const std::vector<std::set<int>>& dom) {
+  std::vector<int> tin(cfg.numBlocks, -1), tout(cfg.numBlocks, -1);
+  int timer = 0;
+  auto dfs = [&](auto& self, int u) -> void {
+    tin[u] = timer++;
+    for (int v : cfg.succs[u]) {
+      if (tin[v] == -1) self(self, v);
+    }
+    tout[u] = timer++;
+  };
+  dfs(dfs, cfg.entry);
+
+  for (int u = 0; u < cfg.numBlocks; ++u) {
+    if (tin[u] == -1) continue;
+    for (int v : cfg.succs[u]) {
+      // 若 v 是 u 在 DFS 树中的祖先，则是 DFS 回边；可规约要求 v 必须支配 u
+      bool isDfsBackEdge = tin[v] <= tin[u] && tout[u] <= tout[v];
+      if (isDfsBackEdge && !dom[u].count(v)) return false;
+    }
+  }
+  return true;
+}
+
+std::set<int> extractNaturalLoop(const CFG& cfg, int tail, int header) {
+  std::set<int> loop{header};
+  std::stack<int> worklist;
+  if (tail != header) {
+    loop.insert(tail);
+    worklist.push(tail);
+  }
+  while (!worklist.empty()) {
+    int cur = worklist.top();
+    worklist.pop();
+    for (int p : cfg.preds[cur]) {
+      if (!loop.count(p)) {
+        loop.insert(p);
+        worklist.push(p);
+      }
+    }
+  }
+  return loop;
+}
+
+void analyzeLoops(const std::string& title, const CFG& cfg) {
+  auto dom = computeDominators(cfg);
+  std::cout << "=== " << title << " ===\n";
+  std::cout << "Reducible CFG? " << (isReducible(cfg, dom) ? "Yes" : "No")
+            << "\n";
+  for (int u = 0; u < cfg.numBlocks; ++u) {
+    for (int h : cfg.succs[u]) {
+      if (dom[u].count(h)) {
+        auto loop = extractNaturalLoop(cfg, u, h);
+        std::cout << "Back Edge " << cfg.names[u] << " -> " << cfg.names[h]
+                  << " => Natural Loop = {";
+        bool first = true;
+        for (int b : loop) {
+          if (!first) std::cout << ", ";
+          std::cout << cfg.names[b];
+          first = false;
+        }
+        std::cout << "}\n";
+      }
+    }
+  }
+}
+
+int main() {
+  CFG reducible({"entry", "loop", "body", "then", "endif", "exit"});
+  reducible.addEdge(0, 1);
+  reducible.addEdge(1, 2);
+  reducible.addEdge(1, 5);
+  reducible.addEdge(2, 3);
+  reducible.addEdge(2, 4);
+  reducible.addEdge(3, 4);
+  reducible.addEdge(4, 1);
+  analyzeLoops("Reducible 6-Block Loop CFG", reducible);
+
+  // 第 4.2 节多入口非自然循环反例
+  CFG irreducible({"Entry", "A", "B", "C", "D", "E", "Exit"});
+  irreducible.addEdge(0, 1);
+  irreducible.addEdge(1, 2);
+  irreducible.addEdge(1, 3);
+  irreducible.addEdge(2, 4);
+  irreducible.addEdge(3, 4);
+  irreducible.addEdge(4, 5);
+  irreducible.addEdge(5, 2);
+  irreducible.addEdge(5, 6);
+  analyzeLoops("Irreducible Multi-Entry CFG", irreducible);
+  return 0;
+}
+```
+
+实测输出：
+
+```text
+=== Reducible 6-Block Loop CFG ===
+Reducible CFG? Yes
+Back Edge endif -> loop => Natural Loop = {loop, body, then, endif}
+=== Irreducible Multi-Entry CFG ===
+Reducible CFG? No
+```
+
 ---
 
 ## 五、全局优化实战：循环不变代码外提（LICM）
@@ -1045,6 +1641,193 @@ digraph LICMSafety {
 | :---------------- | :-------------------------------------------------------- | :---------------------------------------------------------------------- | :---------------------------------------------------- |
 | **安全算术/逻辑** | `add`, `sub`, `mul`, `and`, `or`, `cmp`                   | 无硬件异常风险（注：有符号整数溢出在 C/C++ UB 语义下需注意 `nsw` 标志） | **通常安全**（结合 dead 或支配出口）                  |
 | **高危异常操作**  | `div`, `mod`（可能除零）、`load`（可能空指针/越界段错误） | **有！**（比如 `if (n > 0)` 保护了 `a / n`，外提会直接除零崩溃！）      | **严禁投机外提！**（除非证明必然执行且永不越界/除零） |
+
+### 5.4 动手实战 #5：独立可运行的 C++17 简化版 LICM 与投机异常拦截
+
+下面这段独立程序模拟了一个带 `preheader -> header -> body -> header`（`header -> exit`）的循环：验证安全的 `t_safe = mul(a, b)` 会被精准外提至 `preheader`，而高危的 `t_risky = div(a, zero)` 与不支配退出块的 `res` 均被安全拦截：
+
+```cpp
+// 文件名: 5_licm_demo.cpp
+// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra 5_licm_demo.cpp -o 5_licm_demo && ./5_licm_demo
+#include <algorithm>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Instruction {
+  int id;
+  std::string op;  // "const", "add", "sub", "mul", "div", "mod", "load"
+  std::vector<std::string> args;
+  std::string dest;
+  int block;
+};
+
+struct LICMProgram {
+  int numBlocks = 4;  // 0:preheader, 1:header, 2:body, 3:exit
+  std::vector<std::string> names{"preheader", "header", "body", "exit"};
+  std::vector<std::vector<int>> succs{{1}, {2, 3}, {1}, {}};
+  std::vector<std::vector<int>> preds{{}, {0, 2}, {1}, {1}};
+  std::set<int> loopBlocks{1, 2};
+  int preheader = 0;
+
+  std::vector<Instruction> insts;
+  std::vector<std::vector<int>> blockInsts = std::vector<std::vector<int>>(4);
+  std::vector<std::set<int>> dom;
+
+  LICMProgram() {
+    std::set<int> all{0, 1, 2, 3};
+    dom.assign(4, all);
+    dom[0] = {0};
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (int v = 1; v < numBlocks; ++v) {
+        std::set<int> inter = dom[preds[v][0]];
+        for (size_t i = 1; i < preds[v].size(); ++i) {
+          std::set<int> tmp;
+          std::set_intersection(inter.begin(), inter.end(),
+                                dom[preds[v][i]].begin(),
+                                dom[preds[v][i]].end(),
+                                std::inserter(tmp, tmp.begin()));
+          inter = std::move(tmp);
+        }
+        inter.insert(v);
+        if (inter != dom[v]) {
+          dom[v] = std::move(inter);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  void addInst(std::string op, std::vector<std::string> args, std::string dest,
+               int block) {
+    int id = static_cast<int>(insts.size());
+    insts.push_back({id, std::move(op), std::move(args), std::move(dest), block});
+    blockInsts[block].push_back(id);
+  }
+
+  bool isPure(const std::string& op) const {
+    return op == "const" || op == "add" || op == "sub" || op == "mul";
+  }
+
+  bool mayThrow(const std::string& op) const {
+    return op == "div" || op == "mod" || op == "load";
+  }
+
+  bool isInvariant(int id, const std::set<int>& inv) const {
+    const auto& inst = insts[id];
+    if (!loopBlocks.count(inst.block)) return false;
+    if (!isPure(inst.op) && !mayThrow(inst.op)) return false;
+    for (const auto& arg : inst.args) {
+      bool ok = false;
+      for (const auto& def : insts) {
+        if (def.dest == arg) {
+          if (!loopBlocks.count(def.block) || inv.count(def.id)) {
+            ok = true;
+          } else {
+            return false;
+          }
+        }
+      }
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  bool isSafeToHoist(int id) const {
+    const auto& inst = insts[id];
+    if (mayThrow(inst.op)) return false;  // 禁止投机异常 (如 div / load)
+
+    for (const auto& other : insts) {
+      if (other.id != id && other.dest == inst.dest &&
+          loopBlocks.count(other.block)) {
+        return false;  // 循环内有同名多定义
+      }
+    }
+    for (const auto& user : insts) {
+      if (!loopBlocks.count(user.block)) continue;
+      for (const auto& arg : user.args) {
+        if (arg == inst.dest && !dom[user.block].count(inst.block)) {
+          return false;  // 未支配所有使用
+        }
+      }
+    }
+    for (int b : loopBlocks) {
+      for (int s : succs[b]) {
+        if (!loopBlocks.count(s) && !dom[b].count(inst.block)) {
+          return false;  // 未支配循环出口 (保守检查)
+        }
+      }
+    }
+    return true;
+  }
+
+  void runLICM() {
+    std::set<int> inv;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto& inst : insts) {
+        if (!inv.count(inst.id) && isInvariant(inst.id, inv)) {
+          inv.insert(inst.id);
+          changed = true;
+        }
+      }
+    }
+    for (int id : inv) {
+      if (isSafeToHoist(id)) {
+        auto& vec = blockInsts[insts[id].block];
+        vec.erase(std::remove(vec.begin(), vec.end(), id), vec.end());
+        insts[id].block = preheader;
+        blockInsts[preheader].push_back(id);
+      }
+    }
+  }
+};
+
+int main() {
+  LICMProgram prog;
+  prog.addInst("const", {}, "a", 0);
+  prog.addInst("const", {}, "b", 0);
+  prog.addInst("const", {}, "zero", 0);
+  prog.addInst("mul", {"a", "b"}, "t_safe", 1);      // header: 安全外提
+  prog.addInst("div", {"a", "zero"}, "t_risky", 2);  // body: 可能除零, 禁止外提
+  prog.addInst("add", {"t_safe", "a"}, "res", 2);    // body: 未支配退出块, 保守保留
+
+  prog.runLICM();
+  for (int b = 0; b < prog.numBlocks; ++b) {
+    std::cout << "Block " << prog.names[b] << ":\n";
+    for (int id : prog.blockInsts[b]) {
+      const auto& inst = prog.insts[id];
+      std::cout << "  " << inst.dest << " = " << inst.op << "(";
+      for (size_t i = 0; i < inst.args.size(); ++i) {
+        if (i) std::cout << ", ";
+        std::cout << inst.args[i];
+      }
+      std::cout << ")\n";
+    }
+  }
+  return 0;
+}
+```
+
+实测输出：
+
+```text
+Block preheader:
+  a = const()
+  b = const()
+  zero = const()
+  t_safe = mul(a, b)
+Block header:
+Block body:
+  t_risky = div(a, zero)
+  res = add(t_safe, a)
+Block exit:
+```
 
 ---
 
@@ -1144,536 +1927,7 @@ flowchart TD
 
 ---
 
-## 七、完整 C++17 工程实战：支配树、支配边界、自然循环与 LICM 一站式实现
-
-光说不练假把式。下面给出一个**单文件、零外部依赖、完整可编译运行**的 C++17 实现，一次覆盖本文全部核心算法，并直接验证了 4 组关键实验：
-
-1. **Demo 1A / 1B**：对比逆序遍历 vs RPO 在钻石图和可规约循环上的迭代轮数差异；
-2. **Demo 2**：6 节点循环+分支 CFG 的 `Dom`、`idom`、支配边界 `DF`（亲眼看到循环头 `loop` 出现在 `DF(loop)` 自己里面！）与自然循环提取；
-3. **Demo 3**：7 节点多入口不可规约 CFG 判定（验证 `Reducible? No` 与 `B` 不支配 `E`）；
-4. **Demo 4**：端到端 **LICM**（验证安全的 `t_safe = mul(a, b)` 成功外提至 `preheader`，而高危的 `t_risky = div(a, zero)` 与不支配退出块的 `res` 均被安全拦截）。
-
-```cpp
-// 文件名: cfg_analysis_demo.cpp
-// 编译运行: g++ -std=c++17 -O2 -Wall -Wextra cfg_analysis_demo.cpp -o cfg_analysis_demo && ./cfg_analysis_demo
-#include <algorithm>
-#include <iostream>
-#include <iterator>
-#include <set>
-#include <stack>
-#include <string>
-#include <vector>
-
-struct CFG {
-  int numBlocks;
-  int entry;
-  std::vector<std::string> names;
-  std::vector<std::vector<int>> succs;
-  std::vector<std::vector<int>> preds;
-
-  CFG(std::vector<std::string> blockNames, int entryIdx = 0)
-      : numBlocks(static_cast<int>(blockNames.size())),
-        entry(entryIdx),
-        names(std::move(blockNames)),
-        succs(numBlocks),
-        preds(numBlocks) {}
-
-  void addEdge(int u, int v) {
-    succs[u].push_back(v);
-    preds[v].push_back(u);
-  }
-};
-
-// 1. 计算逆后序 (Reverse Postorder, RPO) 与 DFS 树时间区间 (用于判定 DFS 祖先关系)
-struct DFSInfo {
-  std::vector<int> rpo;
-  std::vector<int> tin, tout;
-  std::vector<bool> reachable;
-};
-
-DFSInfo computeDFSAndRPO(const CFG& cfg) {
-  DFSInfo info;
-  info.tin.assign(cfg.numBlocks, -1);
-  info.tout.assign(cfg.numBlocks, -1);
-  info.reachable.assign(cfg.numBlocks, false);
-
-  std::vector<int> postorder;
-  int timer = 0;
-
-  auto dfs = [&](auto& self, int u) -> void {
-    info.reachable[u] = true;
-    info.tin[u] = timer++;
-    for (int v : cfg.succs[u]) {
-      if (!info.reachable[v]) {
-        self(self, v);
-      }
-    }
-    info.tout[u] = timer++;
-    postorder.push_back(u);
-  };
-
-  dfs(dfs, cfg.entry);
-  info.rpo.assign(postorder.rbegin(), postorder.rend());
-  return info;
-}
-
-// 2. 迭代数据流求解支配者集合（支持指定遍历顺序，统计外层迭代轮数）
-struct DomResult {
-  std::vector<std::set<int>> dom;
-  int rounds = 0;
-};
-
-DomResult computeDominators(const CFG& cfg, const std::vector<int>& order,
-                            const std::vector<bool>& reachable) {
-  std::set<int> universe;
-  for (int i = 0; i < cfg.numBlocks; ++i) {
-    if (reachable[i]) universe.insert(i);
-  }
-
-  DomResult res;
-  res.dom.resize(cfg.numBlocks);
-  for (int i = 0; i < cfg.numBlocks; ++i) {
-    if (!reachable[i]) continue;
-    res.dom[i] = (i == cfg.entry) ? std::set<int>{cfg.entry} : universe;
-  }
-
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    ++res.rounds;
-    for (int v : order) {
-      if (v == cfg.entry || !reachable[v]) continue;
-
-      std::set<int> inter;
-      bool first = true;
-      for (int p : cfg.preds[v]) {
-        if (!reachable[p]) continue;
-        if (first) {
-          inter = res.dom[p];
-          first = false;
-        } else {
-          std::set<int> tmp;
-          std::set_intersection(inter.begin(), inter.end(),
-                                res.dom[p].begin(), res.dom[p].end(),
-                                std::inserter(tmp, tmp.begin()));
-          inter = std::move(tmp);
-        }
-      }
-      inter.insert(v);
-      if (inter != res.dom[v]) {
-        res.dom[v] = std::move(inter);
-        changed = true;
-      }
-    }
-  }
-  return res;
-}
-
-// 3. 计算直接支配者 (idom)
-std::vector<int> computeIdom(const CFG& cfg,
-                             const std::vector<std::set<int>>& dom,
-                             const std::vector<bool>& reachable) {
-  std::vector<int> idom(cfg.numBlocks, -1);
-  for (int b = 0; b < cfg.numBlocks; ++b) {
-    if (b == cfg.entry || !reachable[b]) continue;
-    for (int cand : dom[b]) {
-      if (cand == b) continue;
-      bool hasIntermediate = false;
-      for (int other : dom[b]) {
-        if (other == b || other == cand) continue;
-        // 若 cand 严格支配 other，说明 cand 不是距离 b 最近的支配者
-        if (dom[other].count(cand)) {
-          hasIntermediate = true;
-          break;
-        }
-      }
-      if (!hasIntermediate) {
-        idom[b] = cand;
-        break;
-      }
-    }
-  }
-  return idom;
-}
-
-// 4. 计算支配边界 (Dominance Frontier, Cytron 经典沿 idom 链向上步进算法)
-std::vector<std::set<int>> computeDominanceFrontier(
-    const CFG& cfg, const std::vector<int>& idom,
-    const std::vector<bool>& reachable) {
-  std::vector<std::set<int>> df(cfg.numBlocks);
-  for (int b = 0; b < cfg.numBlocks; ++b) {
-    if (!reachable[b] || cfg.preds[b].size() < 2) continue;
-    for (int p : cfg.preds[b]) {
-      if (!reachable[p]) continue;
-      int runner = p;
-      while (runner != -1 && runner != idom[b]) {
-        df[runner].insert(b);
-        runner = idom[runner];
-      }
-    }
-  }
-  return df;
-}
-
-// 5. 提取自然循环与判定可规约 CFG
-std::set<int> extractNaturalLoop(const CFG& cfg, int tail, int header) {
-  std::set<int> loop{header};
-  std::stack<int> worklist;
-  if (tail != header) {
-    loop.insert(tail);
-    worklist.push(tail);
-  }
-  while (!worklist.empty()) {
-    int cur = worklist.top();
-    worklist.pop();
-    for (int p : cfg.preds[cur]) {
-      if (!loop.count(p)) {
-        loop.insert(p);
-        worklist.push(p);
-      }
-    }
-  }
-  return loop;
-}
-
-bool isReducibleCFG(const CFG& cfg, const DFSInfo& dfsInfo,
-                    const std::vector<std::set<int>>& dom) {
-  // 对可规约 CFG：每一条 DFS 回边 (u -> v，v 是 u 在 DFS 树中的祖先)
-  // 都必须满足 v 支配 u (v ∈ dom[u])
-  for (int u = 0; u < cfg.numBlocks; ++u) {
-    if (!dfsInfo.reachable[u]) continue;
-    for (int v : cfg.succs[u]) {
-      bool isDfsAncestor =
-          dfsInfo.tin[v] <= dfsInfo.tin[u] && dfsInfo.tout[u] <= dfsInfo.tout[v];
-      if (isDfsAncestor && !dom[u].count(v)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-// 6. 简化版 LICM（循环不变代码外提）
-struct Instruction {
-  int id;
-  std::string op;  // "const", "add", "sub", "mul", "div", "mod", "load"
-  std::vector<std::string> args;
-  std::string dest;
-  int block;
-};
-
-struct Program {
-  CFG cfg;
-  int preheader;
-  int header;
-  std::set<int> loopBlocks;
-  std::vector<Instruction> insts;
-  std::vector<std::vector<int>> blockInsts;
-  std::vector<std::set<int>> dom;
-
-  Program(CFG c, int pre, int hdr, std::set<int> loop)
-      : cfg(std::move(c)),
-        preheader(pre),
-        header(hdr),
-        loopBlocks(std::move(loop)),
-        blockInsts(cfg.numBlocks) {
-    auto dfs = computeDFSAndRPO(cfg);
-    dom = computeDominators(cfg, dfs.rpo, dfs.reachable).dom;
-  }
-
-  int addInst(const std::string& op, std::vector<std::string> args,
-              std::string dest, int block) {
-    int id = static_cast<int>(insts.size());
-    insts.push_back({id, op, std::move(args), std::move(dest), block});
-    blockInsts[block].push_back(id);
-    return id;
-  }
-
-  bool isPure(const std::string& op) const {
-    return op == "const" || op == "add" || op == "sub" || op == "mul";
-  }
-
-  bool mayThrow(const std::string& op) const {
-    return op == "div" || op == "mod" || op == "load";
-  }
-
-  bool isInvariant(int id, const std::set<int>& invSet) const {
-    const auto& inst = insts[id];
-    if (!loopBlocks.count(inst.block)) return false;
-    if (!isPure(inst.op) && !mayThrow(inst.op)) return false;
-
-    for (const auto& arg : inst.args) {
-      bool allDefsInvariantOrOutside = false;
-      for (const auto& def : insts) {
-        if (def.dest == arg) {
-          if (!loopBlocks.count(def.block) || invSet.count(def.id)) {
-            allDefsInvariantOrOutside = true;
-          } else {
-            return false;
-          }
-        }
-      }
-      if (!allDefsInvariantOrOutside) return false;
-    }
-    return true;
-  }
-
-  bool isSafeToHoist(int id) const {
-    const auto& inst = insts[id];
-    // 条件 1: 禁止投机执行可能抛出异常的指令 (如 div / mod / load)
-    if (mayThrow(inst.op)) return false;
-
-    // 条件 2: 循环内不能有对同一 dest 的多个定义
-    for (const auto& other : insts) {
-      if (other.id != inst.id && !inst.dest.empty() &&
-          other.dest == inst.dest && loopBlocks.count(other.block)) {
-        return false;
-      }
-    }
-
-    // 条件 3: 必须支配循环内所有使用该变量的指令
-    for (const auto& user : insts) {
-      if (!loopBlocks.count(user.block)) continue;
-      for (const auto& arg : user.args) {
-        if (arg == inst.dest && !dom[user.block].count(inst.block)) {
-          return false;
-        }
-      }
-    }
-
-    // 条件 4: 必须支配所有循环出口（这里采用保守版本，未模拟活跃变量死代码放宽）
-    for (int b : loopBlocks) {
-      for (int s : cfg.succs[b]) {
-        if (!loopBlocks.count(s) && !dom[b].count(inst.block)) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  void runLICM() {
-    std::set<int> invariant;
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (const auto& inst : insts) {
-        if (!invariant.count(inst.id) && isInvariant(inst.id, invariant)) {
-          invariant.insert(inst.id);
-          changed = true;
-        }
-      }
-    }
-
-    std::vector<int> toHoist;
-    for (int id : invariant) {
-      if (isSafeToHoist(id)) toHoist.push_back(id);
-    }
-
-    for (int id : toHoist) {
-      auto& inst = insts[id];
-      auto& vec = blockInsts[inst.block];
-      vec.erase(std::remove(vec.begin(), vec.end(), id), vec.end());
-      inst.block = preheader;
-      blockInsts[preheader].push_back(id);
-    }
-  }
-};
-
-static void printSet(const CFG& cfg, const std::set<int>& s) {
-  std::cout << "{";
-  bool first = true;
-  for (int x : s) {
-    if (!first) std::cout << ", ";
-    std::cout << cfg.names[x];
-    first = false;
-  }
-  std::cout << "}";
-}
-
-int main() {
-  // Demo 1A: Reducible Diamond CFG (对比逆序遍历 vs RPO 迭代轮数)
-  CFG cfg1a({"A", "B", "C", "D", "E"}, 0);
-  cfg1a.addEdge(0, 1);
-  cfg1a.addEdge(0, 2);
-  cfg1a.addEdge(1, 3);
-  cfg1a.addEdge(2, 3);
-  cfg1a.addEdge(3, 4);
-
-  auto dfs1a = computeDFSAndRPO(cfg1a);
-  std::vector<int> badOrder1a{4, 3, 2, 1};
-  auto resBad1a = computeDominators(cfg1a, badOrder1a, dfs1a.reachable);
-  auto resRpo1a = computeDominators(cfg1a, dfs1a.rpo, dfs1a.reachable);
-
-  std::cout << "=== Demo 1A: Diamond CFG (Traversal Order Comparison) ===\n";
-  std::cout << "RPO order: ";
-  for (int x : dfs1a.rpo) std::cout << cfg1a.names[x] << " ";
-  std::cout << "\nReverse order rounds: " << resBad1a.rounds
-            << ", RPO rounds: " << resRpo1a.rounds
-            << " (1 effective + 1 confirm)\n";
-  std::cout << "Reducible CFG? "
-            << (isReducibleCFG(cfg1a, dfs1a, resRpo1a.dom) ? "Yes" : "No")
-            << "\n";
-
-  // Demo 1B: Reducible Natural Loop (A -> H -> B -> L -> H, H -> E)
-  CFG cfg1b({"A", "H", "B", "L", "E"}, 0);
-  cfg1b.addEdge(0, 1);
-  cfg1b.addEdge(1, 2);
-  cfg1b.addEdge(2, 3);
-  cfg1b.addEdge(3, 1);
-  cfg1b.addEdge(1, 4);
-
-  auto dfs1b = computeDFSAndRPO(cfg1b);
-  std::vector<int> badOrder1b{4, 3, 2, 1};
-  auto resBad1b = computeDominators(cfg1b, badOrder1b, dfs1b.reachable);
-  auto resRpo1b = computeDominators(cfg1b, dfs1b.rpo, dfs1b.reachable);
-
-  std::cout << "\n=== Demo 1B: Reducible Loop CFG ===\n";
-  std::cout << "RPO order: ";
-  for (int x : dfs1b.rpo) std::cout << cfg1b.names[x] << " ";
-  std::cout << "\nReverse order rounds: " << resBad1b.rounds
-            << ", RPO rounds: " << resRpo1b.rounds
-            << " (1 effective + 1 confirm)\n";
-  std::cout << "Reducible CFG? "
-            << (isReducibleCFG(cfg1b, dfs1b, resRpo1b.dom) ? "Yes" : "No")
-            << "\n";
-
-  // Demo 2: Classic 6-block Loop + If-Else CFG
-  CFG cfg2({"entry", "loop", "body", "then", "endif", "exit"}, 0);
-  cfg2.addEdge(0, 1);
-  cfg2.addEdge(1, 2);
-  cfg2.addEdge(1, 5);
-  cfg2.addEdge(2, 3);
-  cfg2.addEdge(2, 4);
-  cfg2.addEdge(3, 4);
-  cfg2.addEdge(4, 1);
-
-  auto dfs2 = computeDFSAndRPO(cfg2);
-  auto res2 = computeDominators(cfg2, dfs2.rpo, dfs2.reachable);
-  auto idom2 = computeIdom(cfg2, res2.dom, dfs2.reachable);
-  auto df2 = computeDominanceFrontier(cfg2, idom2, dfs2.reachable);
-
-  std::cout << "\n=== Demo 2: Dom, IDom, DF & Natural Loop ===\n";
-  std::cout << "RPO rounds: " << res2.rounds << ", Reducible: "
-            << (isReducibleCFG(cfg2, dfs2, res2.dom) ? "Yes" : "No") << "\n";
-  for (int i = 0; i < cfg2.numBlocks; ++i) {
-    std::cout << cfg2.names[i] << ": Dom=";
-    printSet(cfg2, res2.dom[i]);
-    std::cout << ", idom=" << (idom2[i] == -1 ? "None" : cfg2.names[idom2[i]]);
-    std::cout << ", DF=";
-    printSet(cfg2, df2[i]);
-    std::cout << "\n";
-  }
-
-  for (int u = 0; u < cfg2.numBlocks; ++u) {
-    for (int v : cfg2.succs[u]) {
-      if (res2.dom[u].count(v)) {
-        auto loop = extractNaturalLoop(cfg2, u, v);
-        std::cout << "Back Edge " << cfg2.names[u] << " -> " << cfg2.names[v]
-                  << " => Natural Loop = ";
-        printSet(cfg2, loop);
-        std::cout << "\n";
-      }
-    }
-  }
-
-  // Demo 3: Irreducible 7-block Multi-Entry Loop CFG
-  CFG cfg3({"Entry", "A", "B", "C", "D", "E", "Exit"}, 0);
-  cfg3.addEdge(0, 1);
-  cfg3.addEdge(1, 2);
-  cfg3.addEdge(1, 3);
-  cfg3.addEdge(2, 4);
-  cfg3.addEdge(3, 4);
-  cfg3.addEdge(4, 5);
-  cfg3.addEdge(5, 2);
-  cfg3.addEdge(5, 6);
-
-  auto dfs3 = computeDFSAndRPO(cfg3);
-  auto res3 = computeDominators(cfg3, dfs3.rpo, dfs3.reachable);
-  std::cout << "\n=== Demo 3: Irreducible Multi-Entry Loop ===\n";
-  std::cout << "Reducible CFG? "
-            << (isReducibleCFG(cfg3, dfs3, res3.dom) ? "Yes" : "No") << "\n";
-  std::cout << "Does B dominate E? " << (res3.dom[5].count(2) ? "Yes" : "No")
-            << "\n";
-
-  // Demo 4: LICM (安全外提 vs 危险除法拦截)
-  CFG cfg4({"preheader", "header", "body", "exit"}, 0);
-  cfg4.addEdge(0, 1);
-  cfg4.addEdge(1, 2);
-  cfg4.addEdge(2, 1);
-  cfg4.addEdge(1, 3);
-
-  Program prog(cfg4, 0, 1, {1, 2});
-  prog.addInst("const", {}, "a", 0);
-  prog.addInst("const", {}, "b", 0);
-  prog.addInst("const", {}, "zero", 0);
-  prog.addInst("mul", {"a", "b"}, "t_safe", 1);      // header: 支配 exit 前执行，纯运算 -> 安全外提!
-  prog.addInst("div", {"a", "zero"}, "t_risky", 2);  // body: 可能除零 -> 禁止投机外提!
-  prog.addInst("add", {"t_safe", "a"}, "res", 2);    // body: 不支配退出块 -> 保守保留
-
-  prog.runLICM();
-  std::cout << "\n=== Demo 4: LICM Result ===\n";
-  for (int b = 0; b < prog.cfg.numBlocks; ++b) {
-    std::cout << "Block " << prog.cfg.names[b] << ":\n";
-    for (int id : prog.blockInsts[b]) {
-      const auto& inst = prog.insts[id];
-      std::cout << "  " << inst.dest << " = " << inst.op << "(";
-      for (size_t i = 0; i < inst.args.size(); ++i) {
-        if (i) std::cout << ", ";
-        std::cout << inst.args[i];
-      }
-      std::cout << ")\n";
-    }
-  }
-  return 0;
-}
-```
-
-### 编译命令与实测输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra cfg_analysis_demo.cpp -o cfg_analysis_demo && ./cfg_analysis_demo` 编译运行，实测零警告通过，输出如下：
-
-```text
-=== Demo 1A: Diamond CFG (Traversal Order Comparison) ===
-RPO order: A C B D E
-Reverse order rounds: 4, RPO rounds: 2 (1 effective + 1 confirm)
-Reducible CFG? Yes
-
-=== Demo 1B: Reducible Loop CFG ===
-RPO order: A H E B L
-Reverse order rounds: 4, RPO rounds: 2 (1 effective + 1 confirm)
-Reducible CFG? Yes
-
-=== Demo 2: Dom, IDom, DF & Natural Loop ===
-RPO rounds: 2, Reducible: Yes
-entry: Dom={entry}, idom=None, DF={}
-loop: Dom={entry, loop}, idom=entry, DF={loop}
-body: Dom={entry, loop, body}, idom=loop, DF={loop}
-then: Dom={entry, loop, body, then}, idom=body, DF={endif}
-endif: Dom={entry, loop, body, endif}, idom=body, DF={loop}
-exit: Dom={entry, loop, exit}, idom=loop, DF={}
-Back Edge endif -> loop => Natural Loop = {loop, body, then, endif}
-
-=== Demo 3: Irreducible Multi-Entry Loop ===
-Reducible CFG? No
-Does B dominate E? No
-
-=== Demo 4: LICM Result ===
-Block preheader:
-  a = const()
-  b = const()
-  zero = const()
-  t_safe = mul(a, b)
-Block header:
-Block body:
-  t_risky = div(a, zero)
-  res = add(t_safe, a)
-Block exit:
-```
-
----
-
-## 八、六道核心概念自查题
+## 七、六道核心概念自查题
 
 先不翻看上文，在心里作答后点开解析检验掌握程度：
 
@@ -1721,7 +1975,7 @@ Block exit:
 
 ---
 
-## 九、总结：带走这四条第一性原理直觉
+## 八、总结：带走这四条第一性原理直觉
 
 把全篇庞大的术语浓缩成四句话，以后无论读 LLVM/MLIR 源码还是自己写优化 Pass，都只需顺着这四句话往下推：
 
