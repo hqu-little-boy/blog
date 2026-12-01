@@ -11,7 +11,7 @@ tags:
   - 局部值编号
   - C++
   - 教程
-description: 面向初学者的编译器局部优化系统教程（基于 Cornell CS6120 与 Bril IR）。从“局部/全局/过程间”三大优化分类出发，结合多张 Graphviz 与 Mermaid 可视化图表，深入剖析死代码消除（单次遍历、迭代收敛、基于覆盖变量的局部 DCE 及跨基本块陷阱）与局部值编号（LVN 的“值与变量分离”哲学、值表与环境映射、CSE/复制传播/常量折叠/交换律规范化/变量重命名）。每个专业术语均在首次出现时附带通俗解释，文末提供完整可编译运行的 C++17 实现与实测输出。
+description: 面向初学者的编译器局部优化系统教程（基于 Cornell CS6120 与 Bril IR）。从“局部/全局/过程间”三大优化分类出发，结合多张 Graphviz 与 Mermaid 可视化图表，深入剖析死代码消除（单次遍历、迭代收敛、基于覆盖变量的局部 DCE 及跨基本块陷阱）与局部值编号（LVN 的“值与变量分离”哲学、值表与环境映射、CSE/复制传播/常量折叠/交换律规范化/变量重命名）。每个专业术语均在首次出现时附带通俗解释，并在对应章节随堂附带 5 份各自独立可编译运行的 C++17 实验源码与实测输出。
 ---
 
 > **导读**：为什么同样一段 C++ 或 Python 代码，开了编译器优化（比如 `-O2`）之后运行速度能快上好几倍？因为编译器在背后默默充当了一位“精打细算的工程管家”——把算了却没人用的废代码删掉、把重复算了两遍的表达式直接复用、把能提前算出来的常量在编译期就算好。
@@ -21,7 +21,7 @@ description: 面向初学者的编译器局部优化系统教程（基于 Cornel
 > 1. **死代码消除（DCE, Dead Code Elimination）**：如何安全地删掉对程序最终输出毫无贡献的指令？为什么删一次不够，需要“迭代到收敛”？基本块内部的“覆盖赋值”又该如何捕捉？
 > 2. **局部值编号（LVN, Local Value Numbering）**：为什么只需要“值表 + 环境映射”两个小表格，走一遍基本块就能**同时**搞定公共子表达式消除（CSE）、复制传播（Copy Propagation）、常量折叠（Constant Folding）和死代码铺垫？
 >
-> 为了照顾**零基础初学者**，本文在每一个专业名词首次出现时都会给出通俗解释，并配备 **9 张 Graphviz 与 Mermaid 可视化图表**与 **完整可编译运行的 C++17 实战代码**，让你不仅看得懂原理，还能亲手跑通优化器。
+> 为了照顾**零基础初学者**，本文在每一个专业名词首次出现时都会给出通俗解释，配备 **9 张 Graphviz 与 Mermaid 可视化图表**，并在每个核心章节随堂提供**独立、短小、可直接编译运行的 C++17 实验源码**，方便你边学边改边跑。
 
 ---
 
@@ -57,7 +57,7 @@ flowchart TD
     Root --> S3["三、局部 DCE 与边界陷阱<br/>lastDef 覆盖消除 | 不可跨基本块"]
     Root --> S4["四、局部值编号 (LVN)<br/>值与变量分离 | 值表 + 环境映射"]
     Root --> S5["五、LVN 五大扩展优化<br/>复制传播 | 常量折叠 | 交换律 | 变量重命名"]
-    Root --> S6["六、工程实践与 C++17 完整实现<br/>动态指令计数 | LVN+DCE 联合流水线"]
+    Root --> S6["六、工程实践与总结<br/>动态指令计数 | 避坑清单 | 进阶路径"]
 
     S1 --> S2
     S2 --> S3
@@ -210,19 +210,82 @@ function globalDCE(program):
     return result
 ```
 
-**示例演示**：
+**独立可运行 C++17 实验源码（`01_global_dce.cpp`）**：
+
+```cpp
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+struct Instruction {
+    std::string dest;               // 空字符串表示无目标变量（如 print）
+    std::string type;
+    std::string opcode;
+    std::vector<std::string> args;
+
+    bool hasSideEffects() const {
+        return opcode == "print";
+    }
+};
+
+std::vector<Instruction> globalDCE(const std::vector<Instruction>& instructions) {
+    std::unordered_set<std::string> usedVars;
+    for (const auto& inst : instructions) {
+        if (inst.opcode == "const") continue;  // 常量字面量不是变量引用
+        for (const auto& arg : inst.args) {
+            usedVars.insert(arg);
+        }
+    }
+
+    std::vector<Instruction> result;
+    for (const auto& inst : instructions) {
+        if (inst.dest.empty() || inst.hasSideEffects()) {
+            result.push_back(inst);
+        } else if (usedVars.find(inst.dest) != usedVars.end()) {
+            result.push_back(inst);
+        }
+    }
+    return result;
+}
+
+void printProgram(const std::string& title, const std::vector<Instruction>& prog) {
+    std::cout << "=== " << title << " ===\n";
+    for (const auto& inst : prog) {
+        if (!inst.dest.empty()) std::cout << "  " << inst.dest << ": " << inst.type << " = ";
+        else std::cout << "  ";
+        std::cout << inst.opcode;
+        for (const auto& arg : inst.args) std::cout << " " << arg;
+        std::cout << "\n";
+    }
+}
+
+int main() {
+    std::vector<Instruction> prog = {
+        {"a", "int", "const", {"5"}},
+        {"b", "int", "const", {"10"}},
+        {"c", "int", "add", {"a", "b"}},
+        {"", "void", "print", {"a"}}
+    };
+
+    printProgram("Original", prog);
+    printProgram("After single globalDCE", globalDCE(prog));
+    return 0;
+}
+```
+
+编译运行（`g++ -std=c++17 -O2 -Wall -Wextra 01_global_dce.cpp -o 01_global_dce && ./01_global_dce`）实测输出：
 
 ```text
-输入：
-  a = const 5
-  b = const 10
-  c = add a, b    # c 从未出现在任何指令的 args 中
+=== Original ===
+  a: int = const 5
+  b: int = const 10
+  c: int = add a b
   print a
-
-输出：
-  a = const 5
-  b = const 10
-  print a         # c 被删掉，但注意：b 依然没被删掉！
+=== After single globalDCE ===
+  a: int = const 5
+  b: int = const 10
+  print a
 ```
 
 Wait——你有没有敏锐地发现一个问题？在上面的输出里，`c = add a, b` 被删掉之后，`b = const 10` 其实也没有人用了，为什么 `b` 还留在那里？！
@@ -338,6 +401,100 @@ a = const 5
 print a
 ```
 
+**独立可运行 C++17 实验源码（`02_iterative_dce.cpp`）**：
+
+```cpp
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+struct Instruction {
+    std::string dest;
+    std::string type;
+    std::string opcode;
+    std::vector<std::string> args;
+
+    bool hasSideEffects() const {
+        return opcode == "print";
+    }
+};
+
+std::vector<Instruction> globalDCE(const std::vector<Instruction>& instructions) {
+    std::unordered_set<std::string> usedVars;
+    for (const auto& inst : instructions) {
+        if (inst.opcode == "const") continue;
+        for (const auto& arg : inst.args) {
+            usedVars.insert(arg);
+        }
+    }
+
+    std::vector<Instruction> result;
+    for (const auto& inst : instructions) {
+        if (inst.dest.empty() || inst.hasSideEffects() ||
+            usedVars.find(inst.dest) != usedVars.end()) {
+            result.push_back(inst);
+        }
+    }
+    return result;
+}
+
+std::vector<Instruction> iterativeDCE(std::vector<Instruction> program) {
+    bool changed;
+    do {
+        size_t oldSize = program.size();
+        program = globalDCE(program);
+        changed = (program.size() != oldSize);
+    } while (changed);
+    return program;
+}
+
+void printProgram(const std::string& title, const std::vector<Instruction>& prog) {
+    std::cout << "=== " << title << " ===\n";
+    for (const auto& inst : prog) {
+        if (!inst.dest.empty()) std::cout << "  " << inst.dest << ": " << inst.type << " = ";
+        else std::cout << "  ";
+        std::cout << inst.opcode;
+        for (const auto& arg : inst.args) std::cout << " " << arg;
+        std::cout << "\n";
+    }
+}
+
+int main() {
+    std::vector<Instruction> prog = {
+        {"a", "int", "const", {"5"}},
+        {"b", "int", "const", {"10"}},
+        {"c", "int", "add", {"a", "b"}},
+        {"d", "int", "mul", {"c", "c"}},
+        {"", "void", "print", {"a"}}
+    };
+
+    printProgram("Original", prog);
+    printProgram("After single globalDCE", globalDCE(prog));
+    printProgram("After iterativeDCE", iterativeDCE(prog));
+    return 0;
+}
+```
+
+编译运行（`g++ -std=c++17 -O2 -Wall -Wextra 02_iterative_dce.cpp -o 02_iterative_dce && ./02_iterative_dce`）实测输出：
+
+```text
+=== Original ===
+  a: int = const 5
+  b: int = const 10
+  c: int = add a b
+  d: int = mul c c
+  print a
+=== After single globalDCE ===
+  a: int = const 5
+  b: int = const 10
+  c: int = add a b
+  print a
+=== After iterativeDCE ===
+  a: int = const 5
+  print a
+```
+
 ---
 
 ## 四、局部死代码消除：捕捉“还没用就被覆盖”的赋值
@@ -426,17 +583,93 @@ function localDCE(basicBlock):
     return result
 ```
 
-**示例结果**：
-```text
-输入：
-  x = const 5
-  y = const 10
-  x = add y, 1
-  print x
+**独立可运行 C++17 实验源码（`03_local_dce.cpp`）**：
 
-输出：
-  y = const 10
-  x = add y, 1
+```cpp
+#include <iostream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct Instruction {
+    std::string dest;
+    std::string type;
+    std::string opcode;
+    std::vector<std::string> args;
+};
+
+std::vector<Instruction> localDCE(const std::vector<Instruction>& basicBlock) {
+    std::unordered_map<std::string, size_t> lastDef;
+    std::vector<bool> deleted(basicBlock.size(), false);
+
+    for (size_t i = 0; i < basicBlock.size(); ++i) {
+        const auto& inst = basicBlock[i];
+
+        // 1. 先检查使用：如果变量被读取，从 lastDef 中移除
+        if (inst.opcode != "const") {
+            for (const auto& arg : inst.args) {
+                lastDef.erase(arg);
+            }
+        }
+
+        // 2. 再检查定义：若上次定义至今未被使用，则标记删除前一条定义
+        if (!inst.dest.empty()) {
+            auto it = lastDef.find(inst.dest);
+            if (it != lastDef.end()) {
+                deleted[it->second] = true;
+            }
+            lastDef[inst.dest] = i;
+        }
+    }
+
+    std::vector<Instruction> result;
+    for (size_t i = 0; i < basicBlock.size(); ++i) {
+        if (!deleted[i]) {
+            result.push_back(basicBlock[i]);
+        }
+    }
+    return result;
+}
+
+void printProgram(const std::string& title, const std::vector<Instruction>& prog) {
+    std::cout << "=== " << title << " ===\n";
+    for (const auto& inst : prog) {
+        if (!inst.dest.empty()) std::cout << "  " << inst.dest << ": " << inst.type << " = ";
+        else std::cout << "  ";
+        std::cout << inst.opcode;
+        for (const auto& arg : inst.args) std::cout << " " << arg;
+        std::cout << "\n";
+    }
+}
+
+int main() {
+    std::vector<Instruction> block = {
+        {"x", "int", "const", {"5"}},
+        {"y", "int", "const", {"10"}},
+        {"one", "int", "const", {"1"}},
+        {"x", "int", "add", {"y", "one"}},
+        {"", "void", "print", {"x"}}
+    };
+
+    printProgram("Original", block);
+    printProgram("After localDCE", localDCE(block));
+    return 0;
+}
+```
+
+编译运行（`g++ -std=c++17 -O2 -Wall -Wextra 03_local_dce.cpp -o 03_local_dce && ./03_local_dce`）实测输出：
+
+```text
+=== Original ===
+  x: int = const 5
+  y: int = const 10
+  one: int = const 1
+  x: int = add y one
+  print x
+=== After localDCE ===
+  y: int = const 10
+  one: int = const 1
+  x: int = add y one
   print x
 ```
 
@@ -636,6 +869,186 @@ for each instruction in block:
     var_to_num[instruction.dest] = num
 ```
 
+**独立可运行 C++17 基础版实验源码（`04_basic_lvn.cpp`）**：
+
+```cpp
+#include <iostream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct Value {
+    std::string opcode;
+    std::vector<int> args;
+
+    bool operator==(const Value& other) const {
+        return opcode == other.opcode && args == other.args;
+    }
+};
+
+struct ValueHash {
+    std::size_t operator()(const Value& v) const {
+        std::size_t h = std::hash<std::string>{}(v.opcode);
+        for (int arg : v.args) {
+            h ^= std::hash<int>{}(arg) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+};
+
+struct TableEntry {
+    int num;
+    Value value;
+    std::string canonicalVar;
+};
+
+struct Instruction {
+    std::string dest;
+    std::string type;
+    std::string opcode;
+    std::vector<std::string> args;
+
+    bool hasSideEffects() const {
+        return opcode == "print";
+    }
+};
+
+class BasicLVN {
+private:
+    std::vector<TableEntry> table;
+    std::unordered_map<std::string, int> varToNum;
+    std::unordered_map<Value, int, ValueHash> valueToNum;
+    int nextNum = 1;
+
+    const TableEntry* findByNum(int num) const {
+        for (const auto& entry : table) {
+            if (entry.num == num) return &entry;
+        }
+        return nullptr;
+    }
+
+    int getOrCreateExternalNum(const std::string& var) {
+        auto it = varToNum.find(var);
+        if (it != varToNum.end()) return it->second;
+        int num = nextNum++;
+        Value externalVal{"__param", {num}};
+        table.push_back({num, externalVal, var});
+        valueToNum[externalVal] = num;
+        varToNum[var] = num;
+        return num;
+    }
+
+public:
+    std::vector<Instruction> optimize(const std::vector<Instruction>& block) {
+        table.clear();
+        varToNum.clear();
+        valueToNum.clear();
+        nextNum = 1;
+
+        std::vector<Instruction> result;
+        for (const auto& inst : block) {
+            // 有副作用或无目标变量的指令（如 print）：将参数替换为规范变量后保留
+            if (inst.dest.empty() || inst.hasSideEffects()) {
+                Instruction rewritten = inst;
+                for (auto& arg : rewritten.args) {
+                    arg = findByNum(getOrCreateExternalNum(arg))->canonicalVar;
+                }
+                result.push_back(rewritten);
+                continue;
+            }
+
+            // 常量指令直接按字面量构造值元组
+            if (inst.opcode == "const") {
+                int cval = std::stoi(inst.args[0]);
+                Value val{"const", {cval}};
+                auto it = valueToNum.find(val);
+                if (it != valueToNum.end()) {
+                    varToNum[inst.dest] = it->second;
+                    result.push_back({inst.dest, inst.type, "id", {findByNum(it->second)->canonicalVar}});
+                } else {
+                    int num = nextNum++;
+                    table.push_back({num, val, inst.dest});
+                    valueToNum[val] = num;
+                    varToNum[inst.dest] = num;
+                    result.push_back(inst);
+                }
+                continue;
+            }
+
+            // 构造值元组，并准备规范化参数
+            std::vector<int> argNums;
+            std::vector<std::string> canonicalArgs;
+            for (const auto& arg : inst.args) {
+                int num = getOrCreateExternalNum(arg);
+                argNums.push_back(num);
+                canonicalArgs.push_back(findByNum(num)->canonicalVar);
+            }
+            Value val{inst.opcode, argNums};
+
+            auto vit = valueToNum.find(val);
+            if (vit != valueToNum.end()) {
+                int num = vit->second;
+                varToNum[inst.dest] = num;
+                result.push_back({inst.dest, inst.type, "id", {findByNum(num)->canonicalVar}});
+            } else {
+                int num = nextNum++;
+                table.push_back({num, val, inst.dest});
+                valueToNum[val] = num;
+                varToNum[inst.dest] = num;
+                result.push_back({inst.dest, inst.type, inst.opcode, canonicalArgs});
+            }
+        }
+        return result;
+    }
+};
+
+void printProgram(const std::string& title, const std::vector<Instruction>& prog) {
+    std::cout << "=== " << title << " ===\n";
+    for (const auto& inst : prog) {
+        if (!inst.dest.empty()) std::cout << "  " << inst.dest << ": " << inst.type << " = ";
+        else std::cout << "  ";
+        std::cout << inst.opcode;
+        for (const auto& arg : inst.args) std::cout << " " << arg;
+        std::cout << "\n";
+    }
+}
+
+int main() {
+    std::vector<Instruction> block = {
+        {"a", "int", "const", {"4"}},
+        {"b", "int", "const", {"2"}},
+        {"sum1", "int", "add", {"a", "b"}},
+        {"sum2", "int", "add", {"a", "b"}},
+        {"prod", "int", "mul", {"sum1", "sum2"}},
+        {"", "void", "print", {"prod"}}
+    };
+
+    BasicLVN lvn;
+    printProgram("Original", block);
+    printProgram("After BasicLVN", lvn.optimize(block));
+    return 0;
+}
+```
+
+编译运行（`g++ -std=c++17 -O2 -Wall -Wextra 04_basic_lvn.cpp -o 04_basic_lvn && ./04_basic_lvn`）实测输出：
+
+```text
+=== Original ===
+  a: int = const 4
+  b: int = const 2
+  sum1: int = add a b
+  sum2: int = add a b
+  prod: int = mul sum1 sum2
+  print prod
+=== After BasicLVN ===
+  a: int = const 4
+  b: int = const 2
+  sum1: int = add a b
+  sum2: int = id sum1
+  prod: int = mul sum1 sum1
+  print prod
+```
+
 ---
 
 ## 六、LVN 的五大强力扩展优化（从“能用”到“惊艳”）
@@ -743,6 +1156,318 @@ flowchart TD
     AllocNew --> Next
 ```
 
+### 6.5 进阶版 LVN 独立可运行 C++17 实验源码（`05_advanced_lvn.cpp`）
+
+下面这份独立源码在基础版之上加入了**复制传播、常量传播/折叠、交换律规范化、防覆盖变量重命名**，并串联 `cleanupDCE` 进行收尾：
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+struct Instruction {
+    std::string dest;
+    std::string type;
+    std::string opcode;
+    std::vector<std::string> args;
+
+    bool hasSideEffects() const {
+        return opcode == "print";
+    }
+};
+
+struct Value {
+    std::string opcode;
+    std::vector<int> args;
+
+    bool operator==(const Value& other) const {
+        return opcode == other.opcode && args == other.args;
+    }
+};
+
+struct ValueHash {
+    std::size_t operator()(const Value& v) const {
+        std::size_t h = std::hash<std::string>{}(v.opcode);
+        for (int arg : v.args) {
+            h ^= std::hash<int>{}(arg) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+};
+
+struct TableEntry {
+    int num;
+    Value value;
+    std::string canonicalVar;
+    bool isConst = false;
+    int constVal = 0;
+};
+
+class AdvancedLVN {
+private:
+    std::vector<TableEntry> table;
+    std::unordered_map<std::string, int> varToNum;
+    std::unordered_map<Value, int, ValueHash> valueToNum;
+    int nextNum = 1;
+    int renameCounter = 0;
+
+    const TableEntry* findEntryByNum(int num) const {
+        for (const auto& entry : table) {
+            if (entry.num == num) return &entry;
+        }
+        return nullptr;
+    }
+
+    int getOrCreateExternalVarNum(const std::string& var) {
+        auto it = varToNum.find(var);
+        if (it != varToNum.end()) return it->second;
+
+        int num = nextNum++;
+        Value externalVal{"__param", {num}};
+        table.push_back({num, externalVal, var, false, 0});
+        valueToNum[externalVal] = num;
+        varToNum[var] = num;
+        return num;
+    }
+
+    Value canonicalize(Value v) const {
+        if ((v.opcode == "add" || v.opcode == "mul") &&
+            v.args.size() == 2 && v.args[0] > v.args[1]) {
+            std::swap(v.args[0], v.args[1]);
+        }
+        return v;
+    }
+
+    std::optional<int> tryConstantFold(const Value& v) const {
+        if (v.args.size() != 2) return std::nullopt;
+        const TableEntry* lhs = findEntryByNum(v.args[0]);
+        const TableEntry* rhs = findEntryByNum(v.args[1]);
+        if (!lhs || !rhs || !lhs->isConst || !rhs->isConst) return std::nullopt;
+
+        if (v.opcode == "add") return lhs->constVal + rhs->constVal;
+        if (v.opcode == "mul") return lhs->constVal * rhs->constVal;
+        if (v.opcode == "sub") return lhs->constVal - rhs->constVal;
+        if (v.opcode == "div" && rhs->constVal != 0) return lhs->constVal / rhs->constVal;
+        return std::nullopt;
+    }
+
+    bool isOverwrittenLater(const std::vector<Instruction>& block, size_t curIdx, const std::string& var) const {
+        for (size_t j = curIdx + 1; j < block.size(); ++j) {
+            if (block[j].dest == var) return true;
+        }
+        return false;
+    }
+
+public:
+    std::vector<Instruction> optimize(const std::vector<Instruction>& block) {
+        table.clear();
+        varToNum.clear();
+        valueToNum.clear();
+        nextNum = 1;
+        renameCounter = 0;
+
+        std::vector<Instruction> result;
+
+        for (size_t i = 0; i < block.size(); ++i) {
+            const auto& inst = block[i];
+
+            if (inst.dest.empty() || inst.hasSideEffects()) {
+                Instruction rewritten = inst;
+                for (auto& arg : rewritten.args) {
+                    arg = findEntryByNum(getOrCreateExternalVarNum(arg))->canonicalVar;
+                }
+                result.push_back(rewritten);
+                continue;
+            }
+
+            std::string targetDest = isOverwrittenLater(block, i, inst.dest)
+                ? (inst.dest + "_v" + std::to_string(++renameCounter))
+                : inst.dest;
+
+            if (inst.opcode == "const") {
+                int cval = std::stoi(inst.args[0]);
+                Value val{"const", {cval}};
+                auto it = valueToNum.find(val);
+                if (it != valueToNum.end()) {
+                    varToNum[inst.dest] = it->second;
+                    result.push_back({targetDest, inst.type, "id", {findEntryByNum(it->second)->canonicalVar}});
+                } else {
+                    int num = nextNum++;
+                    table.push_back({num, val, targetDest, true, cval});
+                    valueToNum[val] = num;
+                    varToNum[inst.dest] = num;
+                    result.push_back({targetDest, inst.type, "const", {std::to_string(cval)}});
+                }
+                continue;
+            }
+
+            if (inst.opcode == "id") {
+                int srcNum = getOrCreateExternalVarNum(inst.args[0]);
+                const TableEntry* entry = findEntryByNum(srcNum);
+                varToNum[inst.dest] = srcNum;
+                if (entry->isConst) {
+                    result.push_back({targetDest, inst.type, "const", {std::to_string(entry->constVal)}});
+                } else {
+                    result.push_back({targetDest, inst.type, "id", {entry->canonicalVar}});
+                }
+                continue;
+            }
+
+            std::vector<int> argNums;
+            std::vector<std::string> canonicalArgs;
+            for (const auto& arg : inst.args) {
+                int num = getOrCreateExternalVarNum(arg);
+                argNums.push_back(num);
+                canonicalArgs.push_back(findEntryByNum(num)->canonicalVar);
+            }
+
+            Value val = canonicalize({inst.opcode, argNums});
+            if (auto folded = tryConstantFold(val); folded.has_value()) {
+                int cval = folded.value();
+                Value cValTuple{"const", {cval}};
+                auto cit = valueToNum.find(cValTuple);
+                int num = (cit != valueToNum.end()) ? cit->second : nextNum++;
+                if (cit == valueToNum.end()) {
+                    table.push_back({num, cValTuple, targetDest, true, cval});
+                    valueToNum[cValTuple] = num;
+                }
+                varToNum[inst.dest] = num;
+                result.push_back({targetDest, inst.type, "const", {std::to_string(cval)}});
+                continue;
+            }
+
+            auto vit = valueToNum.find(val);
+            if (vit != valueToNum.end()) {
+                int num = vit->second;
+                varToNum[inst.dest] = num;
+                result.push_back({targetDest, inst.type, "id", {findEntryByNum(num)->canonicalVar}});
+            } else {
+                int num = nextNum++;
+                table.push_back({num, val, targetDest, false, 0});
+                valueToNum[val] = num;
+                varToNum[inst.dest] = num;
+                result.push_back({targetDest, inst.type, inst.opcode, canonicalArgs});
+            }
+        }
+        return result;
+    }
+};
+
+// 配合简短迭代 DCE 清理 LVN 遗留的死指令
+std::vector<Instruction> cleanupDCE(std::vector<Instruction> prog) {
+    bool changed;
+    do {
+        size_t oldSize = prog.size();
+        std::unordered_set<std::string> used;
+        for (const auto& inst : prog) {
+            if (inst.opcode == "const") continue;
+            for (const auto& a : inst.args) used.insert(a);
+        }
+        std::vector<Instruction> next;
+        for (const auto& inst : prog) {
+            if (inst.dest.empty() || inst.hasSideEffects() || used.count(inst.dest)) {
+                next.push_back(inst);
+            }
+        }
+        prog = std::move(next);
+        changed = (prog.size() != oldSize);
+    } while (changed);
+    return prog;
+}
+
+void printProgram(const std::string& title, const std::vector<Instruction>& prog) {
+    std::cout << "=== " << title << " ===\n";
+    for (const auto& inst : prog) {
+        if (!inst.dest.empty()) std::cout << "  " << inst.dest << ": " << inst.type << " = ";
+        else std::cout << "  ";
+        std::cout << inst.opcode;
+        for (const auto& arg : inst.args) std::cout << " " << arg;
+        std::cout << "\n";
+    }
+}
+
+int main() {
+    AdvancedLVN lvn;
+
+    // 场景 A：CSE + 交换律 + 防覆盖重命名
+    std::vector<Instruction> progA = {
+        {"sum1", "int", "add", {"a", "b"}},
+        {"sum2", "int", "add", {"b", "a"}},
+        {"x", "int", "id", {"sum1"}},
+        {"x", "int", "mul", {"c", "d"}},
+        {"sum3", "int", "add", {"a", "b"}},
+        {"prod", "int", "mul", {"sum2", "sum3"}},
+        {"", "void", "print", {"prod"}}
+    };
+    auto optA = lvn.optimize(progA);
+    printProgram("Scenario A: Original", progA);
+    printProgram("Scenario A: After AdvancedLVN", optA);
+    printProgram("Scenario A: After LVN + DCE", cleanupDCE(optA));
+
+    // 场景 B：常量折叠 + 复制传播
+    std::vector<Instruction> progB = {
+        {"x", "int", "const", {"4"}},
+        {"y", "int", "const", {"2"}},
+        {"z", "int", "add", {"x", "y"}},
+        {"z_copy", "int", "id", {"z"}},
+        {"w", "int", "mul", {"z_copy", "x"}},
+        {"", "void", "print", {"w"}}
+    };
+    auto optB = lvn.optimize(progB);
+    printProgram("Scenario B: Original", progB);
+    printProgram("Scenario B: After AdvancedLVN", optB);
+    printProgram("Scenario B: After LVN + DCE", cleanupDCE(optB));
+
+    return 0;
+}
+```
+
+编译运行（`g++ -std=c++17 -O2 -Wall -Wextra 05_advanced_lvn.cpp -o 05_advanced_lvn && ./05_advanced_lvn`）实测输出：
+
+```text
+=== Scenario A: Original ===
+  sum1: int = add a b
+  sum2: int = add b a
+  x: int = id sum1
+  x: int = mul c d
+  sum3: int = add a b
+  prod: int = mul sum2 sum3
+  print prod
+=== Scenario A: After AdvancedLVN ===
+  sum1: int = add a b
+  sum2: int = id sum1
+  x_v1: int = id sum1
+  x: int = mul c d
+  sum3: int = id sum1
+  prod: int = mul sum1 sum1
+  print prod
+=== Scenario A: After LVN + DCE ===
+  sum1: int = add a b
+  prod: int = mul sum1 sum1
+  print prod
+=== Scenario B: Original ===
+  x: int = const 4
+  y: int = const 2
+  z: int = add x y
+  z_copy: int = id z
+  w: int = mul z_copy x
+  print w
+=== Scenario B: After AdvancedLVN ===
+  x: int = const 4
+  y: int = const 2
+  z: int = const 6
+  z_copy: int = const 6
+  w: int = const 24
+  print w
+=== Scenario B: After LVN + DCE ===
+  w: int = const 24
+  print w
+```
+
 ---
 
 ## 七、端到端完整示例演练
@@ -829,452 +1554,7 @@ print w
 
 ---
 
-## 九、完整可编译运行的 C++17 实战代码
-
-下面这份完整 C++17 代码整合了本文全部核心算法（**单次全局 DCE**、**局部覆盖 DCE**、**迭代收敛 DCE**，以及支持 **CSE + 复制传播 + 常量传播/折叠 + 交换律规范化 + 防覆盖变量重命名** 的完整 `AdvancedLVN`），无任何省略号占位符，可直接保存编译运行。
-
-```cpp
-#include <algorithm>
-#include <iostream>
-#include <optional>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
-
-struct Instruction {
-    std::string dest;               // 若为空字符串，表示无赋值目标（如 print）
-    std::string type;               // 例如 "int", "void"
-    std::string opcode;             // 例如 "const", "add", "mul", "sub", "div", "id", "print"
-    std::vector<std::string> args;  // 操作数变量名，或 const 的数字字面量
-
-    bool hasSideEffects() const {
-        return opcode == "print";
-    }
-};
-
-void printProgram(const std::string& title, const std::vector<Instruction>& prog) {
-    std::cout << "=== " << title << " ===\n";
-    for (const auto& inst : prog) {
-        if (!inst.dest.empty()) {
-            std::cout << "  " << inst.dest << ": " << inst.type << " = ";
-        } else {
-            std::cout << "  ";
-        }
-        std::cout << inst.opcode;
-        for (const auto& arg : inst.args) {
-            std::cout << " " << arg;
-        }
-        std::cout << "\n";
-    }
-    std::cout << std::endl;
-}
-
-// 1. 全局死代码消除（单次遍历）
-std::vector<Instruction> globalDCE(const std::vector<Instruction>& instructions) {
-    std::unordered_set<std::string> usedVars;
-    for (const auto& inst : instructions) {
-        if (inst.opcode == "const") continue;  // 常量字面量不是变量引用
-        for (const auto& arg : inst.args) {
-            usedVars.insert(arg);
-        }
-    }
-
-    std::vector<Instruction> result;
-    for (const auto& inst : instructions) {
-        if (inst.dest.empty() || inst.hasSideEffects()) {
-            result.push_back(inst);
-        } else if (usedVars.find(inst.dest) != usedVars.end()) {
-            result.push_back(inst);
-        }
-    }
-    return result;
-}
-
-// 2. 局部死代码消除（消除同一基本块内未被使用即被覆盖的定义）
-std::vector<Instruction> localDCE(const std::vector<Instruction>& basicBlock) {
-    std::unordered_map<std::string, size_t> lastDef;
-    std::vector<bool> deleted(basicBlock.size(), false);
-
-    for (size_t i = 0; i < basicBlock.size(); ++i) {
-        const auto& inst = basicBlock[i];
-
-        // 先检查使用：如果变量被读取，从 lastDef 中移除
-        if (inst.opcode != "const") {
-            for (const auto& arg : inst.args) {
-                lastDef.erase(arg);
-            }
-        }
-
-        // 再检查定义：若之前定义过且中间未被使用，则标记删除前一条定义
-        if (!inst.dest.empty()) {
-            auto it = lastDef.find(inst.dest);
-            if (it != lastDef.end()) {
-                deleted[it->second] = true;
-            }
-            lastDef[inst.dest] = i;
-        }
-    }
-
-    std::vector<Instruction> result;
-    for (size_t i = 0; i < basicBlock.size(); ++i) {
-        if (!deleted[i]) {
-            result.push_back(basicBlock[i]);
-        }
-    }
-    return result;
-}
-
-// 3. 迭代死代码消除（循环直到程序不再变化 / 收敛）
-std::vector<Instruction> iterativeDCE(std::vector<Instruction> program) {
-    bool changed;
-    do {
-        size_t oldSize = program.size();
-        program = globalDCE(program);
-        program = localDCE(program);
-        changed = (program.size() != oldSize);
-    } while (changed);
-    return program;
-}
-
-// 4. 局部值编号（LVN）：支持 CSE、复制传播、常量传播/折叠、交换律规范化与防覆盖重命名
-struct Value {
-    std::string opcode;
-    std::vector<int> args;
-
-    bool operator==(const Value& other) const {
-        return opcode == other.opcode && args == other.args;
-    }
-};
-
-struct ValueHash {
-    std::size_t operator()(const Value& v) const {
-        std::size_t h = std::hash<std::string>{}(v.opcode);
-        for (int arg : v.args) {
-            h ^= std::hash<int>{}(arg) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        }
-        return h;
-    }
-};
-
-struct TableEntry {
-    int num;
-    Value value;
-    std::string canonicalVar;
-    bool isConst = false;
-    int constVal = 0;
-};
-
-class AdvancedLVN {
-private:
-    std::vector<TableEntry> table;
-    std::unordered_map<std::string, int> varToNum;
-    std::unordered_map<Value, int, ValueHash> valueToNum;
-    int nextNum = 1;
-    int renameCounter = 0;
-
-    const TableEntry* findEntryByNum(int num) const {
-        for (const auto& entry : table) {
-            if (entry.num == num) return &entry;
-        }
-        return nullptr;
-    }
-
-    int getOrCreateExternalVarNum(const std::string& var) {
-        auto it = varToNum.find(var);
-        if (it != varToNum.end()) return it->second;
-
-        int num = nextNum++;
-        Value externalVal{"__param", {num}};
-        table.push_back({num, externalVal, var, false, 0});
-        valueToNum[externalVal] = num;
-        varToNum[var] = num;
-        return num;
-    }
-
-    Value canonicalize(Value v) const {
-        if ((v.opcode == "add" || v.opcode == "mul") &&
-            v.args.size() == 2 && v.args[0] > v.args[1]) {
-            std::swap(v.args[0], v.args[1]);
-        }
-        return v;
-    }
-
-    std::optional<int> tryConstantFold(const Value& v) const {
-        if (v.args.size() != 2) return std::nullopt;
-        const TableEntry* lhs = findEntryByNum(v.args[0]);
-        const TableEntry* rhs = findEntryByNum(v.args[1]);
-        if (!lhs || !rhs || !lhs->isConst || !rhs->isConst) return std::nullopt;
-
-        if (v.opcode == "add") return lhs->constVal + rhs->constVal;
-        if (v.opcode == "mul") return lhs->constVal * rhs->constVal;
-        if (v.opcode == "sub") return lhs->constVal - rhs->constVal;
-        if (v.opcode == "div" && rhs->constVal != 0) return lhs->constVal / rhs->constVal;
-        return std::nullopt;
-    }
-
-    bool isOverwrittenLater(const std::vector<Instruction>& block, size_t curIdx, const std::string& var) const {
-        for (size_t j = curIdx + 1; j < block.size(); ++j) {
-            if (block[j].dest == var) return true;
-        }
-        return false;
-    }
-
-    std::string makeFreshName(const std::string& base) {
-        return base + "_v" + std::to_string(++renameCounter);
-    }
-
-public:
-    std::vector<Instruction> optimize(const std::vector<Instruction>& block) {
-        table.clear();
-        varToNum.clear();
-        valueToNum.clear();
-        nextNum = 1;
-        renameCounter = 0;
-
-        std::vector<Instruction> result;
-
-        for (size_t i = 0; i < block.size(); ++i) {
-            const auto& inst = block[i];
-
-            // 无目标变量或有副作用的指令（如 print）：把参数重写为规范变量后保留
-            if (inst.dest.empty() || inst.hasSideEffects()) {
-                Instruction rewritten = inst;
-                for (size_t k = 0; k < rewritten.args.size(); ++k) {
-                    int argNum = getOrCreateExternalVarNum(rewritten.args[k]);
-                    rewritten.args[k] = findEntryByNum(argNum)->canonicalVar;
-                }
-                result.push_back(rewritten);
-                continue;
-            }
-
-            // 若当前变量在基本块后续会被重新赋值，提前重命名以保护旧规范变量
-            std::string targetDest = inst.dest;
-            if (isOverwrittenLater(block, i, inst.dest)) {
-                targetDest = makeFreshName(inst.dest);
-            }
-
-            // 情况 1：常量指令
-            if (inst.opcode == "const") {
-                int cval = std::stoi(inst.args[0]);
-                Value val{"const", {cval}};
-                auto it = valueToNum.find(val);
-                if (it != valueToNum.end()) {
-                    int num = it->second;
-                    varToNum[inst.dest] = num;
-                    result.push_back({targetDest, inst.type, "id", {findEntryByNum(num)->canonicalVar}});
-                } else {
-                    int num = nextNum++;
-                    table.push_back({num, val, targetDest, true, cval});
-                    valueToNum[val] = num;
-                    varToNum[inst.dest] = num;
-                    result.push_back({targetDest, inst.type, "const", {std::to_string(cval)}});
-                }
-                continue;
-            }
-
-            // 情况 2：复制指令 (id x) -> 复制传播 + 常量传播
-            if (inst.opcode == "id") {
-                int srcNum = getOrCreateExternalVarNum(inst.args[0]);
-                const TableEntry* entry = findEntryByNum(srcNum);
-                varToNum[inst.dest] = srcNum;
-                if (entry->isConst) {
-                    result.push_back({targetDest, inst.type, "const", {std::to_string(entry->constVal)}});
-                } else {
-                    result.push_back({targetDest, inst.type, "id", {entry->canonicalVar}});
-                }
-                continue;
-            }
-
-            // 情况 3：一般运算指令
-            std::vector<int> argNums;
-            std::vector<std::string> canonicalArgs;
-            for (const auto& arg : inst.args) {
-                int num = getOrCreateExternalVarNum(arg);
-                argNums.push_back(num);
-                canonicalArgs.push_back(findEntryByNum(num)->canonicalVar);
-            }
-
-            Value val = canonicalize({inst.opcode, argNums});
-
-            // 先尝试常量折叠
-            if (auto folded = tryConstantFold(val); folded.has_value()) {
-                int cval = folded.value();
-                Value cValTuple{"const", {cval}};
-                auto cit = valueToNum.find(cValTuple);
-                int num;
-                if (cit != valueToNum.end()) {
-                    num = cit->second;
-                } else {
-                    num = nextNum++;
-                    table.push_back({num, cValTuple, targetDest, true, cval});
-                    valueToNum[cValTuple] = num;
-                }
-                varToNum[inst.dest] = num;
-                result.push_back({targetDest, inst.type, "const", {std::to_string(cval)}});
-                continue;
-            }
-
-            // 查找值表中是否已存在等价计算
-            auto vit = valueToNum.find(val);
-            if (vit != valueToNum.end()) {
-                int num = vit->second;
-                const TableEntry* entry = findEntryByNum(num);
-                varToNum[inst.dest] = num;
-                result.push_back({targetDest, inst.type, "id", {entry->canonicalVar}});
-            } else {
-                int num = nextNum++;
-                table.push_back({num, val, targetDest, false, 0});
-                valueToNum[val] = num;
-                varToNum[inst.dest] = num;
-                result.push_back({targetDest, inst.type, inst.opcode, canonicalArgs});
-            }
-        }
-
-        return result;
-    }
-};
-
-int main() {
-    // 测试 1：迭代 DCE（消除链式死代码）
-    std::vector<Instruction> dceProg = {
-        {"a", "int", "const", {"5"}},
-        {"b", "int", "const", {"10"}},
-        {"c", "int", "add", {"a", "b"}},
-        {"d", "int", "mul", {"c", "c"}},
-        {"", "void", "print", {"a"}}
-    };
-    printProgram("Test 1: Original", dceProg);
-    printProgram("Test 1: After single globalDCE", globalDCE(dceProg));
-    printProgram("Test 1: After iterativeDCE", iterativeDCE(dceProg));
-
-    // 测试 2：局部 DCE（基本块内覆盖赋值）
-    std::vector<Instruction> localProg = {
-        {"x", "int", "const", {"5"}},
-        {"y", "int", "const", {"10"}},
-        {"one", "int", "const", {"1"}},
-        {"x", "int", "add", {"y", "one"}},
-        {"", "void", "print", {"x"}}
-    };
-    printProgram("Test 2: Original", localProg);
-    printProgram("Test 2: After localDCE", localDCE(localProg));
-
-    // 测试 3：LVN（CSE + 交换律 + 防覆盖重命名）+ 迭代 DCE
-    std::vector<Instruction> lvnProg1 = {
-        {"sum1", "int", "add", {"a", "b"}},
-        {"sum2", "int", "add", {"b", "a"}},
-        {"x", "int", "id", {"sum1"}},
-        {"x", "int", "mul", {"c", "d"}},
-        {"sum3", "int", "add", {"a", "b"}},
-        {"prod", "int", "mul", {"sum2", "sum3"}},
-        {"", "void", "print", {"prod"}}
-    };
-    AdvancedLVN lvn;
-    auto opt1 = lvn.optimize(lvnProg1);
-    printProgram("Test 3: Original (CSE + Commutativity + Overwrite)", lvnProg1);
-    printProgram("Test 3: After LVN", opt1);
-    printProgram("Test 3: After LVN + iterativeDCE", iterativeDCE(opt1));
-
-    // 测试 4：LVN 常量折叠 + 复制传播 + 迭代 DCE
-    std::vector<Instruction> lvnProg2 = {
-        {"x", "int", "const", {"4"}},
-        {"y", "int", "const", {"2"}},
-        {"z", "int", "add", {"x", "y"}},
-        {"z_copy", "int", "id", {"z"}},
-        {"w", "int", "mul", {"z_copy", "x"}},
-        {"", "void", "print", {"w"}}
-    };
-    auto opt2 = lvn.optimize(lvnProg2);
-    printProgram("Test 4: Original (Constant Folding)", lvnProg2);
-    printProgram("Test 4: After LVN", opt2);
-    printProgram("Test 4: After LVN + iterativeDCE", iterativeDCE(opt2));
-
-    return 0;
-}
-```
-
-### 编译命令与实测输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra lvn_dce_demo.cpp -o lvn_dce_demo && ./lvn_dce_demo` 编译运行后，实测输出如下：
-
-```text
-=== Test 1: Original ===
-  a: int = const 5
-  b: int = const 10
-  c: int = add a b
-  d: int = mul c c
-  print a
-
-=== Test 1: After single globalDCE ===
-  a: int = const 5
-  b: int = const 10
-  c: int = add a b
-  print a
-
-=== Test 1: After iterativeDCE ===
-  a: int = const 5
-  print a
-
-=== Test 2: Original ===
-  x: int = const 5
-  y: int = const 10
-  one: int = const 1
-  x: int = add y one
-  print x
-
-=== Test 2: After localDCE ===
-  y: int = const 10
-  one: int = const 1
-  x: int = add y one
-  print x
-
-=== Test 3: Original (CSE + Commutativity + Overwrite) ===
-  sum1: int = add a b
-  sum2: int = add b a
-  x: int = id sum1
-  x: int = mul c d
-  sum3: int = add a b
-  prod: int = mul sum2 sum3
-  print prod
-
-=== Test 3: After LVN ===
-  sum1: int = add a b
-  sum2: int = id sum1
-  x_v1: int = id sum1
-  x: int = mul c d
-  sum3: int = id sum1
-  prod: int = mul sum1 sum1
-  print prod
-
-=== Test 3: After LVN + iterativeDCE ===
-  sum1: int = add a b
-  prod: int = mul sum1 sum1
-  print prod
-
-=== Test 4: Original (Constant Folding) ===
-  x: int = const 4
-  y: int = const 2
-  z: int = add x y
-  z_copy: int = id z
-  w: int = mul z_copy x
-  print w
-
-=== Test 4: After LVN ===
-  x: int = const 4
-  y: int = const 2
-  z: int = const 6
-  z_copy: int = const 6
-  w: int = const 24
-  print w
-
-=== Test 4: After LVN + iterativeDCE ===
-  w: int = const 24
-  print w
-```
-
----
-
-## 十、总结与进阶练习建议
+## 九、总结与进阶练习建议
 
 ### 核心要点回顾
 1. **优化作用域分层**：局部优化盯紧单个基本块（简单高速）、全局优化俯瞰整个函数 CFG、过程间优化打通跨函数调用边界。
