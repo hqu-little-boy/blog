@@ -1,7 +1,7 @@
 ---
 author: hqu-little-boy
 pubDatetime: 2026-12-01T06:30:00Z
-title: 编译器循环优化完全指南：从自然循环、LICM、归纳变量消除、循环外提到深度学习算子融合
+title: 编译器循环优化完全指南：从硬件第一性原理、循环规范化、LICM/IVE/SCEV、依赖方向向量到算子融合与分块
 featured: false
 draft: false
 tags:
@@ -9,29 +9,28 @@ tags:
   - 编译器优化
   - 循环优化
   - 归纳变量消除
+  - 数据依赖分析
   - 循环融合
   - 深度学习编译器
-  - SSA
+  - MLIR
   - C++
   - 教程
-description: 面向初学者的编译器循环优化系统教程（基于 Cornell CS6120 Lecture 11 整理与深度扩展）。从自然循环与循环不变代码外提（LICM）回顾出发，零门槛拆解归纳变量消除（IVE）与强度削弱（把数组下标乘法变为指针递增，并结合 SSA φ 节点与复制传播/DCE 彻底清理）、循环外提（Loop Unswitching）、循环融合（Loop Fusion）合法性边界（RAW/WAR 跨迭代依赖反例）、中间数组消除与深度学习 MatMul+ReLU 算子融合，以及循环展开、循环交换（Cache 行主序局部性）、循环剥离与局部性变换；全文对每个首次出现的专业术语给出通俗解释，配备 15 张 Graphviz 与 Mermaid 可视化图表，并附完整编译实测通过的 C++17 实验源码与自查题。
+description: 面向初学者与进阶者的编译器循环优化全链路深度指南（以 Cornell CS6120 Lecture 11 为起点，系统补齐背后必学的全部体系结构、分析理论与工业实践）。从 CPU 流水线/分支预测/SIMD/内存墙等硬件第一性原理出发，详解自然循环逆向识别、Loop Rotation（while 转 do-while）、Preheader/Latch/LCSSA 循环规范化；深入 LICM 传递不变性迭代标记、投机执行安全（isSafeToSpeculativelyExecute）、别名分析与标量提升、寄存器溢出陷阱；手把手推演 SSA φ-环归纳变量识别、SCEV {base,+,step} 标量演化、多级衍生 IV 强度削弱、LFTR 终止条件替换与有符号溢出边界；吃透数据依赖分析（RAW/WAR/WAW、Bernstein 条件、依赖距离与方向向量）这一所有循环变换的统一交通规则，进而打通 Loop Unswitching、Loop Peeling、Loop Fusion vs 逆操作 Loop Fission、Roofline 算术强度与深度学习 Kernel 融合、Loop Unrolling 多路累加器拆分打破 ILP 瓶颈、Loop Interchange 合法性边界与 Loop Tiling 缓存容量计算，最后对接 LLVM Loop Pass 管线与 MLIR scf/affine 方言；全文对每个首次出现的术语给出零门槛解释，配备 18 张 Graphviz 与 Mermaid 可视化图表，附完整实测通过的 C++17 源码与 10 道自查题。
 ---
 
-> **导读**：在前面的 CS6120 系列教程中，我们已经打好了三块基石：
-> - [《编译器数据流分析完全指南》](/posts/data-flow-analysis-reaching-definitions-to-worklist-complete-tutorial/)：搞懂了数据如何在指令之间流动（可达定义、活跃变量、Worklist 算法）。
-> - [《编译器全局控制流分析与优化完全指南》](/posts/global-control-flow-analysis-dominance-loops-licm-complete-tutorial/)：用支配树（Dominator Tree）与回边定义了什么是“自然循环”，并推出了第一个循环优化——**循环不变代码外提（LICM）**。
-> - [《静态单赋值形式（SSA）与 Phi 节点插入完全指南》](/posts/ssa-static-single-assignment-phi-insertion-mlir-complete-tutorial/)：掌握了现代编译器最核心的 IR 形态 **SSA** 与 $\phi$（Phi）节点。
+> **导读**：在前面的 CS6120 系列教程中，我们已经拿下了程序优化的前三块基石：
+> - [《编译器数据流分析完全指南》](/posts/data-flow-analysis-reaching-definitions-to-worklist-complete-tutorial/)：理解了数据如何在指令之间流动（可达定义、活跃变量、Worklist 算法）。
+> - [《编译器全局控制流分析与优化完全指南》](/posts/global-control-flow-analysis-dominance-loops-licm-complete-tutorial/)：掌握了支配树（Dominator Tree）、支配边界（DF）与回边定义自然循环的骨架。
+> - [《静态单赋值形式（SSA）与 Phi 节点插入完全指南》](/posts/ssa-static-single-assignment-phi-insertion-mlir-complete-tutorial/)：打通了现代编译器 IR（LLVM IR / MLIR / Bril）的 SSA 与 $\phi$ 节点机制。
 >
-> **为什么要把宝贵的编译器工程精力重点砸在“循环”上？**
-> 计算机科学中有一条著名的经验法则（90/10 法则）：**程序 90% 的运行时间，往往消耗在不到 10% 的循环代码里。** 在科学计算、图像处理以及今天的 AI 大模型推理/训练中，绝大多数算力都花在嵌套循环上。哪怕把循环体内部省掉一条乘法指令、消掉一次分支判断、或者少读写一次片外内存，性能提升都会被循环次数放大成百上千倍。
+> 但是，只停留在“知道某个优化把 `a[i]` 变成指针递增、把 `if` 搬出循环”远远不够。在真实工程中，你很快就会被一连串更深的问题追问：
+> - 为什么编译器拿到 `while` 循环后，第一步往往先把它“拧”成 `if + do-while`（**Loop Rotation**）？什么叫 **LCSSA**？
+> - 为什么条件分支里的 `a / b` 哪怕 `a, b` 都不变也不能随便外提到循环外？面对指针 `*p = ...` 和 `*q`，**别名分析（Alias Analysis）**怎么决定能不能做 **LICM 标量提升**？外提过多会不会把寄存器撑爆导致更慢？
+> - 在 **SSA 形式**里没有 `i = i + 1`，编译器如何靠 $\phi$ 节点环和 **SCEV（标量演化）** 统一表达嵌套循环的多级归纳变量？把 `i < n` 改写成 `a_i < a_end`（**LFTR**）时，什么时候会因为整数溢出而出错？
+> - 凭什么有的循环能**融合（Fusion）**、有的不能？为什么有些情况下编译器反其道而行之，非要把一个循环**裂变（Fission）**拆成两个？判断循环融合、循环交换是否合法的**统一数学交通规则（数据依赖方向向量）**到底是什么？
+> - 循环展开只写 `sum += a[i] + a[i+1] + ...` 为什么在现代 CPU 上依然跑不满流水线？为什么深度学习编译器（MLIR / TVM / Triton）对 **Kernel 融合** 和 **Loop Tiling（分块）** 如痴如醉？
 >
-> 本文将围绕康奈尔大学经典课程 **Cornell CS6120（Lecture 11: Loop Optimizations）**，为你系统拆解经典循环优化的完整武器库：
-> 1. **自然循环与 LICM 快速回顾**：复习单入口循环骨架、`Preheader` 门厅块与循环不变代码外提的安全边界。
-> 2. **归纳变量消除（Induction Variable Elimination）与强度削弱**：看懂 `a[i]` 背后隐藏的乘法开销，如何通过三步算法（含 SSA $\phi$ 环识别）将乘法退化为指针加法递增，并用复制传播 + 死代码消除彻底清理旧变量。
-> 3. **循环外提（Loop Unswitching）**：把循环体内“与迭代无关”的 `if/else` 搬到循环外面，消除每次迭代的分支预测惩罚，为 SIMD 向量化铺平道路。
-> 4. **循环融合（Loop Fusion）与深度学习算子融合**：如何把相邻循环合二为一、彻底消灭中间数组，看透 GPU/NPU 上 **MatMul + ReLU** 融合的底层“内存墙”动机，并用真实反例拆解什么情况下融合会破坏语义（RAW / WAR 依赖冲突）。
-> 5. **其他核心循环变换全景**：**循环展开（Unrolling）**、**循环交换（Interchange）**、**循环剥离（Peeling）** 与 **局部性变换（Locality / Tiling）**。
-> 6. **完整 C++17 实验源码与自查题**：所有优化对比与反例均附带编译实测通过的 C++17 代码，并在正文中**对每一个首次出现的专业术语给出通俗解释**，搭配 **13 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码）。
+> 本文将以 **Cornell CS6120 Lecture 11（Loop Optimizations）** 为主干，把掌握循环优化所需涉及的**硬件体系结构直觉、控制流规范化、数据依赖数学理论、现代 LLVM/MLIR 工程实践**全部系统展开，对**每一个首次出现的专业术语**给出通俗解释，配备 **18 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码），文末附带**编译实测通过的完整 C++17 实验源码**与 10 道进阶自查题。
 
 ---
 
@@ -41,795 +40,1118 @@ description: 面向初学者的编译器循环优化系统教程（基于 Cornel
 
 ## 零、初学者前置核心名词速查表 & 课程勘误
 
-如果你是第一次系统学习编译器循环优化，先花 1 分钟浏览下表，建立一个直观地图。**正文中每个术语第一次出场时，我们还会结合代码和图形再细讲一遍**：
+如果你是第一次系统学习循环优化，建议先花 2 分钟扫一眼下表建立全局词汇地图。**正文中每个术语首次出现时，我们还会结合图形与代码再细讲**：
 
 | 术语 / 缩写 | 英文全称 | 通俗解释 |
 | :--- | :--- | :--- |
-| **基本块（BB）** | Basic Block | 一段**单入口、单出口、直线顺序执行**的指令序列，中间没有任何跳转或分支。 |
-| **控制流图（CFG）** | Control Flow Graph | 把基本块当成“节点”、把条件/循环跳转当成“有向箭头”画出来的程序执行地图。 |
-| **支配（Dom）** | Domination | 从函数入口到达块 $B$ 的**每一条**路径都必须经过块 $A$，称 $A$ 支配 $B$。 |
-| **回边（Back Edge）** | Back Edge | 从循环尾部跳回循环头部 $H$ 的有向边 $u \to H$，且满足 $H$ 支配 $u$。 |
-| **自然循环** | Natural Loop | 由回边定义的结构化循环：是一个**强连通**子图，且只有唯一的外部入口节点（循环头）。 |
-| **前置头块（Preheader）** | Loop Preheader | 专门插在循环头外面的“门厅块”，用来安全存放从循环里搬出来的初始化或外提代码。 |
-| **中间表示（IR）** | Intermediate Representation | 编译器内部用来分析与优化的通用代码形式；CS6120 使用的教学 IR 叫 **Bril**。 |
-| **SSA 与 $\phi$ 节点** | Static Single Assignment / Phi Node | 每个变量在代码文本中只赋值一次；在汇合点（如循环头）用 $\phi$ 节点选择来自不同前驱路径的变量版本。 |
-| **LICM** | Loop-Invariant Code Motion | **循环不变代码外提**：把循环里每次迭代结果都一模一样的计算，搬到 `Preheader` 里只算一次。 |
-| **归纳变量（IV）** | Induction Variable | 在循环中随着迭代次数按固定规律（线性/仿射规律）变化的变量，比如循环计数器 `i`。 |
-| **强度削弱** | Strength Reduction | 用**开销更低**的指令替换**开销更高**的指令（最典型：把循环里的乘法替换为加法）。 |
-| **复制传播 / DCE** | Copy Propagation / Dead Code Elimination | 复制传播把 `y = x` 后面的 `y` 直接替换成 `x`；DCE 删除结果再也没人用的废指令。 |
-| **循环外提 / 反开关** | Loop Unswitching | 把循环体里条件不随迭代变化的 `if/else` 搬到循环外面，克隆出两个无分支的干净循环。 |
-| **循环融合** | Loop Fusion | 把两个相邻且迭代结构相同的循环合并成一个，减少循环控制开销并提升数据复用。 |
-| **跨迭代依赖** | Loop-Carried Dependence | 当前迭代 $i$ 的计算依赖于另一轮迭代（如 $i-1$ 或 $i+1$）产生或读取的数据。 |
-| **Kernel 融合** | Kernel Fusion | 深度学习编译器（如 TVM/XLA/MLIR）把多个算子（如矩阵乘 + 激活函数）融合成单个 GPU/NPU 核函数，避免频繁读写显存。 |
-| **ILP** | Instruction-Level Parallelism | **指令级并行**：现代 CPU 在同一个时钟周期内同时执行多条互不依赖的指令的能力。 |
-| **空间局部性 & Cache Line** | Spatial Locality & Cache Line | CPU 缓存按“块（缓存行，通常 64 字节）”批量搬运内存；连续顺序访问数组能一次性命中缓存，跳跃访问则会频繁“未命中（Cache Miss）”。 |
+| **基本块（BB）** | Basic Block | 一段**单入口、单出口、顺序执行**的指令序列，中间没有任何跳转或分支。 |
+| **控制流图（CFG）** | Control Flow Graph | 把基本块当节点、跳转方向当有向边画出来的程序执行地图。 |
+| **支配（Dom）与回边** | Domination & Back Edge | 从入口到 $B$ 必经 $A$ 称 $A$ 支配 $B$；循环尾块跳回循环头 $H$ 且 $H$ 支配尾块的边称为回边。 |
+| **自然循环 & Preheader** | Natural Loop & Preheader | 由回边界定的单入口强连通循环；`Preheader` 是专门插在循环头外面的“门厅块”，只在入循环前执行一次。 |
+| **Loop Rotation** | Loop Rotation | **循环旋转**：把先判条件再执行的 `while` 转成“外层 Guard + 先执行后判断的 `do-while`”，方便外提与调度。 |
+| **LCSSA** | Loop-Closed SSA Form | **循环闭合 SSA**：要求循环内定义的变量离开循环时，必须在出口块套一层单参数 $\phi$ 节点，把循环内部与外部彻底解耦。 |
+| **Bril & SSA $\phi$ 节点** | Bril / Static Single Assignment | Bril 是 CS6120 使用的教学用 JSON IR；SSA 规定变量静态只赋值一次，在控制流汇合处用 $\phi$ 选值。 |
+| **LICM & 投机安全** | Loop-Invariant Code Motion | 把每次迭代结果相同的计算外提到 `Preheader`；要求要么必执行，要么**投机安全**（绝不引入除零/段错误等异常）。 |
+| **别名分析 & 标量提升** | Alias Analysis & Scalar Promotion | 判断两个指针 `*p` 和 `*q` 是否可能指向同一块内存；若无冲突，可把循环里的内存读写暂存进寄存器变量。 |
+| **寄存器压力 / 溢出** | Register Pressure / Spilling | CPU 寄存器数量有限（如 x86-64 只有 16 个通用寄存器），同时存活变量过多会被迫“溢出”写回内存栈，性能暴跌。 |
+| **归纳变量（IV）& SCEV** | Induction Variable / Scalar Evolution | 随迭代按线性规律变化的变量；LLVM 用 `SCEV` 表达式 `{base, +, step}` 统一描述嵌套循环的归纳规律。 |
+| **强度削弱 & LFTR** | Strength Reduction & Linear Function Test Replacement | 用低开销加法替代高开销乘法（如 `c*i+d` 变指针自增）；LFTR 把退出条件 `i < n` 一并替换为新变量比较，以便删掉旧 `i`。 |
+| **复制传播 / DCE** | Copy Propagation & Dead Code Elimination | 复制传播消去冗余变量代换；DCE 删除结果再没人用的死指令。 |
+| **Loop Unswitching / Peeling** | 循环外提 / 循环剥离 | Unswitching 把不变 `if` 搬出循环并克隆无分支副本；Peeling 把首尾几次特殊迭代剥到循环外，消除特判或对齐边界。 |
+| **数据依赖（RAW/WAR/WAW）** | True / Anti / Output Dependence | 两条语句访问同一内存且至少一写：先写后读（RAW）、先读后写（WAR）、先写后写（WAW）。 |
+| **依赖距离与方向向量** | Distance & Direction Vector | 用向量量化跨迭代依赖跨越了多少步（$<, =, >$），是判断融合、交换、并行化是否合法的统一数学准绳。 |
+| **Loop Fusion vs Fission** | 循环融合 vs 循环裂变 | Fusion 合并相邻同构循环减少开销与内存往返；Fission 则反过来拆开大循环以降低缓存竞争或隔离依赖拯救向量化。 |
+| **算术强度 & Roofline** | Arithmetic Intensity & Roofline Model | 每搬运 1 字节内存能做多少次浮点运算（FLOPs/Byte）；决定了算子是卡在算力（Compute-bound）还是卡在内存带宽（Memory-bound）。 |
+| **Loop Unrolling / ILP** | 循环展开 / 指令级并行 | 复制循环体减少分支并拆分累加器打破依赖链，让 CPU 多条执行流水线同时开火。 |
+| **Loop Interchange / Tiling** | 循环交换 / 循环分块 | Interchange 调整内外层循环顺序以顺着 Cache Line 连续访存；Tiling 把大矩阵切成能放进 L1 Cache/SRAM 的小块反复复用。 |
 
-下面这张全景图展示了本文各模块之间的逻辑关系：
+下面是全文八大板块的渐进式知识地图：
 
 ```mermaid
 flowchart TD
-    Root["CS6120 P11: 经典循环优化全景"] --> S1["一、基础回顾<br/>自然循环 / Preheader / LICM"]
-    Root --> S2["二、归纳变量消除 IVE<br/>基本IV / 衍生IV / 强度削弱 / 指针递增"]
-    Root --> S3["三、循环外提 Unswitching<br/>消除循环内不变分支 / 赋能向量化"]
-    Root --> S4["四、循环融合 Loop Fusion<br/>合法性依赖检查 / 中间数组消除 / AI 算子融合"]
-    Root --> S5["五、其他重要变换<br/>展开 Unrolling / 交换 Interchange / 剥离 Peeling / 局部性"]
-    Root --> S6["六、工程实践与验证<br/>依赖全景图 / C++17 实测源码 / 自查题"]
-
-    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    Root["编译器循环优化完整知识体系"] --> M1["一、硬件第一性原理<br/>流水线 / 分支预测 / SIMD / 内存墙 / Phase Ordering"]
+    M1 --> M2["二、循环识别与规范化<br/>自然循环 / Loop Rotation / Preheader / Latch / LCSSA"]
+    M2 --> M3["三、LICM 深度拆解<br/>传递不变性 / 投机安全 / 别名分析 / 标量提升 / 寄存器压力"]
+    M3 --> M4["四、归纳变量与 SCEV<br/>SSA φ-环 / {base,+,step} / 强度削弱 / LFTR 溢出边界 / DCE"]
+    M4 --> M5["五、控制流清理与向量化铺路<br/>Loop Unswitching / Loop Peeling / SIMD 解锁"]
+    M5 --> M6["六、数据依赖统一理论<br/>RAW / WAR / WAW / Bernstein 条件 / 距离与方向向量"]
+    M6 --> M7["七、Fusion vs Fission 与 AI 算子融合<br/>合法性铁律 / 标量替换 / Roofline / MLIR & Triton"]
+    M7 --> M8["八、局部性与 ILP 终极优化<br/>Unrolling 累加器拆分 / Interchange 方向向量 / Loop Tiling"]
 
     style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
-    style S1 fill:#f0fdf4,stroke:#16a34a
-    style S2 fill:#fefce8,stroke:#ca8a04
-    style S3 fill:#f3e8ff,stroke:#9333ea
-    style S4 fill:#fff7ed,stroke:#ea580c
-    style S5 fill:#ecfeff,stroke:#0891b2
-    style S6 fill:#fdf2f8,stroke:#db2777
+    style M1 fill:#f8fafc,stroke:#64748b
+    style M2 fill:#f0fdf4,stroke:#16a34a
+    style M3 fill:#fefce8,stroke:#ca8a04
+    style M4 fill:#f3e8ff,stroke:#9333ea
+    style M5 fill:#fff7ed,stroke:#ea580c
+    style M6 fill:#fef2f2,stroke:#dc2626
+    style M7 fill:#ecfeff,stroke:#0891b2
+    style M8 fill:#fdf2f8,stroke:#db2777
 ```
 
-> **课程学习贴士：CS6120 Lecture 11 常见语音转录勘误表**
+> **CS6120 Lecture 11 常见语音转录勘误表**
+> 如果你正在同步对照 Cornell CS6120 原课程英文自动字幕学习，以下 4 处 AI 语音听写错误请提前校准：
 >
-> 如果你正在结合 Cornell CS6120 课程视频和英文自动字幕（AI 转录）学习本讲，以下 4 处高频听写错误容易造成困惑，阅读前建议先核对：
->
-> | 字幕原词（AI 听写错误） | 实际课程专业术语 | 正确含义说明 |
+> | 字幕错误原词 | 真实课程术语 | 含义说明 |
 > | :--- | :--- | :--- |
-> | `"Braille"` | **Bril** | 课程使用的教学中间表示（Big Red Intermediate Language），与盲文无关 |
-> | `"find nodes"` | **phi nodes**（$\phi$ 节点） | SSA 形式中用来合并不同控制流路径变量值的特殊指令 |
-> | `"AI pointer"` | **`a_i` pointer** | 变量名 $a_i$（指向数组 `a` 第 $i$ 个元素的指针），并非人工智能指针 |
+> | `"Braille"` | **Bril** | 课程使用的教学中间表示（Big Red Intermediate Language），非盲文 |
+> | `"find nodes"` | **phi nodes**（$\phi$ 节点） | SSA 形式中在控制流汇合点合并多路径变量值的指令 |
+> | `"AI pointer"` | **`a_i` pointer** | 变量名 $a_i$（指向数组 `a` 第 $i$ 个元素的指针） |
 > | `"c plus i plus d"` | **`c * i + d`** | 衍生归纳变量的仿射线性表达式 $c \times i + d$ |
 
 ---
 
-## 一、温故知新：自然循环与循环不变代码外提（LICM）
+## 一、第一性原理：为什么编译器把 80% 的火力集中在循环上？
 
-在动手改造循环之前，编译器首先得回答一个最基础的问题：**在一堆密密麻麻的 `goto` / 跳转指令中，到底哪几块代码才算一个“循环”？**
+### 1.1 硬件微架构视角：循环踩中了 CPU/GPU 的四大命门
 
-### 1.1 什么是自然循环（Natural Loop）？
+程序优化的本质是**让软件的执行模式迎合硬件的物理脾气**。经验法则指出，**程序 90% 的执行时间集中在不到 10% 的循环热区（Hot Loops）中**。一个哪怕只有 5 行代码的循环，只要跑上 100 万次，就会将下面四种硬件成本成百万倍地放大：
 
-在编译器眼中，高级语言里的 `for`、`while`、`do-while` 编译到底层 IR 后都会变成一张**控制流图（CFG, Control Flow Graph）**——图上的节点是**基本块（Basic Block，顺序执行、无内部跳转的一小段指令）**，有向边代表跳转方向。
+1. **指令流水线与分支预测惩罚（Branch Misprediction）**：
+   现代 CPU 把每条指令拆成取指、译码、执行、访存、写回等十几级流水线（Pipeline）。遇到 `if` 分支时，CPU 必须提前“猜”往哪边跳（分支预测）。一旦猜错，整条流水线冲刷重来，白白浪费 **15～20 个时钟周期**。循环内部每次迭代都判断一个不变条件，或者循环边界条件紊乱，都会持续消耗预测表资源并阻塞流水线。
+2. **指令级并行（ILP, Instruction-Level Parallelism）与数据依赖链**：
+   现代超标量乱序 CPU 内部有多个独立的加法器、乘法器和加载单元，理论上每个周期能同时执行 4～6 条指令。但如果你的循环写成单变量串行累加 `sum += a[i]`，下一轮加法必须死等上一轮加法算出新 `sum` 才能开始，所有多余的执行单元全部在“干等”。
+3. **SIMD 向量化单元的闲置**：
+   无论是 x86 的 AVX2/AVX-512、ARM 的 NEON/SVE，还是 RISC-V 的 RVV，都支持用一条指令同时对 8 个或 16 个连续数据进行同款计算（**单指令多数据流，SIMD**）。但只要循环里横着一个 `if/else` 分支、存在跨迭代依赖，或者内存跨步跳跃访问，编译器就无法把标量循环自动打包成向量指令——算力直接打一折！
+4. **内存墙（Memory Wall）与缓存层级鸿沟**：
+   在现代计算机上，CPU 做一次寄存器加法的延迟不到 **0.3 纳秒（1 周期）**，读取 **L1 Cache（一级缓存）** 需要约 **1 纳秒（3～4 周期）**，而一旦缓存未命中被迫去 **DRAM 主存 / GPU HBM 显存**抓数据，延迟瞬间飙升到 **60～100 纳秒（200～300 周期）**！
 
-在 CFG 中，一个**自然循环（Natural Loop）**是满足以下两个严格条件的**强连通分量**（集合内任意节点都能沿循环内部路径互相到达）：
-
-1. **单入口块（Single Entry / Loop Header）**：整个循环有且仅有一个节点（称为**循环头，Header**）会接收来自循环外部的跳转边。绝不允许半路从循环外面直接跳进循环体中间。
-2. **支配约束**：从函数入口出发到达循环内任何节点，都**必须先经过循环头**（即循环头**支配（Dominates）**循环中的所有节点）。
-
-> **为什么需要前置头块（Preheader）？**
-> 假设我们要把某条初始化或外提指令放到“进入循环之前执行一次”，能直接放进循环头 `Header` 吗？**绝对不行！** 因为每次迭代通过**回边（Back Edge，从循环体尾块指回 `Header` 的边）**跳回 `Header` 时，`Header` 还会被重复执行。
-> 因此，编译器会在循环头外面专门插入一个空的基本块，称为 **Preheader（前置头块）**。所有原本从循环外部指向 `Header` 的边，统一先汇入 `Preheader`，再由 `Preheader` 唯一指向 `Header`。
-
-用 Graphviz 直观对比插入 `Preheader` 前后的自然循环骨架：
+用一张层级对比图看清硬件的速度落差与循环优化的发力点：
 
 ```graphviz
-digraph NaturalLoopPreheader {
+digraph HardwareHierarchy {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  Reg [label="CPU 寄存器 / GPU 寄存器\n~0.3 ns (1 cycle)\n容量极小 (~KB 级)", fillcolor="#f0fdf4", color="#16a34a"];
+  L1  [label="L1 Cache / NPU 片上 SRAM\n~1 ns (3~4 cycles)\n容量 ~32KB - MB 级", fillcolor="#eff6ff", color="#2563eb"];
+  L23 [label="L2 / L3 Cache\n~4 - 15 ns (12~45 cycles)\n容量 MB 级", fillcolor="#fefce8", color="#ca8a04"];
+  DRAM [label="片外主存 DRAM / HBM\n~80 - 100+ ns (200+ cycles)\n容量 GB 级（内存墙瓶颈！）", fillcolor="#fef2f2", color="#dc2626", penwidth=2];
+
+  Reg -> L1 [label="标量替换 / 寄存器复用"];
+  L1 -> L23 [label="Loop Tiling 分块"];
+  L23 -> DRAM [label="Loop Interchange / Kernel Fusion\n把访存尽可能挡在片上！"];
+}
+```
+
+### 1.2 编译优化管线（Phase Ordering）中的位置
+
+循环优化不是孤立的“单兵作战”，它必须站在其他基础分析 Pass 的肩膀上。在标准编译管线中，循环优化通常处于**中端（Middle-end）IR 优化的核心位置**：
+
+```mermaid
+flowchart LR
+    P1["1. 构建 CFG 与支配树<br/>识别自然循环与回边"] --> P2["2. 构造 SSA 形式<br/>插入 φ 节点并变量重命名"]
+    P2 --> P3["3. 循环规范化<br/>LoopRotate / Preheader / LCSSA"]
+    P3 --> P4["4. 别名分析 & 数据依赖分析<br/>证明指针不冲突、依赖距离合法"]
+    P4 --> P5["5. 核心循环优化集群<br/>LICM / IVE / Unswitch / Fusion / Tiling / Vectorize"]
+    P5 --> P6["6. 收尾清理 Pass<br/>Copy Prop / DCE / 寄存器分配"]
+
+    style P3 fill:#fefce8,stroke:#ca8a04
+    style P5 fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
+    style P6 fill:#f3e8ff,stroke:#9333ea
+```
+
+---
+
+## 二、前置必修课：自然循环识别与循环规范化（Loop Canonicalization）
+
+教科书里的循环总是长得整整齐齐，但编译器从源码（或 `goto`、多 `break`/`continue` 语句）直接生成的底层 CFG 往往千奇百怪。如果直接在这种杂乱的图上写优化 Pass，每个 Pass 都要写几百行 `if` 特判各种畸形边界。
+
+因此，现代编译器（如 LLVM）在做任何实质优化前，都要做两件事：**精准识别循环**，以及**把循环“整形”成标准规范形态**。
+
+### 2.1 回边、自然循环与逆向搜索算法
+
+复习我们在[全局控制流分析教程](/posts/global-control-flow-analysis-dominance-loops-licm-complete-tutorial/)建立的严谨定义：
+
+- **回边（Back Edge）**：CFG 中一条有向边 $u \to h$，如果满足**目标节点 $h$ 支配（Dominates）源节点 $u$**（即从函数入口到达 $u$ 的每一条路径都必经 $h$），则 $u \to h$ 是一条回边，$h$ 称为**循环头（Header）**。
+- **自然循环（Natural Loop）**：由某条回边 $u \to h$ 唯一界定的最小强连通子图，且保证 **$h$ 是唯一外部入口**（不存在从循环外面不经 $h$ 直接跳入循环体中间的边——存在这种多入口的图称为**不可规约 CFG / Irreducible CFG**，通常由畸形的 `goto` 产生）。
+
+**给定一条回边 $u \to h$，编译器怎么自动把属于这个循环的所有基本块找出来？**
+算法极其优雅——**从 $u$ 出发沿前驱边逆向搜索（DFS/BFS），碰到 $h$ 就停下**：
+1. 初始化集合 $Loop = \{h, u\}$；如果 $u \neq h$，把 $u$ 压入工作栈 `Worklist`。
+2. 每次从栈中弹出节点 $m$，遍历 $m$ 的所有**前驱节点（Predecessors）** $p$：
+   - 如果 $p \notin Loop$，将 $p$ 加入 $Loop$ 并压入栈中（由于 $h$ 支配 $u$，逆向走绝不会绕过 $h$ 跑到函数入口，必然被 $h$ 完美挡住！）。
+3. 栈空即得到完整自然循环块集合 $Loop$。
+
+> **工程细节**：如果有两条不同的回边 $u_1 \to h$ 和 $u_2 \to h$ 共享同一个循环头 $h$（例如循环里有 `continue` 跳回头部），工业编译器通常会先把它们的尾块合并或视为同一个大循环。面对多层嵌套循环时，编译器按**循环嵌套树（Loop Nest Tree）自底向上（从最内层循环向外层循环）**逐层优化——这样内层外提出来的东西，还有机会被外层再外提一次！
+
+```graphviz
+digraph NaturalLoopSearch {
+  rankdir=TB;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  Entry [label="函数入口 Entry", fillcolor="#f8fafc", color="#64748b"];
+  H [label="Header h（支配 u）\n逆向搜索碰见 h 即停！", fillcolor="#eff6ff", color="#2563eb", penwidth=2];
+  B1 [label="Body 1\n<- Step 2 沿前驱搜到", fillcolor="#fefce8", color="#ca8a04"];
+  B2 [label="Body 2\n<- Step 2 沿前驱搜到", fillcolor="#fefce8", color="#ca8a04"];
+  U  [label="Latch u（回边起点）\n<- Step 1 从 u 起步", fillcolor="#f3e8ff", color="#9333ea"];
+  Exit [label="Exit（不在逆向搜路上，不属于循环）", fillcolor="#f0fdf4", color="#16a34a"];
+
+  Entry -> H;
+  H -> B1;
+  H -> B2;
+  B1 -> U;
+  B2 -> U;
+  H -> Exit;
+  U -> H [label="回边 u -> h", color="#dc2626", fontcolor="#dc2626", penwidth=1.8];
+}
+```
+
+---
+
+### 2.2 规范循环的五大标准化组件（为什么需要 Loop Rotation 与 LCSSA？）
+
+把自然循环找出来后，编译器会紧接着对它做**循环规范化（Loop Canonicalization）**，整理出下面五个标准结构：
+
+1. **Loop Guard（循环守卫块）**：外层的 `if (n > 0)` 检查，确保进入循环体时至少会执行一次。
+2. **Preheader（前置头块）**：位于循环外部、唯一指向 `Header` 的门厅块。所有外部入边统一汇聚于此，确保外提代码**只执行一次**。
+3. **Header（循环头）**：唯一支配整个循环的入口节点，存放循环变量合并的 $\phi$ 节点。
+4. **Latch（锁存块）**：回边的起点（即循环体的最后一个块），负责执行步长递增（如 `i++`）和退出条件判断并决定是否跳回 `Header`。
+5. **Dedicated Exit Blocks（专用退出块）**：所有从循环内部跳出的边指向的外部基本块，且**这些退出块不能有来自循环外部的入边**（保证外部代码与循环退出路径隔离）。
+
+#### 关键变换 A：为什么编译器要把 `while` 旋转成 `do-while`？（Loop Rotation）
+
+思考一个极其经典的问题：为什么我们平时写的 `for (int i = 0; i < n; i++)` 或 `while (i < n)`，在编译器内部看其实**特别难优化**？
+
+观察普通的 `while (i < n)` 循环结构：
+- 入口先到 `Header`，执行条件判断 `i < n`；
+- 如果不成立，直接退出循环（这意味着 `Body` 可能一次都不执行！）；
+- `Body` 里的指令（比如 `int val = a / b;`）**并不支配循环出口**（因为可能 `i >= n` 一开始就退出了），导致 LICM 不敢轻易把危险指令外提到 `Preheader`！
+- 而且每轮迭代都要经历两次跳转（`Header -> Body` 条件跳，`Body -> Header` 无条件跳）。
+
+于是 LLVM/GCC 会执行 **Loop Rotation（循环旋转）**：把“先判断、再干活”的 `while` 结构，旋转成“**外层 Guard 先判一次是否进门 $\to$ 进门后变成先干活、末尾再判断的 `do-while`**”！
+
+用 Graphviz 直观对比 Loop Rotation 前后的结构巨变：
+
+```graphviz
+digraph LoopRotation {
   rankdir=TB;
   node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
   edge [fontname="sans-serif", fontsize=10];
 
   subgraph cluster_before {
-    label="插入 Preheader 前（多个外部入口直接指入 Header）";
+    label="旋转前（标准 while 形态：Header 每次拦截，Body 不支配出口）";
     style="rounded,dashed";
-    color="#94a3b8";
+    color="#dc2626";
 
-    E1 [label="外部块 Entry1", fillcolor="#f8fafc", color="#64748b"];
-    E2 [label="外部块 Entry2", fillcolor="#f8fafc", color="#64748b"];
-    H1 [label="Header (循环头)\n条件检查 i < n", fillcolor="#eff6ff", color="#2563eb"];
-    B1 [label="Body (循环体)\n...回边跳回 Header...", fillcolor="#fefce8", color="#ca8a04"];
-    X1 [label="Exit (循环出口)", fillcolor="#f0fdf4", color="#16a34a"];
+    PH1 [label="Preheader", fillcolor="#f3e8ff", color="#9333ea"];
+    H1  [label="Header\n判断 i < n ?", fillcolor="#eff6ff", color="#2563eb"];
+    B1  [label="Body + Latch\nval = a / b  (不支配 Exit!)\ni++; br Header", fillcolor="#fef2f2", color="#dc2626"];
+    X1  [label="Exit", fillcolor="#f0fdf4", color="#16a34a"];
 
-    E1 -> H1;
-    E2 -> H1;
+    PH1 -> H1;
     H1 -> B1 [label="true"];
-    H1 -> X1 [label="false"];
-    B1 -> H1 [label="回边 (Back Edge)", color="#dc2626", fontcolor="#dc2626"];
+    H1 -> X1 [label="false (可能0次就退出)"];
+    B1 -> H1 [label="无条件跳回"];
   }
 
   subgraph cluster_after {
-    label="插入 Preheader 后（外提代码的唯一安全门厅）";
+    label="旋转后（Guard + do-while 形态：Body 成为 Header 且必执行，Latch 兼任判断）";
+    style="rounded,dashed";
+    color="#16a34a";
+
+    G2  [label="Loop Guard\nif (0 < n) ?\n（只查一次能否进门）", shape=diamond, fillcolor="#fff7ed", color="#ea580c"];
+    PH2 [label="Preheader\n（安全外提！已知必进循环！）", fillcolor="#f3e8ff", color="#9333ea"];
+    BL2 [label="Header + Body + Latch\nval = a / b  (支配所有 Exit!)\ni++; if (i < n) br self", fillcolor="#f0fdf4", color="#16a34a", penwidth=2];
+    X2  [label="Dedicated Exit", fillcolor="#ecfeff", color="#0891b2"];
+
+    G2 -> PH2 [label="true"];
+    G2 -> X2  [label="false (直接绕过)"];
+    PH2 -> BL2;
+    BL2 -> BL2 [label="条件回边 (仅 1 次跳转！)", color="#2563eb"];
+    BL2 -> X2  [label="false"];
+  }
+}
+```
+
+看清这个神来之笔了吗？旋转之后：
+1. 只要过了 `Guard` 进入 `Preheader`，**循环体保证至少执行 1 次**！`Preheader` 彻底支配循环内部且与循环体等价执行，LICM 再也不用担心“原本循环跑 0 次、外提却多算了 1 次导致除零崩溃”！
+2. 原来每轮需要 **2 次跳转**（1 次条件跳 + 1 次无条件回跳），现在合并成末尾 **1 次条件回边跳转**，顺便省了一半跳转指令！
+
+#### 关键变换 B：什么是 LCSSA（Loop-Closed SSA，循环闭合 SSA）？
+
+**LCSSA** 是 LLVM 循环优化架构的另一条铁律：**任何在循环内部定义的 SSA 变量，如果要在循环外部被使用，不能直接跨过循环边界去引用它，必须在循环的专用退出块（Dedicated Exit Block）开头插入一个“单参数 $\phi$ 节点”把它包裹起来**。
+
+```text
+// 普通 SSA：Exit 块直接使用循环内部定义的 %x
+loop_body:
+  %x = add %i, 1
+  br cond, loop_body, exit
+exit:
+  %y = mul %x, 2      // 直接跨界引用了循环内部变量 %x
+
+// LCSSA 形态：在 Dedicated Exit 插入单入口 φ 节点把 %x “接力棒式”传出
+exit:
+  %x.lcssa = phi [ %x, %loop_body ]
+  %y = mul %x.lcssa, 2
+```
+
+> **初学者疑惑：只有 1 个前驱，插个 `phi [%x, %loop_body]` 不是多此一举吗？**
+> 一点都不多余！当编译器要对循环做**循环展开、循环克隆（Unswitching）或循环删除**时，只要改写 `exit` 块里那几个集中的 `.lcssa` $\phi$ 节点，循环体里面不管怎么复制几份、改名成 `%x.1, %x.2`，**循环外面千百行代码的 Def-Use 引用都完全不用全局重修**！LCSSA 用极小的代价实现了循环内外的**模块化隔离**。
+
+```graphviz
+digraph LCSSABoundary {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_loop {
+    label="循环内部（Loop Body：可任意展开、克隆、重命名）";
     style="rounded,dashed";
     color="#2563eb";
-
-    E3 [label="外部块 Entry1", fillcolor="#f8fafc", color="#64748b"];
-    E4 [label="外部块 Entry2", fillcolor="#f8fafc", color="#64748b"];
-    PH [label="Preheader (门厅块)\n只执行一次！放置外提指令", fillcolor="#f3e8ff", color="#9333ea", penwidth=2];
-    H2 [label="Header (循环头)\n条件检查 i < n", fillcolor="#eff6ff", color="#2563eb"];
-    B2 [label="Body (循环体)", fillcolor="#fefce8", color="#ca8a04"];
-    X2 [label="Exit (循环出口)", fillcolor="#f0fdf4", color="#16a34a"];
-
-    E3 -> PH;
-    E4 -> PH;
-    PH -> H2;
-    H2 -> B2 [label="true"];
-    H2 -> X2 [label="false"];
-    B2 -> H2 [label="回边 (Back Edge)", color="#dc2626", fontcolor="#dc2626"];
+    L1 [label="Loop Body\n%x = add %i, 1", fillcolor="#eff6ff", color="#2563eb"];
   }
+
+  Exit [label="Dedicated Exit 门禁\n%x.lcssa = phi [ %x, %Loop ]\n（循环内外唯一接口！）", fillcolor="#f3e8ff", color="#9333ea", penwidth=2];
+  Out1 [label="外部使用 1\n%y = mul %x.lcssa, 2", fillcolor="#f0fdf4", color="#16a34a"];
+  Out2 [label="外部使用 2\n%z = add %x.lcssa, 5", fillcolor="#f0fdf4", color="#16a34a"];
+
+  L1 -> Exit [label="退出边"];
+  Exit -> Out1;
+  Exit -> Out2;
 }
 ```
 
 ---
 
-### 1.2 循环不变代码外提（LICM）
+## 三、循环不变代码外提（LICM）深层机制
 
-**循环不变代码外提（LICM, Loop-Invariant Code Motion）** 的核心直觉非常简单：**如果在循环里面有一句计算，无论循环跑第 1 遍还是第 1000 遍，它的输入和输出结果都完全一模一样，那就干脆把它搬到 `Preheader` 里只算 1 次。**
+有了规范化循环骨架（`Preheader` + `Dedicated Exit` + `LCSSA`），我们现在可以把 LICM 从第 1 节的入门示例升级到工业级编译器水准。
 
-不过，“搬代码”绝不能瞎搬。一条指令 `x = a * b` 要能安全地外提到 `Preheader`，必须同时守住以下几条底线：
+### 3.1 传递性不变标记算法（Fixed-Point Worklist）
 
-1. **指令是循环不变的（Loop-Invariant）**：它的所有操作数要么是常量、要么定义在循环外部，要么本身也是另一条已经确认“循环不变”的指令。
-2. **唯一定义且支配所有使用**：变量 `x` 在循环内没有被其他语句重复定义，且定义点支配循环内所有使用 `x` 的地方。
-3. **安全性（要么必执行，要么无副作用）**：如果 `x = a / b` 位于循环里一个很少触发的 `if` 分支里，而当 `b == 0` 且循环根本不进这个分支时，贸然把它外提到 `Preheader` 就会在运行时凭空触发“除零崩溃”！因此，外提通常要求**该语句所在的基本块支配循环的所有出口**（保证循环一旦进入就必定执行它），或者指令本身保证绝不产生异常/内存副作用。
+循环里不仅直接用到外部变量的指令是不变的，**用到了“刚刚被认定为不变的指令”的结果的指令，也会产生连锁反应变成不变的**！例如：
+
+```text
+// 循环外定义了 a, b, c
+loop:
+  x = a + b        // 第 1 轮发现：a, b 在循环外 -> x 是循环不变量！
+  y = x * 2        // 第 2 轮发现：x 已被标记为不变，2 是常量 -> y 也变成不变量！
+  z = y + c        // 第 3 轮发现：y 不变，c 在外部 -> z 也变成不变量！
+  arr[i] = z
+```
+
+因此，编译器识别循环不变指令使用**不动点迭代算法**：
+1. 扫描循环内所有指令：若操作数全部是常量或定义在循环外，将该指令标记为 `Invariant`。
+2. 循环迭代扫描（或通过 Def-Use 链触发 Worklist）：只要发现某条指令的所有操作数要么在循环外、要么已被标记为 `Invariant`（且该指令不是 $\phi$ 节点或副作用指令），就把它也标记为 `Invariant`。
+3. 直到没有新指令被加入 `Invariant` 集合为止（到达不动点）。
+
+---
+
+### 3.2 安全性三大铁律与投机执行（Speculation Safety）
+
+标记出“不变”只是第一步，**“不变”绝不等于“能外提”**！
+
+看下面这个经典危险示例：
 
 ```cpp
-// 优化前：每次迭代重复计算 a * b
 for (int i = 0; i < n; i++) {
-    int val = a * b;        // a 和 b 在循环内从未被修改 -> 循环不变量
-    sum += arr[i] + val;
-}
-
-// 优化后（LICM）：外提到 Preheader，n 次乘法缩减为 1 次
-int val = a * b;            // 位于 Preheader
-for (int i = 0; i < n; i++) {
-    sum += arr[i] + val;
+    if (b != 0) {
+        int q = a / b;   // 1. a 和 b 都不在循环内修改，因此 q 是循环不变量！
+        sum += arr[i] + q;
+    }
 }
 ```
 
-用 Graphviz 看清 LICM 搬运指令的精确位置以及“安全边界”：
+如果在 **Loop Rotation** 之后或者因为内部有个 `if (b != 0)`，导致 `q = a / b` 所在的基本块**没有支配循环的所有出口（或者在条件分支里面，运行时可能根本不会执行到它）**，贸然把 `q = a / b` 提到 `Preheader` 会发生什么？
+当输入 `b == 0` 时，原程序安全跳过 `if`，正常运行；优化后的程序却在 `Preheader` 直接执行 `a / 0`，**当场触发硬件除零异常（SIGFPE）崩溃！**
+
+因此，LICM 在移动指令 $I$ 到 `Preheader` 之前，必须通过**安全门禁二选一检查**：
+
+1. **条件 A（Guaranteed to Execute / 必执行检查）**：指令 $I$ 所在的基本块**支配循环的所有出口块（Dominates all exit blocks）**，并且它前面没有可能抛异常或死循环的阻塞点——即只要进入了循环，这次迭代**100% 一定会执行到 $I$**（注意 Loop Rotation 已经帮我们在 `n > 0` 时满足了入口首轮必执行）。
+2. **条件 B（Safe to Speculate / 投机安全检查）**：即便 $I$ 在条件分支里不一定执行，只要这条指令本身**绝对不会产生任何异常、陷阱（Trap）或内存副作用**（例如纯整数加减乘 `a + b`、`a * b`，在 LLVM 中由 `isSafeToSpeculativelyExecute(I)` 判定），就可以大胆把它“投机地（Speculatively）”外提到 `Preheader`——哪怕最后分支没进去，多算了一次安全的乘法也不会出错！
+
+> **特别提醒**：整数除法（`sdiv/udiv`）、取模（`srem`）、指针解引用（`load` 一个可能为 `nullptr` 或越界的地址）、浮点异常指令、以及任何带有函数调用副作用（`call`）的指令，**全部不属于“投机安全”指令**！
+
+---
+
+### 3.3 指针与内存外提：别名分析（Alias Analysis）与标量提升（Scalar Promotion）
+
+初学者写 C/C++ 时，循环里常常不是局部变量 `sum`，而是直接累加进指针或全局变量里：
+
+```cpp
+void accumulate(int* arr, int n, int* out_sum) {
+    for (int i = 0; i < n; i++) {
+        *out_sum += arr[i];   // 每轮都要：读内存 *out_sum -> 加 arr[i] -> 写回内存 *out_sum！
+    }
+}
+```
+
+这段代码慢得惊人：因为每一轮循环都要对 `*out_sum` 做一次内存 `Load` 和一次内存 `Store`！能不能把 `*out_sum` 提到循环外，变成一个放在 CPU 寄存器里的局部变量 `tmp`，等循环全部跑完后再写回 `*out_sum` 一遍（这叫**标量提升 / Scalar Promotion**）？
+
+**编译器卡在哪里？**
+卡在**指针别名（Pointer Aliasing）**问题上！如果调用者传进来的指针 `out_sum` 恰好指向数组 `arr` 里面的某一个元素（比如 `accumulate(a, 10, &a[3])`），那么循环中 `arr[i]` 的读和 `*out_sum` 的写就互相踩踏（**May-Alias，可能别名**），此时把 `*out_sum` 缓存在寄存器里延迟写回就会彻底算错！
+
+只有当编译器通过以下手段之一**证明 `out_sum` 与 `arr` 绝对不会重叠（No-Alias）**：
+- 使用了 C99/C++ 扩展关键字 **`__restrict`**（程序员向编译器立军令状：两个指针绝不指向同一块重叠内存）；
+- 基于类型别名分析（**TBAA**, Type-Based Alias Analysis，例如 `float*` 和 `int*` 按严格别名规则不重叠）；
+- 运行时版本化（**Runtime Alias Check**）：在循环前加一句 `if (out_sum < arr || out_sum >= arr + n)`，走标量提升快速通道，否则走慢速保底通道。
+
+一旦证明 `No-Alias`，LICM 就能把内存读写华丽变身为寄存器操作：
+
+```cpp
+// 经过 LICM Scalar Promotion 优化后（仅需 1 次 Load + 1 次 Store！）
+int tmp = *out_sum;        // Preheader: 读一次内存进寄存器
+for (int i = 0; i < n; i++) {
+    tmp += arr[i];         // 全程寄存器累加！
+}
+*out_sum = tmp;            // Dedicated Exit: 退出时写回一次内存
+```
+
+用 Graphviz 梳理完整的 LICM 工程决策树：
 
 ```graphviz
-digraph LICMSafety {
+digraph LICMDecisionTree {
   rankdir=TB;
   node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
   edge [fontname="sans-serif", fontsize=10];
 
-  subgraph cluster_licm {
-    label="LICM 代码外提：把循环不变计算搬到 Preheader";
-    style="rounded,dashed";
-    color="#2563eb";
+  Start [label="候选指令 I 在循环内", fillcolor="#eff6ff", color="#2563eb"];
+  Inv   [label="所有操作数是常量 / 循环外 / 已标记不变量？", shape=diamond, fillcolor="#fefce8", color="#ca8a04"];
+  Mem   [label="是否涉及内存读写 (Load/Store)？", shape=diamond, fillcolor="#fff7ed", color="#ea580c"];
+  Alias [label="别名分析证明循环内无冲突写 (No-Alias)？", shape=diamond, fillcolor="#f3e8ff", color="#9333ea"];
+  Safe  [label="支配所有循环出口（必执行）\nOR 投机安全（isSafeToSpeculativelyExecute）？", shape=diamond, fillcolor="#ecfeff", color="#0891b2"];
+  RegP  [label="是否过度增加寄存器压力（溢出风险）？", shape=diamond, fillcolor="#f8fafc", color="#64748b"];
+  Hoist [label="允许外提到 Preheader\n（若是唯一累加内存可做标量提升到 Exit）", fillcolor="#f0fdf4", color="#16a34a", penwidth=2];
+  Keep  [label="保留在原循环内，不可外提", fillcolor="#fef2f2", color="#dc2626"];
 
-    PH [label="Preheader（循环外，只执行 1 次）\nval = a * b  <-- 安全外提到这里！", fillcolor="#f0fdf4", color="#16a34a", penwidth=2];
-    H  [label="Header: i < n ?", fillcolor="#eff6ff", color="#2563eb"];
-    B  [label="Loop Body\n(原 val = a * b 已删除)\nsum += arr[i] + val", fillcolor="#fefce8", color="#ca8a04"];
-    Warn [label="反例警示（不可盲目外提）：\nif (b != 0) q = a / b;\n若外提到 Preheader，当 b == 0 且本不进分支时\n会凭空触发除零崩溃！", fillcolor="#fef2f2", color="#dc2626"];
-
-    PH -> H;
-    H -> B [label="true"];
-    B -> H [label="back edge"];
-    H -> Warn [style=invis];
-  }
+  Start -> Inv;
+  Inv -> Keep [label="否"];
+  Inv -> Mem  [label="是"];
+  Mem -> Alias [label="是 (内存指令)"];
+  Mem -> Safe  [label="否 (纯计算指令)"];
+  Alias -> Keep [label="May-Alias"];
+  Alias -> Safe [label="No-Alias"];
+  Safe -> Keep  [label="均不满足"];
+  Safe -> RegP  [label="满足"];
+  RegP -> Hoist [label="可控"];
+  RegP -> Keep  [label="寄存器严重溢出则放弃"];
 }
 ```
 
+### 3.4 警惕过犹不及：寄存器压力与溢出（Register Spilling）陷阱
+
+初学者常以为“外提越多越快”，但在真实硬件上这是一个经典误区。假设某个复杂循环里有 30 个微不足道但各不相同的循环不变地址偏移（比如 `base + 4`, `base + 8`, ...），如果 LICM 把这 30 个数全提到 `Preheader`：
+- 它们在整个循环执行期间**全都同时处于“活跃（Live）”状态**！
+- x86-64 只有 16 个通用寄存器（ARM64 有 31 个）。一旦同时活跃的变量超过物理寄存器总数，寄存器分配器（Register Allocator）被迫触发 **Register Spilling（寄存器溢出）**——把多余变量暂存回内存栈帧（Stack），每次用再从栈内存读回来！
+- **结果变成**：本来在循环内用一条便宜的 `lea` 加法指令 1 周期就能算出来的地址，外提后反而变成了花好几个周期去读栈内存（**Rematerialization / 重物质化**技术就是为了在后端再把它拆回循环内部重新计算！）。
+
 ---
 
-## 二、归纳变量消除（Induction Variable Elimination）
+## 四、归纳变量消除（IVE）、强度削弱与标量演化（SCEV）
 
-LICM 解决的是“**完全不变**”的计算，但现实代码里更多的是“**随循环规律变化**”的计算——最典型的就是数组下标访问。
+理解了 LICM，我们进入本讲的重头戏之一：**归纳变量消除（Induction Variable Elimination）** 与 **强度削弱（Strength Reduction）**。
 
-### 2.1 背景与动机：`a[i]` 背后隐藏的乘法账单
+### 4.1 为什么 `a[i]` 隐藏着乘法？强度削弱的本质
 
-初学者写 C/C++ 或 Python 时，看到 `a[i]` 往往觉得只是一次简单的“取第 `i` 个元素”。但在汇编与机器码视角下，内存是一维线性排列的字节数组，**CPU 并不认识方括号 `[]`**。
-
-对于一个类型为 `int`（占 4 字节）的数组 `a`，访问 `a[i]` 在底层等价于下面的地址计算：
+高级语言里的数组下标 `a[i]` 在底层内存模型中是一维字节地址偏移：
 
 $$\text{address}(a[i]) = \text{base\_address}(a) + i \times \text{stride}$$
 
-其中 $\text{stride}$（**步幅/跨距**）等于单个元素的字节大小（例如 `sizeof(int) = 4`）。这意味着：
+对于 `int a[]`，步幅 $\text{stride} = \text{sizeof(int)} = 4$；对于二维矩阵 `mat[i][j]`（列数为 `COLS`），$\text{address}(\text{mat}[i][j]) = \text{base} + (i \times \text{COLS} + j) \times 4$。
 
-- 每次循环迭代访问一次 `a[i]`，CPU 都必须先做**一次整数乘法**（$i \times 4$），再做**一次地址加法**（$\text{base} + \text{offset}$）！
-- 如果是多维数组 `mat[i][j]`，甚至每次都要算 $(i \times \text{COLS} + j) \times \text{stride}$。
+每次访问都要计算乘法 $i \times \text{stride}$。虽然部分现代 CPU 地址生成单元（AGU）支持简单的 $\times 2, \times 4, \times 8$ 移位寻址模式，但一旦步幅是非 2 的幂（例如结构体数组 `struct Pixel { uint8_t r, g, b; }`，$\text{stride} = 3$；或者运行时传入的动态步幅 `stride = N`，以及外层循环的 `i * COLS`），硬件就必须老老实实调用整数乘法器！
 
-在硬件电路里，乘法器的延迟和功耗通常比加法器高得多（尤其在一些轻量级嵌入式 RISC-V 核或定点硬件单元上）。有没有办法**把循环里的乘法彻底变成加法**？
-
-这就是编译器中最经典的优化之一——**强度削弱（Strength Reduction）** 与 **归纳变量消除（IVE, Induction Variable Elimination）**：把“每次从零算 $a + i \times 4$”变成“维护一个指针变量 `a_i`，每次迭代只让它往前挪 4 个字节（`a_i += 4`）”。
+**强度削弱（Strength Reduction）**的核心哲学就是：**用代价低的运算（加法递增）替代代价高的运算（乘法）**。
 
 ---
 
-### 2.2 什么是归纳变量？基本 vs 衍生
+### 4.2 基本归纳变量（BIV）、衍生归纳变量（DIV）与 SSA $\phi$ 环
 
-要让编译器自动完成这一变换，必须先给出精确的数学分类：
+回顾严谨的代数定义：
 
-#### 1）基本归纳变量（Basic Induction Variable, BIV）
+1. **基本归纳变量（Basic Induction Variable, BIV）**：
+   循环中唯一定义、且更新形式为 $i = i + e$（$e$ 为循环不变量）的变量。
+   - **SSA 形态识别**：在 SSA（如 LLVM IR / Bril）中不存在自我覆写，基本归纳变量表现为一个**穿过循环头 $\phi$ 节点的闭环**：
+     - `Header`: `i_1 = phi(preheader: i_0, latch: i_2)`
+     - `Latch`: `i_2 = i_1 + e`（$e$ 不在循环内修改）
+2. **衍生归纳变量（Derived Induction Variable, DIV）**：
+   可以表示为基本归纳变量 $i$（或另一个已识别的衍生归纳变量 $j'$）的**仿射线性函数（Affine Function）**的变量：
+   $$j = c \times i + d$$
+   其中 $c$（系数）与 $d$（偏移）均为循环不变量。
 
-如果在循环中，变量 $i$ 满足以下两个条件，它就是**基本归纳变量**：
-- $i$ 在循环内部**恰好只被重新定义一次**；
-- 它的更新形式为：$$i = i + e \quad \text{（或 } i = i - e \text{）}$$ 其中步长 $e$ 是一个**循环不变量**（可以是常数如 `1`，也可以是循环前算好的变量 `step`）。
+#### 多级衍生归纳变量链（IV Family Tree）
+
+现实程序往往不是只有一层 `j = c * i + d`，而是层层嵌套衍生，形成一棵**以 BIV 为根的归纳变量家族树**：
 
 ```text
-// 典型的基本归纳变量
-i = i + 1       // e = 1（常量，循环不变）
-i = i + step    // e = step（在循环内不被修改，循环不变）
+i_1 = phi(0, i_2); i_2 = i_1 + 1      <-- 基本归纳变量 (BIV): 步长 e = 1
+  ├── j = 4 * i_1 + 10                <-- 一级衍生 IV: 初值 10, 步长 4*1 = 4
+  │     └── k = 2 * j + 5             <-- 二级衍生 IV: 展开即 k = 8*i_1 + 25, 初值 25, 步长 2*4 = 8
+  └── a_i = base + i_1 * stride       <-- 指针衍生 IV: 初值 base, 步长 stride
 ```
 
-> **重要细节：在 SSA 形式下如何识别基本归纳变量？**
-> 回想我们在 [SSA 专题教程](/posts/ssa-static-single-assignment-phi-insertion-mlir-complete-tutorial/) 里学过的规则：**SSA 中每个变量只能赋值一次，所以不可能写出 `i = i + 1` 这种“自己覆写自己”的语句！**
->
-> 在 SSA（或 Bril / LLVM IR）中，基本归纳变量表现为一个**穿过 $\phi$ 节点的环**：
-> - 在循环头 `Header`：`i_1 = phi(preheader: i_0, body: i_2)`
-> - 在循环体 `Body`：`i_2 = i_1 + e`（`e` 为循环不变量）
->
-> 编译器正是通过**追踪 $\phi$ 节点的数据流环路**，识别出 `i_1` 和 `i_2` 构成了“跨迭代等差递增”的基本归纳变量！
+通过递归代入，任何多级衍生归纳变量都能统一展开成相对于根 BIV 的 $(c_{\text{eff}}, d_{\text{eff}})$ 系数对！
 
-用 Graphviz 直观画出非 SSA 与 SSA 下的基本归纳变量结构：
+---
+
+### 4.3 现代编译器的统一武器：SCEV（标量演化，Scalar Evolution）
+
+在教科书早期算法里，识别 `i = i + 1`、`j = 4 * i + 10`、`k = 2 * j + 5` 需要写繁琐的模式匹配规则。而在现代 **LLVM** 中，所有这些分析全部由一个极其强大的核心引擎统一接管——**标量演化（SCEV, Scalar Evolution）**。
+
+**SCEV 的核心思想非常直观：把循环里的标量变量，直接抽象成关于“循环迭代次数 $k = 0, 1, 2, \dots$”的数学递归表达式！**
+
+其中最核心的节点叫 **加法递归表达式（AddRecExpr）**：
+
+$$\{\text{start},\ +,\ \text{step}\}_L$$
+
+它的含义是：**在循环 $L$ 中，第 $k$ 轮迭代（从 0 开始）该变量的值等于 $\text{start} + k \times \text{step}$**！
+
+看看刚才那整棵归纳变量家族树，在 SCEV 眼里瞬间变得多么干净：
+- 基本归纳变量 `i`（初值 0，步长 1）：`{0, +, 1}_L`
+- 一级衍生 `j = 4 * i + 10`：直接按线性算子乘 4 加 10 $\implies$ `{10, +, 4}_L`
+- 二级衍生 `k = 2 * j + 5`：直接把 `{10, +, 4}_L` 乘 2 加 5 $\implies$ `{25, +, 8}_L`
+- 数组指针 `a_i = base + i * stride`：`{base, +, stride}_L`
+
+**看到了吗？SCEV 把模式识别变成纯粹的代数运算！** 只要一个变量的 SCEV 表达式是一个 `AddRecExpr`，编译器立刻就知道它的精确初值 `start` 和精确步长 `step`，无需关心它中间经过了多少层嵌套公式！
+
+用 Graphviz 展示 SSA $\phi$-环、IV 家族树与 SCEV 统一抽象的对应关系：
 
 ```graphviz
-digraph BasicIVInSSA {
+digraph SCEVAndIVTree {
   rankdir=LR;
   node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
   edge [fontname="sans-serif", fontsize=10];
 
   subgraph cluster_ssa {
-    label="SSA 形式下的基本归纳变量（通过 Phi 节点形成数据流环）";
+    label="1. SSA IR 中的 Phi 环与多级衍生表达式";
     style="rounded,dashed";
     color="#2563eb";
 
-    PH [label="Preheader\ni_0 = 0\nstep = 1", fillcolor="#f3e8ff", color="#9333ea"];
-    H  [label="Header (循环头)\ni_1 = phi(PH: i_0, Body: i_2)\ncond = (i_1 < n)", fillcolor="#eff6ff", color="#2563eb"];
-    B  [label="Body (循环体)\n...使用 i_1...\ni_2 = i_1 + step", fillcolor="#fefce8", color="#ca8a04"];
-    X  [label="Exit (循环出口)", fillcolor="#f0fdf4", color="#16a34a"];
+    Phi [label="Header: i_1 = phi(0, i_2)\nLatch:  i_2 = i_1 + 1", fillcolor="#eff6ff", color="#2563eb"];
+    Div1 [label="j = 4 * i_1 + 10", fillcolor="#fefce8", color="#ca8a04"];
+    Div2 [label="k = 2 * j + 5", fillcolor="#fff7ed", color="#ea580c"];
+    Ptr  [label="a_i = base + i_1 * 4", fillcolor="#f3e8ff", color="#9333ea"];
 
-    PH -> H [label="初始值 i_0"];
-    H -> B  [label="true"];
-    H -> X  [label="false"];
-    B -> H  [label="回边传回 i_2", color="#dc2626", fontcolor="#dc2626"];
-  }
-}
-```
-
-#### 2）衍生归纳变量（Derived Induction Variable, DIV）
-
-如果循环中存在另一个变量 $j$，它的值可以写成某个基本归纳变量 $i$ 的**仿射线性表达式（Affine Expression）**：
-
-$$j = c \times i + d$$
-
-其中：
-- $i$ 是基本归纳变量；
-- 乘法系数 $c$ 和加法偏移 $d$ **都是循环不变量**（或者基于其他已识别归纳变量的线性组合，可递归展开归约到 $i$）。
-
-> **名词解释：什么是“仿射表达式（Affine Expression）”？**
-> 听起来很学术，其实就是中学数学里的**一次线性函数** $y = kx + b$（常量乘以变量再加上常量偏移）。在数组下标计算中，指针 `a_i = base + i * stride` 就是最典型的仿射表达式（$c = \text{stride}$，$d = \text{base}$）。
-
----
-
-### 2.3 归纳变量消除算法三步走（含强度削弱与后续清理）
-
-编译器执行归纳变量消除的标准流程分为“识别 → 替换 → 清理”三个阶段，我们先用 Mermaid 看清全局流水线：
-
-```mermaid
-flowchart LR
-    A["Step 1: 识别基本归纳变量<br/>查找 SSA φ 环 i = i + e<br/>（e 为循环不变量）"] --> B["Step 2: 识别衍生归纳变量<br/>查找仿射形式 j = c * i + d<br/>（c, d 为循环不变量）"]
-    B --> C["Step 3: 强度削弱替换<br/>Preheader 初始化 j 和 j_step = c * e<br/>循环内改为 j = j + j_step"]
-    C --> D["Step 4: 后续清理 Pass<br/>1. 终止条件改写 (用 j 替代 i)<br/>2. 复制传播 (Copy Propagation)<br/>3. 死代码消除 (DCE 删除旧 i)"]
-
-    style A fill:#eff6ff,stroke:#2563eb
-    style B fill:#fefce8,stroke:#ca8a04
-    style C fill:#f0fdf4,stroke:#16a34a
-    style D fill:#fdf2f8,stroke:#db2777
-```
-
-我们把每一步展开到指令级，看看数学上为什么完全等价：
-
-#### Step 1 & Step 2：识别 `i` 与 `j = c * i + d`
-
-假设循环初始时 `i = i_0`（常见 `i_0 = 0`），每次迭代 `i` 增加 `e`。那么第 $k$ 轮迭代时：
-- $i^{(k)} = i_0 + k \cdot e$
-- $j^{(k)} = c \cdot (i_0 + k \cdot e) + d = (c \cdot i_0 + d) + k \cdot (c \cdot e)$
-
-看最后这个式子：
-- 当 $k=0$ 时，$j$ 的初始值是 $j_0 = c \cdot i_0 + d$（如果 $i_0 = 0$，就是 $d$）。
-- 每过一轮迭代，$j$ 只增加一个固定常数步长 $\Delta j = c \cdot e$！
-
-#### Step 3：替换乘法为加法（Strength Reduction）
-
-编译器立刻动手改造：
-1. **在 `Preheader` 中**提前算好初始值和固定步长（两者都只算 1 次）：
-   - `j = c * i_0 + d`
-   - `j_step = c * e`
-2. **在循环体中**删除原来的乘法指令 `j = c * i + d`，改为轻量级加法递增：
-   - `j = j + j_step`
-
-用 Graphviz 对比一次完整的 IR 转换（以数组指针 `a_i` 为例）：
-
-```graphviz
-digraph IVETransform {
-  rankdir=TB;
-  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
-  edge [fontname="sans-serif", fontsize=10];
-
-  subgraph cluster_before {
-    label="优化前：每次迭代都执行乘法 a_i = base + i * 4";
-    style="rounded,dashed";
-    color="#dc2626";
-
-    PH1 [label="Preheader\ni = 0", fillcolor="#f8fafc", color="#64748b"];
-    L1  [label="Loop Body\nif (i >= n) break;\naddr = base + i * 4   <-- 乘法！\nload/store *addr\ni = i + 1", fillcolor="#fef2f2", color="#dc2626"];
-    PH1 -> L1;
-    L1 -> L1 [label="back edge"];
+    Phi -> Div1;
+    Div1 -> Div2;
+    Phi -> Ptr;
   }
 
-  subgraph cluster_after {
-    label="优化后：强度削弱 + 终止条件改写 + DCE（乘法与 i 双双消失）";
+  subgraph cluster_scev {
+    label="2. SCEV 标量演化代数抽象 {start, +, step}";
     style="rounded,dashed";
     color="#16a34a";
 
-    PH2 [label="Preheader\na_i = base            (c*0 + base)\na_end = base + n * 4  (只算一次！)", fillcolor="#f3e8ff", color="#9333ea"];
-    L2  [label="Loop Body\nif (a_i >= a_end) break;\nload/store *a_i       <-- 零乘法！\na_i = a_i + 4         <-- 仅加法！", fillcolor="#f0fdf4", color="#16a34a"];
-    PH2 -> L2;
-    L2 -> L2 [label="back edge"];
+    S_i [label="SCEV(i_1) = {0, +, 1}", fillcolor="#f0fdf4", color="#16a34a"];
+    S_j [label="SCEV(j)   = {10, +, 4}", fillcolor="#f0fdf4", color="#16a34a"];
+    S_k [label="SCEV(k)   = {25, +, 8}", fillcolor="#f0fdf4", color="#16a34a"];
+    S_p [label="SCEV(a_i) = {base, +, 4}", fillcolor="#f0fdf4", color="#16a34a"];
   }
-}
-```
 
-#### Step 4：千万别忘了后续清理（复制传播 + 死代码消除）
-
-刚做完 Step 3 时，原来的基本归纳变量 `i` 可能还留在循环里自增（`i = i + 1`）。此时必须紧接着跑两个经典局部/全局优化 Pass：
-
-1. **归纳变量终止条件改写（Linear Function Test Replacement）**：如果 `i` 只剩下一个用途——在循环头做比较 `i < n`，因为 `j = c * i + d` 是单调递增的线性函数（当 $c > 0$），`i < n` 完全等价于 `j < c * n + d`（即指针比较 `a_i < a_end`）！
-2. **复制传播（Copy Propagation）**：如果变换过程中产生了多余的临时拷贝（如 `tmp = j`），直接把 `tmp` 替换为 `j`。
-3. **死代码消除（Dead Code Elimination, DCE）**：现在再看一眼变量 `i`，循环体和条件判断里**没有任何人再用 `i` 了**！于是 `i = 0` 和 `i = i + 1` 被 DCE 彻底抹去——不仅消除了乘法，连原本用来计数的寄存器和加法指令也一并省掉了！
-
-```cpp
-// 优化前：数组下标访问（每次迭代隐含乘法 i * sizeof(int) + 计数器 i 自增）
-for (int i = 0; i < 100; i++) {
-    a[i] = a[i] * 2 + 1;
-}
-
-// 优化后：指针递增替代下标，旧归纳变量 i 被完全消除
-int* a_i = a;
-int* a_end = a + 100;   // 循环不变量，在 Preheader 只算一次
-while (a_i < a_end) {
-    *a_i = (*a_i) * 2 + 1;
-    a_i++;              // 底层等价于地址 += sizeof(int)（仅加法）
+  Phi -> S_i [style=dashed, color="#64748b"];
+  Div1 -> S_j [style=dashed, color="#64748b"];
+  Div2 -> S_k [style=dashed, color="#64748b"];
+  Ptr -> S_p [style=dashed, color="#64748b"];
 }
 ```
 
 ---
 
-## 三、循环外提（Loop Unswitching）
+### 4.4 强度削弱 + LFTR 终止条件改写 + 溢出陷阱 + 清理闭环
 
-说完了“把循环里的算术运算变轻”，我们再来看第二种极其影响现代 CPU 流水线的隐形杀手：**循环内的不变条件分支**。
+拿到了 `{start, +, step}` 后，完整的归纳变量消除管线包含四个精密衔接的步骤：
 
-### 3.1 为什么循环里的 `if (cond)` 很讨厌？
+```mermaid
+flowchart LR
+    S1["1. 识别 BIV & DIV<br/>（SSA φ-环 / SCEV）"] --> S2["2. 强度削弱<br/>Preheader 设初值 start 与 step<br/>循环体用加法替代乘法"]
+    S2 --> S3["3. LFTR 终止条件改写<br/>把 i < n 改写为等价的 j < end<br/>（警惕符号溢出与负系数翻转！）"]
+    S3 --> S4["4. 复制传播 + DCE<br/>彻底删除无人使用的旧计数器 i"]
 
-观察下面这段在业务代码和科学计算中极为常见的模式：
+    style S1 fill:#eff6ff,stroke:#2563eb
+    style S2 fill:#f0fdf4,stroke:#16a34a
+    style S3 fill:#fefce8,stroke:#ca8a04
+    style S4 fill:#fdf2f8,stroke:#db2777
+```
 
+#### Step 3 的隐藏地雷：LFTR（线性函数测试替换）与整数溢出边界
+
+假设原循环是：
 ```cpp
 for (int i = 0; i < n; i++) {
-    if (mode == FAST_MODE) {  // mode 在循环里压根不会变！
-        res[i] = a[i] * 2;
-    } else {
-        res[i] = a[i] + 1;
-    }
+    int j = 4 * i + 10;
+    use(j);
+}
+```
+在把 `j` 替换成 `j += 4` 之后，旧的 `i` 只剩一个用途：在循环头做退出比较 `i < n`。为了让 DCE 能够把 `i` 连根拔除，编译器会执行 **LFTR（Linear Function Test Replacement）**：把 `i < n` 改写成用 `j` 来比较：
+- `j_end = 4 * n + 10`（放在 `Preheader`）
+- 退出条件改写为 `j < j_end`（或针对指针的 `a_i < a_end`）
+
+**注意这里隐藏着两个致命陷阱，初学者极易踩坑：**
+1. **乘法系数为负数时，不等号必须反向**！如果 `j = -4 * i + 100`（单调递减），`i < n` 等价于 **`j > -4 * n + 100`**，而不是 `<`！（如果只比较 `i != n`，在步长为 `1` 时直接改写成 `j != j_end` 反而不受符号方向影响，这就是为什么编译器在证明步长为 1 时特别喜欢先规约成 `!=` 判断！）。
+2. **整数溢出（Wrap-around / Overflow）陷阱**！假设 `i` 是 32 位有符号整数，`n` 非常大接近 `INT_MAX / 2`。原代码虽然 `i` 不溢出，但 `4 * n + 10` 可能会突破 32 位整数上限发生**回绕（Wrap-around）**变成负数！因此编译器**只有在能证明乘法不会溢出（例如带 `nsw` No-Signed-Wrap 标记，或者针对指针确认未越界超出对象尾后位置 `end`）**，或者将变量位宽提升到 64 位后，才敢执行 LFTR！
+
+#### 完整 IR 逐 Pass 演进对比
+
+让我们把一段真实代码从头到尾跑一遍完整蜕变过程：
+
+```cpp
+// [阶段 0：原始代码]
+for (int i = 0; i < n; i++) {
+    a[i] = a[i] * 2 + 1;
+}
+
+// [阶段 1：强度削弱后] —— 消除了隐含的 i * 4 乘法，但旧计数器 i 还在
+int* a_i = a;
+int* a_end = a + n; // 为后续准备
+for (int i = 0; i < n; i++) {
+    *a_i = (*a_i) * 2 + 1;
+    a_i = a_i + 1;  // 指针步长 +1（即地址 +4 字节）
+}
+
+// [阶段 2：LFTR 改写退出条件] —— 用指针比较替代 i < n
+int* a_i = a;
+int* a_end = a + n;
+for (int i = 0; a_i < a_end; i++) {
+    *a_i = (*a_i) * 2 + 1;
+    a_i = a_i + 1;
+}
+
+// [阶段 3：复制传播 + 死代码消除 (DCE)] —— i 无人读取，被彻底抹除！
+int* a_i = a;
+int* a_end = a + n;
+while (a_i < a_end) {
+    *a_i = (*a_i) * 2 + 1;
+    ++a_i;
 }
 ```
 
-哪怕 `mode == FAST_MODE` 在整个循环执行期间永远为真，不经优化的循环体里依然存在：
-1. **每次迭代的判断与分支开销**：假设循环跑 100 万次，就要白白执行 100 万次 `cmp` 和条件跳转指令（即使 CPU 有分支预测器，也占用了发射槽位和预测表项）。
-2. **彻底堵死下游高级优化**：现代编译器想把循环自动变成 **SIMD 向量化指令（一次算 8 个或 16 个 `int`）**，但只要循环体里横着一个 `if/else` 控制流分支，向量化 Pass 往往就会直接放弃（因为不同分支需要掩码或控制流展平，代价高昂）。
+---
 
-### 3.2 核心思想：把开关（Switch）搬出循环
+## 五、控制流清理：循环外提（Loop Unswitching）与循环剥离（Loop Peeling）
 
-**循环外提（Loop Unswitching，直译“循环反开关”）** 的做法非常干脆：
+算术层面的 `LICM` 和 `IVE` 清理干净后，接下来编译器要收拾循环内部的**控制流杂质（`if/else` 分支）**。这不仅是为了省分支判断指令，更核心的目的在于——**打通通往 SIMD 自动向量化的最后一公里**！
 
-> 当循环体中存在一个**条件表达式为循环不变量**的分支判断时，直接把这个 `if (cond)` 提到循环外面，然后将原循环**克隆出两个版本**——`true` 分支一个纯洁循环、`false` 分支一个纯洁循环！
+### 5.1 循环外提（Loop Unswitching）深度剖析
 
-用 Graphviz 直观对比变换前后的控制流图：
+**核心操作**：当循环体内存在一个分支条件与循环迭代无关（即 Loop-Invariant）的 `if/else` 或 `switch` 语句时，将该判断提到循环外部，把原循环克隆出多个不含该分支的独立版本。
+
+#### 为什么 Unswitching 是 SIMD 自动向量化的“救命钥匙”？
+
+现代 CPU 的 SIMD 向量指令要求：**同一个向量寄存器里的 8 个元素，必须同时执行一模一样的算术操作**。
+
+当循环里横着一个 `if (cond)` 时：
+- 如果不外提，编译器只能尝试 **If-Conversion（条件转掩码）**：先同时把 `then` 和 `else` 两条路都算一遍，再用向量掩码（Mask Blend）二选一拼起来——不仅算力直接腰斩，还可能因为 `else` 分支有内存写或指针解引用而直接导致向量化彻底失败！
+- 做完 **Loop Unswitching** 后，内部两个分支变成了两段**纯粹无分支的直线循环**，SIMD 向量化器瞬间如鱼得水！
+
+用 Graphviz 看清 Unswitching 如何解锁向量化：
 
 ```graphviz
-digraph LoopUnswitching {
+digraph UnswitchingVectorization {
   rankdir=TB;
   node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
   edge [fontname="sans-serif", fontsize=10];
 
   subgraph cluster_before {
-    label="优化前：循环体内部每轮都在反复判断不变条件 cond";
+    label="优化前：循环内存在不变分支，SIMD 向量化受阻";
     style="rounded,dashed";
     color="#dc2626";
 
     H1 [label="Header: i < n", fillcolor="#eff6ff", color="#2563eb"];
-    C1 [label="if (cond) ?\n（每次迭代重复判断！）", shape=diamond, fillcolor="#fef2f2", color="#dc2626"];
-    T1 [label="f(arr[i])", fillcolor="#fefce8", color="#ca8a04"];
-    F1 [label="g(arr[i])", fillcolor="#fff7ed", color="#ea580c"];
-    J1 [label="i++", fillcolor="#f8fafc", color="#64748b"];
+    C1 [label="if (scale_mode) ?\n（循环不变量分支）", shape=diamond, fillcolor="#fef2f2", color="#dc2626"];
+    T1 [label="b[i] = a[i] * 2", fillcolor="#fefce8", color="#ca8a04"];
+    F1 [label="b[i] = a[i] + 1", fillcolor="#fff7ed", color="#ea580c"];
+    L1 [label="i++", fillcolor="#f8fafc", color="#64748b"];
 
-    H1 -> C1 [label="loop"];
+    H1 -> C1;
     C1 -> T1 [label="true"];
     C1 -> F1 [label="false"];
-    T1 -> J1;
-    F1 -> J1;
-    J1 -> H1 [label="back edge"];
+    T1 -> L1;
+    F1 -> L1;
+    L1 -> H1 [label="back edge"];
   }
 
   subgraph cluster_after {
-    label="优化后：cond 只判断一次，生成两个无分支干净循环";
+    label="Unswitching 后：外提分支 + 克隆纯净循环 -> 下游直接向量化！";
     style="rounded,dashed";
     color="#16a34a";
 
-    C2 [label="if (cond) ?\n（循环外只判断 1 次）", shape=diamond, fillcolor="#f3e8ff", color="#9333ea"];
-    L_T [label="Loop Version A\nfor i=0..n: f(arr[i])\n（无分支，可 SIMD 向量化！）", fillcolor="#f0fdf4", color="#16a34a"];
-    L_F [label="Loop Version B\nfor i=0..n: g(arr[i])\n（无分支，可 SIMD 向量化！）", fillcolor="#ecfeff", color="#0891b2"];
+    C2  [label="if (scale_mode) ?\n（外层只判 1 次）", shape=diamond, fillcolor="#f3e8ff", color="#9333ea"];
+    VT  [label="Loop A: b[i..i+7] = a[i..i+7] * 2\n(无分支，AVX2/NEON 一拍算 8 个！)", fillcolor="#f0fdf4", color="#16a34a", penwidth=2];
+    VF  [label="Loop B: b[i..i+7] = a[i..i+7] + 1\n(无分支，AVX2/NEON 一拍算 8 个！)", fillcolor="#ecfeff", color="#0891b2", penwidth=2];
 
-    C2 -> L_T [label="true"];
-    C2 -> L_F [label="false"];
+    C2 -> VT [label="true"];
+    C2 -> VF [label="false"];
   }
 }
 ```
 
-### 3.3 收益与代价权衡（为什么不能无脑外提？）
+#### 工程落地中的三个实战注意事项
 
-- **三大收益**：
-  1. 消除了循环内每次迭代的条件测试与跳转开销。
-  2. 每个特化后的循环体都是纯直线代码（无内部控制流分叉），更容易触发 **LICM、常量折叠、SIMD 自动向量化**。
-  3. 对单一分支而言，代码体积只增加一倍，**代码膨胀可控**。
-- **潜在风险（工程权衡）**：
-  - 如果一个循环里有 $k$ 个互不相关的循环不变 `if` 分支，全部外提会导致生成 $2^k$ 个循环副本，引发**代码体积指数爆炸（Code Bloat）**，反而把 CPU 的**指令缓存（I-Cache）**撑爆！因此工业级编译器（如 LLVM 的 `SimpleLoopUnswitch`）会对代码增长设置严格的阈值上限。
-- **核心依赖分析**：依赖 **循环不变性分析（Loop Invariance Analysis）**，严格证明分支条件 `cond` 在循环任何路径上都不会被改写。
+1. **复合条件的部分外提**：遇到 `if (cond && a[i] > 0)` 时，`cond` 是不变的而 `a[i] > 0` 是变化的。在短路求值语义下，依然可以把外层 `cond` 外提出去：`if (cond)` 分支保留 `for (...) { if (a[i] > 0) ... }`，`else` 分支连整个 `if` 都不复存在，彻底消除！
+2. **控制代码膨胀阈值（Cost Model）**：如果一个循环里独立分布着 4 个互不相干的不变 `if`，全外提就会生出 $2^4 = 16$ 份循环副本，直接撑爆指令缓存（I-Cache）。因此工业编译器都会给克隆的指令总数设置严格上限（如 LLVM 的 `-unswitch-threshold`）。
+3. **非平凡外提（Non-trivial Unswitching）与冻结（`freeze`）**：如果 `cond` 可能是未初始化的 `undef/poison` 值，在循环外提前根据它跳转属于语义错误（若原本循环跑 0 次则不会分支到它）。因此先做 **Loop Rotation** 或使用 LLVM 的 `freeze` 指令消解不确定性非常关键。
 
 ---
 
-## 四、循环融合（Loop Fusion）与深度学习算子融合
+### 5.2 循环剥离（Loop Peeling）：消除特判与对齐边界
 
-如果说前三个优化都在“**单个循环内部**”精雕细琢，那么**循环融合（Loop Fusion）**则是跨循环级别的“合纵连横”——它不仅在传统 CPU 编译器中重要，更是今天 **AI 编译器（TVM / XLA / MLIR / Triton）压榨 GPU 与 NPU 性能的第一杀器**。
+**循环剥离（Loop Peeling）** 的动作很简单：**把循环最前面的 $k$ 次迭代（Peel First），或者最后面的 $k$ 次迭代（Peel Last），从循环体里单独扯出来放到循环外面。**
 
-### 4.1 核心思想与基础示例
+虽然动作朴素，它在编译管线里却是解决三大疑难杂症的万能润滑剂：
 
-**循环融合（Loop Fusion）** 的直观定义：当程序中有两个**相邻的、具有相同迭代边界与步长结构**的循环时，把它们合并成**一个循环**，把第二个循环体直接拼接到第一个循环体后面。
+1. **消除 `i == 0` / 首轮状态机特判**：很多算法第一轮做初始化（`if (i == 0)`）、后面做递推。剥离首轮后，主循环里的 `if` 直接归零。
+2. **跨循环边界对齐，促成循环融合（Loop Fusion）**：例如 Loop 1 的区间是 `[1, n)`，Loop 2 的区间是 `[0, n)`，直接合并区间对不上。把 Loop 2 的 `i = 0` 剥离出来放到前面单独算，剩下的两段都是 `[1, n)`，立刻完美融合！
+3. **内存地址对齐以加速 SIMD 访存**：如果数组起始地址 `arr` 没按 32 字节（AVX2 要求）对齐，把前面零散的几个元素先剥离用标量算掉（Prologue），让主循环指针从完美 32 字节对齐的地址起跳！
 
-看一个最简单的两步向量运算：
+```mermaid
+flowchart LR
+    subgraph Before["Peeling 前：两段循环边界错位 + 存在依赖"]
+        L1["Loop 1 (i = 1..n-1): a[i] = a[i-1] + 1"]
+        L2["Loop 2 (i = 0..n-1): b[i] = a[i] * 2"]
+        L1 --> L2
+    end
 
-```cpp
-// 优化前：两个独立的循环
-for (int i = 0; i < n; i++) b[i] = a[i] * 2 + 1;   // 循环 1：写数组 b
-for (int i = 0; i < n; i++) c[i] = b[i] + 3;       // 循环 2：读数组 b
+    subgraph After["Peel i=0 后：边界精准对齐，立刻合二为一！"]
+        P0["剥离执行 i=0: b[0] = a[0] * 2"]
+        Fused["对齐并融合主循环 (i = 1..n-1):<br/>a[i] = a[i-1] + 1;<br/>b[i] = a[i] * 2;"]
+        P0 --> Fused
+    end
 
-// 优化后：融合为一个循环
-for (int i = 0; i < n; i++) {
-    b[i] = a[i] * 2 + 1;   // 刚算完 b[i]，它还热乎地躺在 CPU 寄存器 / L1 Cache 里！
-    c[i] = b[i] + 3;       // 紧接着直接消费 b[i]
+    Before -->|"Loop Peeling + Loop Fusion"| After
+
+    style P0 fill:#f3e8ff,stroke:#9333ea
+    style Fused fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
+```
+
+---
+
+## 六、数据依赖分析第一性原理：所有循环变换的“交通规则”
+
+为什么有的循环可以融合，有的不能？为什么有的嵌套循环可以交换内外层，有的换了结果就变了？为什么有的循环能自动并行/向量化，有的死活不能？
+
+**在编译原理中，上述所有问题的底层判断准则其实只有同一套数学工具——数据依赖分析（Data Dependence Analysis）与 Bernstein 条件。** 掌握了这一章，你就不再需要死记硬背各种“合法/非法”特例。
+
+### 6.1 三大内存数据依赖类型与 Bernstein 条件
+
+两条指令（或两个迭代中的语句）$S_1$ 和 $S_2$ 访问了**同一块内存地址**，且其中**至少有一条是写操作**时，它们之间就存在数据依赖（若两条都是读操作，完全自由重排，无依赖）：
+
+| 依赖类型 | 简称 | 访问顺序 | 真实本质与可否消除 | 示例 |
+| :--- | :--- | :--- | :--- | :--- |
+| **真依赖 / 流依赖** | **RAW** (Read-After-Write) | $S_1$ **写** $\to$ $S_2$ **读** | **真正的数据传递**。$S_2$ 必须拿到 $S_1$ 产出的值，**绝对无法消除**，顺序不可逆。 | `a = 1; b = a + 2;` |
+| **反依赖** | **WAR** (Write-After-Read) | $S_1$ **读** $\to$ $S_2$ **写** | **假依赖（存储复用冲突）**。$S_1$ 要读旧值，$S_2$ 不能抢先覆写；可通过**变量重命名/私有化**消除！ | `b = a + 2; a = 5;` |
+| **输出依赖** | **WAW** (Write-After-Write) | $S_1$ **写** $\to$ $S_2$ **写** | **假依赖（存储复用冲突）**。决定最终内存里保留谁的值；同样可通过重命名消除。 | `a = 1; a = 5;` |
+
+> **Bernstein 充分条件**：两个语句/迭代可以安全交换顺序或并行执行，当且仅当满足：
+> $$\left( \text{Out}(S_1) \cap \text{In}(S_2) = \emptyset \right) \land \left( \text{In}(S_1) \cap \text{Out}(S_2) = \emptyset \right) \land \left( \text{Out}(S_1) \cap \text{Out}(S_2) = \emptyset \right)$$
+> 翻译成人话就是：**没有 RAW、没有 WAR、也没有 WAW！**
+
+---
+
+### 6.2 依赖距离（Distance）与方向向量（Direction Vector）
+
+在循环里，光看静态语句不够，必须精确刻画**跨迭代（Loop-Carried）**的时间顺序。
+
+假设在单层循环中，一条访问写 `a[f(i)]` 在迭代 $i_w$ 发生，另一条访问读 `a[g(i)]` 在迭代 $i_r$ 发生，它们访问了同一个数组下标（即 $f(i_w) = g(i_r)$）。我们定义从**源访问（先发生的迭代 $i_{\text{src}}$）**到**目标访问（后发生的迭代 $i_{\text{dst}}$）**的**依赖距离（Dependence Distance）**为：
+
+$$d = i_{\text{dst}} - i_{\text{src}}$$
+
+在原本按 $i = 0, 1, 2, \dots$ 递增执行的单个循环里，只有未来迭代才能依赖过去迭代，因此**合法的单个循环内部，依赖距离必须满足 $d \ge 0$**（即方向不能倒流）：
+- **$d = 0$（方向 `=`）**：**循环独立依赖（Loop-Independent）**，发生在**同一轮迭代内部**（如同一轮先写 `b[i]` 再读 `b[i]`）。
+- **$d > 0$（方向 `<`）**：**正向跨迭代依赖（Loop-Carried Forward）**，如 `a[i] = a[i-1] + 1`（迭代 $i-1$ 写，迭代 $i$ 读，距离 $d = i - (i-1) = +1 > 0$）。注意符号习惯：方向向量里的 **`<`** 表示 $i_{\text{src}} < i_{\text{dst}}$（即 $d > 0$，因果朝正向流动！）。
+- **$d < 0$（方向 `>`）**：**负向依赖（因果倒挂！）**——意味着“后一轮还没算出来的东西，要求前面的迭代先拿到”！只要任何循环变换（如循环融合或循环交换）把原本合法的因果关系变成了 **第一个非零方向分量为 `>`（距离 $d < 0$）**，**该变换就 100% 非法！**
+
+用一张直观的对比图彻底印刻“合法正向流动” vs “非法时间倒流”：
+
+```graphviz
+digraph DependenceDirection {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_ok {
+    label="合法依赖方向 '<' (d = +1 > 0)：a[i] = a[i-1] + 1";
+    style="rounded,dashed";
+    color="#16a34a";
+
+    I0 [label="Iter i=1\n读 a[0], 写 a[1]", fillcolor="#f0fdf4", color="#16a34a"];
+    I1 [label="Iter i=2\n读 a[1], 写 a[2]", fillcolor="#f0fdf4", color="#16a34a"];
+    I2 [label="Iter i=3\n读 a[2], 写 a[3]", fillcolor="#f0fdf4", color="#16a34a"];
+
+    I0 -> I1 [label="d = +1 (<)", color="#16a34a", penwidth=1.8];
+    I1 -> I2 [label="d = +1 (<)", color="#16a34a", penwidth=1.8];
+  }
+
+  subgraph cluster_bad {
+    label="非法变换导致方向 '>' (d = -1 < 0)：强制融合 f[i]=f[i]*10 与 g[i]=f[i+1]+1";
+    style="rounded,dashed";
+    color="#dc2626";
+
+    B0 [label="Iter i=0 (融合后)\n写 f[0], 随即读 f[1]", fillcolor="#fef2f2", color="#dc2626"];
+    B1 [label="Iter i=1 (融合后)\n此时才写 f[1]！", fillcolor="#fef2f2", color="#dc2626"];
+
+    B1 -> B0 [label="因果要求 f[1] 先写后读\nd = 0 - 1 = -1 (>) 非法倒流！", color="#dc2626", style=dashed, penwidth=1.8];
+  }
 }
 ```
 
-先看表层收益：循环控制指令（`i++`、`i < n`、跳转）减少了一半。但真正的**核弹级收益**还在后面：
+#### 多维嵌套循环的词典序铁律
+
+在两层嵌套循环 `(i, j)` 中，依赖距离变成了一个二维向量 $(d_i, d_j)$，对应的方向向量则是两个符号（例如 `(<, =)` 或 `(<, >)`）。只要**第一个非零分量是 `<`（即正数）**，整个嵌套循环的时间顺序就合法（因为外层已经先推进了，内层哪怕往回一点点也已经在下一大轮里了）：
+- `(=, <)`：外层同轮、内层正向 $\to$ **合法**！
+- `(<, >)`：外层正向推进、内层倒退 $\to$ **在 `(i, j)` 顺序下合法**！**但如果把 `i` 和 `j` 做循环交换，向量翻转为 `(>, <)`，第一个非零分量变成了 `>`，瞬间非法！**
+
+记住这句黄金定理，你就打通了循环交换与循环融合的全部数学判断：**任何重排变换后，所有依赖方向向量的第一个非 `=` 分量绝不允许出现 `>`（或负依赖距离）！**
 
 ---
 
-### 4.2 杀手级收益：中间数组消除（Scalar Replacement）与深度学习 Kernel 融合
+## 七、循环融合（Loop Fusion）vs 循环裂变（Loop Fission）与 AI 算子融合
 
-#### 1）传统 CPU 场景：彻底消灭中间数组 `b`
+有了第六章的“数据依赖交通规则”，我们现在可以彻底吃透循环融合、它的逆操作循环裂变，以及深度学习编译器中最核心的算子融合。
 
-如果通过活跃变量分析（Liveness Analysis）发现，中间数组 `b` 在这两个循环结束之后**再也不会被程序其他地方使用（即 `b` 是 Dead 的）**，那么融合后的循环就可以进一步把数组 `b` **彻底消除掉**，替换成一个普通的局部标量 `temp`：
+### 7.1 循环融合（Loop Fusion）合法性四要件与中间数组消除
+
+将两个相邻循环 $L_1$ 和 $L_2$ 合并成一个循环 $L_{12}$，必须同时满足四个条件：
+1. **迭代空间兼容**：迭代次数、步长一致（或可以通过 Loop Peeling 剥离少数边界对齐）。
+2. **控制流等价性（Control Flow Equivalence）**：必须满足 **$L_1$ 支配 $L_2$ 且 $L_2$ 后支配（Post-dominates）$L_1$**——翻译成大白话：只要执行了 $L_1$ 就一定也会执行 $L_2$，反之亦然（绝不能中间夹了个 `if (err) return;` 让 $L_2$ 有可能不执行）。
+3. **中间无干扰指令**：$L_1$ 与 $L_2$ 之间没有无法安全移出到合并后循环前后的依赖语句。
+4. **无融合破坏依赖（Fusion-Preventing Dependence）**：原本 $L_1$ 全部早于 $L_2$ 执行；融合后，$L_1$ 的迭代 $i$ 依然早于 $L_2$ 的迭代 $i$，但 $L_2$ 的迭代 $i$ 跑到了 $L_1$ 的迭代 $i+1, i+2, \dots$ 前面！因此**绝不允许存在跨越“融合后成为负依赖距离 $d < 0$”的依赖**！
+
+> **为什么前文讲过的两个反例会破坏融合？用依赖距离一秒看穿！**
+> - **反例 1（RAW 破坏）**：$L_1$ 写 `f[i]`，$L_2$ 读 `f[i+1]`。要访问同一个元素 `f[k]`，$L_1$ 在迭代 $i_w = k$ 写，$L_2$ 在迭代 $i_r = k - 1$ 读。融合后的依赖距离 $d = i_r - i_w = (k-1) - k = \mathbf{-1 < 0}$！非法！
+> - **反例 2（WAR 破坏）**：$L_1$ 读 `p[i-1]`，$L_2$ 写 `p[i]`。要访问同一个元素 `p[k]`，$L_1$ 在迭代 $i_r = k + 1$ 读，$L_2$ 在迭代 $i_w = k$ 写。依赖距离 $d = i_r - i_w = \mathbf{-1}$ （融合后写提前到读之前，$d = i_w - i_r = k - (k+1) = \mathbf{-1 < 0}$）！非法！
+
+而当依赖全部合法（例如 $L_1$ 写 `b[i]`，$L_2$ 读 `b[i]`，距离 $d = 0$）时，融合不仅减少了一半循环开销，如果 `b` 在合并循环后不再活跃（Dead），还能触发**标量替换（Scalar Replacement）**彻底消灭中间数组 `b`：
 
 ```cpp
-// 进一步优化：消除中间数组 b，零额外内存分配与写入！
+// 优化前：开辟并读写完整数组 b[0..n-1]
+for (int i = 0; i < n; i++) b[i] = a[i] * 2 + 1;
+for (int i = 0; i < n; i++) c[i] = b[i] + 3;
+
+// 融合 + 标量替换后：b 完全消失，数据停留在 CPU 寄存器 temp 里！
 for (int i = 0; i < n; i++) {
-    int temp = a[i] * 2 + 1;   // 全程留在 CPU 寄存器，根本不进内存！
+    int temp = a[i] * 2 + 1;
     c[i] = temp + 3;
 }
 ```
 
-#### 2）深度学习与 GPU/NPU 场景：突破“内存墙（Memory Wall）”
+---
 
-在深度学习推理和训练中（比如经典的 `Linear(MatMul) + BiasAdd + ReLU`），硬件的计算速度极快（GPU Tensor Core 或 NPU 脉动阵列每秒可做数百万亿次乘加），真正的性能瓶颈往往**不是算力不够，而是数据在“片外主存（DRAM/HBM）”和“芯片内部缓存（SRAM/寄存器）”之间来回搬运的带宽太慢**——这就是体系结构中著名的**内存墙（Memory Wall）**。
+### 7.2 逆向思维：什么时候必须反其道而行之做“循环裂变（Loop Fission）”？
 
-如果编译器不做算子融合（Kernel Fusion），两个独立的循环会对应两次独立的 GPU/NPU Kernel 启动与四次片外内存读写；融合之后，中间张量**根本不落盘到片外内存**，直接在片上寄存器/SRAM 里接力算完！
+初学者很容易陷入一个思维定式：“融合既然这么好，那是不是把程序里所有循环能合全合最好？”
 
-用 Graphviz 直观对比融合前后的硬件访存路径：
+**大错特错！** 工业编译器里存在一个同样重要的逆向 Pass——**循环裂变 / 循环分布（Loop Fission / Loop Distribution）**：故意把一个大循环拆成两个或多个小循环！主要出于三大工程原因：
+
+1. **拯救被少数依赖连累的向量化（极高频考点！）**：
+   看下面这个循环，里面有两条完全独立的语句：
+   ```cpp
+   for (int i = 1; i < n; i++) {
+       x[i] = x[i - 1] + 3;   // S1: 跨迭代真依赖 (d=+1)，死活不能向量化！
+       y[i] = z[i] * 2;       // S2: 各个元素毫无关联，本来 100% 可以 SIMD 向量化！
+   }
+   ```
+   如果不拆开，整块循环都会被 `S1` 拖下水，被迫逐个元素标量慢跑。执行 **Loop Fission** 把它拆成两个循环后，`S1` 自己串行跑，`S2` 立刻起飞变成 8 倍/16 倍速的 AVX/NEON 向量化指令！
+2. **缓解寄存器溢出（Register Pressure）与指令缓存（I-Cache）容量超限**：如果一个超级大循环体内有 40 条指令、读写 12 个不同数组，融合在一起会把寄存器和 L1 数据缓存全部撑爆（Cache Thrashing）。拆成 2 个清爽的小循环，每段工作集都能安稳待在 L1 Cache 与寄存器里。
+3. **拆解不可行循环融合依赖**：把中间独立部分拆出去，再和后面循环融合。
+
+用 Graphviz 直观展示 Loop Fusion 与 Loop Fission 这对“太极双生优化”的适用边界：
 
 ```graphviz
-digraph KernelFusion {
+digraph FusionVsFission {
+  rankdir=TB;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  D [label="两个相邻循环 / 一个混合大循环", fillcolor="#eff6ff", color="#2563eb"];
+  Q1 [label="共享同一中间数组 + 依赖距离 d >= 0\n且寄存器/Cache 装得下？", shape=diamond, fillcolor="#fefce8", color="#ca8a04"];
+  Q2 [label="循环内混有“跨迭代串行依赖”和“可向量化独立代码”\n或寄存器/Cache 严重溢出？", shape=diamond, fillcolor="#fff7ed", color="#ea580c"];
+
+  Fus [label="执行 Loop Fusion（融合）\n-> 消灭中间数组 / 降低带宽压力", fillcolor="#f0fdf4", color="#16a34a", penwidth=2];
+  Fis [label="执行 Loop Fission（裂变拆分）\n-> 隔离依赖拯救 SIMD / 释放寄存器与 Cache", fillcolor="#f3e8ff", color="#9333ea", penwidth=2];
+
+  D -> Q1;
+  Q1 -> Fus [label="是"];
+  Q1 -> Q2  [label="否"];
+  Q2 -> Fis [label="是"];
+}
+```
+
+---
+
+### 7.3 深度学习编译器深度打通：算术强度、Roofline 与 Kernel 融合
+
+在深度学习硬件（GPU / NPU / TPU）上，**算子融合（Kernel Fusion）就是最高阶的循环融合**。要从第一性原理看懂为什么 AI 编译器如此痴迷融合，必须引入一个性能分析模型——**Roofline 模型**与**算术强度（Arithmetic Intensity）**。
+
+$$\text{算术强度 (AI)} = \frac{\text{总浮点计算次数 (FLOPs)}}{\text{片外内存搬运总字节数 (Bytes)}}$$
+
+把主流深度学习算子按算术强度分类，差异极其悬殊：
+- **计算密集型（Compute-bound）**：如大尺寸 **MatMul（矩阵乘法）** 和 **Conv2D**，每个从 HBM 读上来的元素会被乘加复用到几百次（算术强度动辄 50～200+ FLOPs/Byte），能吃满 Tensor Core / 脉动阵列算力。
+- **访存密集型（Memory-bound）**：如 **ReLU、GELU、SiLU、BiasAdd、Residual Add、LayerNorm、Softmax**，每搬运 1 个 float（4 字节）往往只做 1～5 次简单运算（算术强度仅 0.25～1 FLOPs/Byte）——硬件算力 95% 的时间都在发呆，死等显存传输数据！
+
+如果把 `MatMul`、`BiasAdd`、`ReLU` 分成三个独立算子依次运行，不仅多了两次 Kernel 启动开销（Kernel Launch Overhead），更灾难的是两个巨大的中间特征图矩阵（可能几十上百 MB）要在 **高延迟低带宽的片外 HBM/DRAM** 上来回写两次、读两次！
+
+而在 **MLIR / TVM / XLA / OpenAI Triton** 中，算子融合能实现三种典型融合范式：
+1. **Elementwise + Elementwise 融合**（如 `BiasAdd + ReLU + Residual`）：合并循环，多个访存受限算子变成**一次读、寄存器里连续算完、一次写**，显存带宽直接省 3 倍！
+2. **Producer + Epilogue 融合**（如 `MatMul + Bias + GELU`）：`MatMul` 在片上寄存器/SRAM 累加出结果块 `acc[TILE_M][TILE_N]` 后，**根本不写回片外 HBM**，直接就地叠加 `bias`、做 `GELU` 激活，最后一次性写回结果！
+3. **跨归约在线融合（Online Reduction Fusion，如 FlashAttention）**：传统的 `Softmax` 需要先扫一遍算最大值，再扫一遍算指数求和（导致庞大的 $N \times N$ 注意力矩阵必须落盘到 HBM）。**FlashAttention** 通过循环分块（Tiling）+ 在线递推融合（Online Softmax），把 `QK^T -> Softmax -> PV` 全部锁死在 GPU 极快的片上 Shared Memory / SRAM 里完成，彻底绕过 HBM 瓶颈！
+
+用 Graphviz 对比传统多 Kernel 落盘与现代 AI 编译器（MatMul Epilogue Fusion）片上数据流：
+
+```graphviz
+digraph AICompilerFusion {
   rankdir=LR;
   node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
   edge [fontname="sans-serif", fontsize=10];
 
   subgraph cluster_unfused {
-    label="未融合（Unfused）：中间大矩阵被迫往返片外高延迟 HBM/DRAM";
+    label="未融合（3 次独立 Kernel 启动 + 4 次中间大张量 HBM 读写）";
     style="rounded,dashed";
     color="#dc2626";
 
-    HBM_In1  [label="片外内存 HBM\n读取输入 A, W", fillcolor="#f8fafc", color="#64748b"];
-    K1       [label="Kernel 1: MatMul", fillcolor="#eff6ff", color="#2563eb"];
-    HBM_Mid  [label="片外内存 HBM\n写入完整中间矩阵 B\n再重新读回 B！(带宽杀手)", fillcolor="#fef2f2", color="#dc2626", penwidth=2];
-    K2       [label="Kernel 2: ReLU", fillcolor="#fefce8", color="#ca8a04"];
-    HBM_Out1 [label="片外内存 HBM\n写出最终输出 C", fillcolor="#f0fdf4", color="#16a34a"];
+    H0 [label="HBM: A, W, Bias", fillcolor="#f8fafc", color="#64748b"];
+    Op1 [label="Kernel 1: MatMul", fillcolor="#eff6ff", color="#2563eb"];
+    M1 [label="HBM 落盘写/读\n中间矩阵 T1", fillcolor="#fef2f2", color="#dc2626"];
+    Op2 [label="Kernel 2: BiasAdd", fillcolor="#fefce8", color="#ca8a04"];
+    M2 [label="HBM 落盘写/读\n中间矩阵 T2", fillcolor="#fef2f2", color="#dc2626"];
+    Op3 [label="Kernel 3: ReLU", fillcolor="#fff7ed", color="#ea580c"];
+    H1 [label="HBM: Out", fillcolor="#f0fdf4", color="#16a34a"];
 
-    HBM_In1 -> K1 -> HBM_Mid -> K2 -> HBM_Out1;
+    H0 -> Op1 -> M1 -> Op2 -> M2 -> Op3 -> H1;
   }
 
   subgraph cluster_fused {
-    label="算子融合后（Kernel Fusion）：中间结果在寄存器 / 片上 SRAM 极速传递";
+    label="Producer-Epilogue 融合（仅 1 次 Kernel + 中间结果全程驻留寄存器/SRAM）";
     style="rounded,dashed";
     color="#16a34a";
 
-    HBM_In2  [label="片外内存 HBM\n读取输入 A, W", fillcolor="#f8fafc", color="#64748b"];
-    K_Fused  [label="Fused Kernel\nMatMul --> [片上寄存器/SRAM] --> ReLU\n（中间矩阵 B 完全消除！）", fillcolor="#f0fdf4", color="#16a34a", penwidth=2];
-    HBM_Out2 [label="片外内存 HBM\n直接写出最终输出 C", fillcolor="#ecfeff", color="#0891b2"];
+    HF0 [label="HBM: A, W, Bias", fillcolor="#f8fafc", color="#64748b"];
+    subgraph cluster_chip {
+      label="芯片内部高速片上存储（Register / Shared Mem / NPU UB）";
+      style="rounded";
+      color="#0891b2";
+      F_Op1 [label="MatMul Tile\n产出累加器 acc", fillcolor="#ecfeff", color="#0891b2"];
+      F_Op2 [label="Epilogue: + Bias", fillcolor="#f0fdf4", color="#16a34a"];
+      F_Op3 [label="Epilogue: ReLU", fillcolor="#f0fdf4", color="#16a34a"];
+      F_Op1 -> F_Op2 -> F_Op3;
+    }
+    HF1 [label="HBM: Out\n(唯一一次写出！)", fillcolor="#f0fdf4", color="#16a34a", penwidth=2];
 
-    HBM_In2 -> K_Fused -> HBM_Out2;
+    HF0 -> F_Op1;
+    F_Op3 -> HF1;
   }
 }
 ```
 
 ---
 
-### 4.3 合法性条件与危险陷阱：什么时候**绝对不能**融合？
+## 八、局部性与指令级并行终极优化：展开、交换、分块与向量化
 
-循环融合威力虽大，但如果违反了**数据依赖关系（Data Dependence）**，就会直接算错答案！要合法地融合两个循环，必须同时满足三个条件：
+走到这一步，我们已经拥有了干净、无冗余分支、无多余乘法的规范循环。最后四把利器将把 CPU/GPU 的硬件带宽和并行算力彻底榨干！
 
-1. **相同迭代空间**：两个循环的起止边界、步长和归纳变量结构兼容（或者可通过少量**循环剥离**对齐）。
-2. **控制流邻接且无干扰**：两个循环之间没有夹杂会影响它们条件/数据的语句（或能安全重排）。
-3. **无冲突的跨迭代依赖（核心红线！）**：
-   > 从执行顺序来看，融合相当于把循环 2 在第 `i` 次迭代的工作，**提前**插到了循环 1 的第 `i+1, i+2, ...` 次迭代**之前**执行。
-   > 因此，**绝不允许存在一条依赖关系，使得循环 2 第 `i` 次迭代需要依赖循环 1 还没来得及跑到的“未来迭代”（比如 $i+1$）**，也不允许循环 2 在第 `i` 轮提前覆写掉循环 1 在未来第 $i+1$ 轮还要读取的旧数据！
+### 8.1 循环展开（Loop Unrolling）+ 多路累加器拆分打破 ILP 依赖链
 
-让我们用两个一针见血的**非法融合反例**来彻底吃透这条红线：
+很多教程只教“把循环体复制 4 份，写成 `sum += a[i] + a[i+1] + a[i+2] + a[i+3]`”，但这在现代 CPU 上**往往只能省下几条分支指令，却根本跑不满加法流水线**！
 
-#### 反例一：真依赖（RAW, Read-After-Write）被破坏
+**为什么？**
+仔细看下面两段代码的**数据依赖链长度**（记住：硬件上一次 `double` 浮点加法的延迟通常是 **3～4 个时钟周期**）：
 
-假设原程序有两个相邻循环：
+- **假展开（单累加器串行依赖链）**：
+  `sum = (((sum + a[i]) + a[i+1]) + a[i+2]) + a[i+3]` —— 由于 C++ 从左到右结合且浮点数不满足严格结合律（编译器不敢擅自重排！），每一步都必须死等前一步的结果，4 次加法依然要串行花 $4 \times 4 = 16$ 周期！
+- **真展开（多路累加器拆分，Accumulator Splitting）**：
+  开 4 个独立累加器 `s0, s1, s2, s3`，让它们在 4 条互不干扰的通道里并行跑，最后在循环外再加起来！（注意：对整数可直接重排，对浮点数通常需开启 `-ffast-math` 或由程序员显式拆分）。
 
-```cpp
-// 原始正确语义：先让所有 f[0..4] 乘 10，再让 g[i] 读取更新后的 f[i+1]
-for (int i = 0; i < 5; i++) f[i] = f[i] * 10;      // 循环 1：写 f[i]
-for (int i = 0; i < 4; i++) g[i] = f[i + 1] + 1;   // 循环 2：读 f[i+1]
-```
-
-如果初始化 `f = {1, 2, 3, 4, 5}`：
-- **未融合（正确）**：循环 1 跑完后 `f = {10, 20, 30, 40, 50}`，接着循环 2 读到的 `f[i+1]` 全是新值，得出 `g = {21, 31, 41, 51}`。
-- **强行融合（严重错误！）**：当融合循环跑到 `i = 0` 时，只更新了 `f[0] = 10`，紧接着算 `g[0] = f[1] + 1`——**此时 `f[1]` 还没来得及乘 10（依然是旧值 `2`）**！最终算出 `g = {3, 4, 5, 6}`，全盘皆错！
-
-#### 反例二：反依赖（WAR, Write-After-Read）被破坏
-
-再看另一个方向相反的陷阱：
-
-```cpp
-// 原始正确语义：先让 q[i] 读完旧的 p[i-1]，循环 2 再把 p 全部覆写成 99
-for (int i = 1; i < 5; i++) q[i] = p[i - 1] * 2;   // 循环 1：读 p[i-1]
-for (int i = 0; i < 5; i++) p[i] = 99;             // 循环 2：写 p[i]
-```
-
-如果初始化 `p = {1, 2, 3, 4, 5}`：
-- **未融合（正确）**：循环 1 读到的全是旧 `p`，算出 `q = {0, 2, 4, 6, 8}`。
-- **强行融合（严重错误！）**：在 `i = 0` 时循环 2 就把 `p[0]` 改写成了 `99`；等到 `i = 1` 时，循环 1 再去读 `p[0]`，读到的就是已经被污染的 `99`，算出 `q = {0, 198, 198, 198, 198}`！
-
-用 Mermaid 时序图一眼看穿这两个非法融合的根源（**红色虚线箭头逆转了原本必须“先全部跑完 Loop 1 再跑 Loop 2”的时间线**）：
-
-```mermaid
-flowchart LR
-    subgraph Bad1["反例 1: RAW 负方向依赖 (Loop1 写 f[i], Loop2 读 f[i+1])"]
-        direction TB
-        W0["Iter i=0: Loop1 写 f[0]"] --> R0["Iter i=0: Loop2 读 f[1]"]
-        W1["Iter i=1: Loop1 写 f[1]"]
-        W1 -.->|"语义要求 f[1] 先写后读<br/>融合后却先读后写 (非法!)"| R0
-    end
-
-    subgraph Bad2["反例 2: WAR 跨迭代覆盖 (Loop1 读 p[i-1], Loop2 写 p[i])"]
-        direction TB
-        P0["Iter i=0: Loop2 写 p[0]=99"]
-        P1["Iter i=1: Loop1 读 p[0]"]
-        P0 -.->|"语义要求先读旧 p[0] 再覆写<br/>融合后 p[0] 被提前覆写 (非法!)"| P1
-    end
-
-    style Bad1 fill:#fef2f2,stroke:#dc2626
-    style Bad2 fill:#fff7ed,stroke:#ea580c
-```
-
-> **进阶思考：为什么很多笔记里举的 `a[i] = a[i-1] + 1; b[i] = a[i] * 2;` 其实还能抢救，而上面两个绝对不行？**
-> 细心的同学可以自己动手推一下：在 `Loop 1: a[i] = a[i-1] + 1`（$i=1..n-1$）和 `Loop 2: b[i] = a[i] * 2`（$i=0..n-1$）中，循环 2 在迭代 `i` 读的是 `a[i]`，恰好循环 1 在同一轮迭代 `i` 刚刚算完 `a[i]`！所以只要把 `i = 0` 剥离出去先算 `b[0] = a[0] * 2`，后面 $i=1..n-1$ 反而是**合法可融合**的（依赖距离为 0）。真正导致循环融合直接非法的，是上面展示的**“融合后把未来迭代的数据读写顺序倒挂（负依赖距离）”**的场景！
-
----
-
-## 五、更多经典循环优化全景图
-
-在 CS6120 第 11 讲的最后，课程还串讲了四种在现代编译器中出镜率极高的循环变换技术。它们大多与前面学过的“数据局部性”、“指令并行度”紧密相连。
-
-### 5.1 循环展开（Loop Unrolling）
-
-**核心做法**：把循环体手动或自动复制 $k$ 份（称为**展开因子 Unroll Factor**），每次迭代步长从 `1` 变成 `k`；如果总次数 $n$ 不能被 $k$ 整除，末尾再补一个小的收尾循环（称为 **Epilogue / 余数循环**）。
-
-```cpp
-// 展开因子 = 4
-int i = 0;
-for (; i + 3 < n; i += 4) {
-    sum += arr[i] + arr[i + 1] + arr[i + 2] + arr[i + 3];
-}
-for (; i < n; i++) {   // 余数循环 (Epilogue)：处理剩下的 0~3 个元素
-    sum += arr[i];
-}
-```
-
-**为什么要做循环展开？**
-1. **摊薄循环控制开销**：循环比较与跳转指令直接减少为原来的 $1/k$。
-2. **暴露指令级并行（ILP）**：现代 CPU 有多个加法器/加载单元。如果一次写 4 个元素读取（更进一步拆成 4 个独立累加器 `sum0..sum3`），CPU 就可以在同一拍里同时发射多条指令！
-3. **注意事项**：展开因子太大同样会增大代码体积（I-Cache 压力）并耗尽物理寄存器（Register Pressure），一般以 4 或 8 为常见经验值。
-
-```mermaid
-flowchart LR
-    Entry["n 个元素数组"] --> MainLoop["主循环 (步长 k=4)<br/>for (; i + 3 < n; i += 4)<br/>一次处理 arr[i..i+3]<br/>分支开销降至 1/4 + 触发 ILP"]
-    MainLoop -->|"剩余 0~3 个尾巴元素"| Epilogue["余数收尾循环 (Epilogue)<br/>for (; i < n; i++)<br/>逐个处理剩余元素"]
-    Epilogue --> Done["完成"]
-
-    style MainLoop fill:#f0fdf4,stroke:#16a34a
-    style Epilogue fill:#fefce8,stroke:#ca8a04
-```
-
----
-
-### 5.2 循环交换（Loop Interchange）与 Cache 局部性
-
-**核心做法**：对于嵌套循环，交换内外层循环的顺序，使最内层循环访问内存的步幅尽可能为 `1`（连续地址）。
-
-> **名词解释：空间局部性（Spatial Locality）与缓存行（Cache Line）**
-> CPU 嫌主存（DRAM）太慢，于是配备了高速缓存（L1/L2 Cache）。当 CPU 读取 `matrix[0][0]` 时，硬件并不会只搬 4 个字节进来，而是**顺手把相邻的 64 字节（一个 Cache Line，相当于 16 个连续 `int`）一起搬进缓存**。
-> 如果你接下来读 `matrix[0][1]`，数据已经在 L1 Cache 里了（1~4 个时钟周期搞定，**Cache Hit**）；但如果你跳着去读 `matrix[1][0]`（跨越整整一行），就可能直接踩空（**Cache Miss**，花费上百个时钟周期去主存现抓）！
-
-在 C/C++ 中，二维数组是**按行优先（Row-Major）**连续存放在内存里的。观察循环交换前后的巨大差异：
-
-```cpp
-// 优化前：外层列 j、内层行 i —— 每次内层循环都在内存里大幅度跨行跳跃！（Cache 不友好）
-for (int j = 0; j < COLS; j++)
-    for (int i = 0; i < ROWS; i++)
-        matrix[i][j] = 0;
-
-// 优化后（循环交换）：外层行 i、内层列 j —— 顺序扫描连续内存地址！（Cache 极度友好）
-for (int i = 0; i < ROWS; i++)
-    for (int j = 0; j < COLS; j++)
-        matrix[i][j] = 0;
-```
-
-用 Graphviz 直观画出两种遍历顺序在物理一维内存中的轨迹对比：
+用 Graphviz 对比这两种写法的硬件数据依赖图：
 
 ```graphviz
-digraph LoopInterchangeMemory {
+digraph UnrollILP {
+  rankdir=TB;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  subgraph cluster_serial {
+    label="写法 A：单累加器串行链（延迟 4T，硬件多加法器闲置！）";
+    style="rounded,dashed";
+    color="#dc2626";
+
+    A0 [label="sum + a[i]", fillcolor="#fef2f2", color="#dc2626"];
+    A1 [label="+ a[i+1]", fillcolor="#fef2f2", color="#dc2626"];
+    A2 [label="+ a[i+2]", fillcolor="#fef2f2", color="#dc2626"];
+    A3 [label="+ a[i+3]", fillcolor="#fef2f2", color="#dc2626"];
+    A0 -> A1 -> A2 -> A3;
+  }
+
+  subgraph cluster_parallel {
+    label="写法 B：4 路独立累加器拆分（4 通道同时发射，延迟仅 1T！）";
+    style="rounded,dashed";
+    color="#16a34a";
+
+    P0 [label="s0 += a[i]", fillcolor="#f0fdf4", color="#16a34a"];
+    P1 [label="s1 += a[i+1]", fillcolor="#f0fdf4", color="#16a34a"];
+    P2 [label="s2 += a[i+2]", fillcolor="#f0fdf4", color="#16a34a"];
+    P3 [label="s3 += a[i+3]", fillcolor="#f0fdf4", color="#16a34a"];
+    Merge [label="循环外合并：(s0 + s1) + (s2 + s3)", fillcolor="#eff6ff", color="#2563eb"];
+
+    P0 -> Merge;
+    P1 -> Merge;
+    P2 -> Merge;
+    P3 -> Merge;
+  }
+}
+```
+
+---
+
+### 8.2 循环交换（Loop Interchange）：Cache Line 顺行与方向向量红线
+
+在 C/C++ 中，二维数组 `mat[ROWS][COLS]` 是按**行主序（Row-Major）**存储的——第 0 行所有元素紧挨在一起，后面紧跟着第 1 行。CPU 缓存每次搬运一个 **Cache Line（通常 64 字节 = 16 个 `int`）**。
+
+1. **性能差距**：
+   - 列主序遍历（外 `j` 内 `i`）：每次步长为 `COLS * 4` 字节。如果矩阵一行有 4096 列，每次读 `mat[i][j]` 都跨过 16KB 内存，**每一次读取都是 Cache Miss**（整个 64 字节缓存行只用了 4 字节就被踢出去），性能比行主序慢 **10～30 倍**！
+   - 交换为行主序（外 `i` 内 `j`）：步长为 4 字节（Stride-1），一次性把 16 个元素顺手放进 L1 Cache，后续 15 次读取命中率 100%，同时还能顺便激活硬件预取器（Hardware Prefetcher）和 SIMD 连续加载！
+
+```graphviz
+digraph LoopInterchangeCache {
   rankdir=TB;
   node [shape=record, style="filled", fontname="sans-serif", fontsize=11];
   edge [fontname="sans-serif", fontsize=10];
 
-  Mem1 [label="<m0> [0][0]|<m1> [0][1]|<m2> [0][2]|<m3> [0][3]|<m4> [1][0]|<m5> [1][1]|<m6> [1][2]|<m7> [1][3]", fillcolor="#fef2f2", color="#dc2626"];
-  Note1 [shape=box, style="filled,rounded", label="交换前（列优先 j 在外, i 在内）：\n访问顺序 [0][0] -> [1][0] -> [0][1] -> [1][1]\n每次都跨行大跳跃，Cache Line 利用率暴跌！", fillcolor="#fef2f2", color="#dc2626"];
+  MemBad  [label="<m0> [0][0]|<m1> [0][1]|<m2> [0][2]|<m3> [0][3]|<m4> [1][0]|<m5> [1][1]|<m6> [1][2]|<m7> [1][3]", fillcolor="#fef2f2", color="#dc2626"];
+  MemGood [label="<n0> [0][0]|<n1> [0][1]|<n2> [0][2]|<n3> [0][3]|<n4> [1][0]|<n5> [1][1]|<n6> [1][2]|<n7> [1][3]", fillcolor="#f0fdf4", color="#16a34a"];
 
-  Mem2 [label="<n0> [0][0]|<n1> [0][1]|<n2> [0][2]|<n3> [0][3]|<n4> [1][0]|<n5> [1][1]|<n6> [1][2]|<n7> [1][3]", fillcolor="#f0fdf4", color="#16a34a"];
-  Note2 [shape=box, style="filled,rounded", label="交换后（行优先 i 在外, j 在内）：\n访问顺序 [0][0] -> [0][1] -> [0][2] -> [0][3] -> [1][0]\n严格连续顺读，整条 Cache Line 100% 命中！", fillcolor="#f0fdf4", color="#16a34a"];
+  NoteBad  [shape=box, style="filled,rounded", label="列优先（外 j 内 i）：[0][0] -> [1][0] -> [0][1] -> [1][1]\n每次跨越一整行，Cache Line 利用率暴跌！", fillcolor="#fef2f2", color="#dc2626"];
+  NoteGood [shape=box, style="filled,rounded", label="行优先（外 i 内 j）：[0][0] -> [0][1] -> [0][2] -> [0][3]\nStride-1 顺读，一整条 64B Cache Line 100% 命中！", fillcolor="#f0fdf4", color="#16a34a"];
 
-  Note1 -> Mem1 [style=invis];
-  Mem1:m0 -> Mem1:m4 [color="#dc2626", penwidth=1.5, constraint=false];
-  Mem1:m4 -> Mem1:m1 [color="#dc2626", style=dashed, constraint=false];
+  NoteBad -> MemBad [style=invis];
+  MemBad:m0 -> MemBad:m4 [color="#dc2626", penwidth=1.6, constraint=false];
+  MemBad:m4 -> MemBad:m1 [color="#dc2626", style=dashed, constraint=false];
 
-  Note2 -> Mem2 [style=invis];
-  Mem2:n0 -> Mem2:n1 -> Mem2:n2 -> Mem2:n3 [color="#16a34a", penwidth=1.8, constraint=false];
+  NoteGood -> MemGood [style=invis];
+  MemGood:n0 -> MemGood:n1 -> MemGood:n2 -> MemGood:n3 [color="#16a34a", penwidth=1.8, constraint=false];
 }
 ```
-
-> **合法性提醒**：与循环融合一样，循环交换也依赖**依赖分析（Dependence Analysis）**。只有当交换内外层顺序不会颠倒任何跨迭代读写依赖的方向时，才能安全交换。
+2. **合法性铁律（回忆第 6 章方向向量！）**：
+   看下面这个绝对不能交换的嵌套循环：
+   ```cpp
+   // 原循环（i 在外，j 在内）
+   for (int i = 1; i < R; i++)
+       for (int j = 0; j < C - 1; j++)
+           m[i][j] = m[i - 1][j + 1] + 1;
+   ```
+   写 `(i, j)` 依赖于读 `(i - 1, j + 1)`。计算距离向量：
+   $$d = (i_{\text{dst}} - i_{\text{src}},\ j_{\text{dst}} - j_{\text{src}}) = (i - (i-1),\ j - (j+1)) = (+1,\ -1)$$
+   方向向量为 **`(<, >)`**。在外层 `i` 先行的情况下，第一个非零分量是 `<`，完全合法！
+   **但如果交换内外层（变成 `j` 在外、`i` 在内）**，方向向量瞬间翻转为 **`(>, <)`**！第一个非零分量成了 `>`，意味着计算 `m[i][j]` 时必须去读“下一轮外层循环 `j+1` 才会被算出来的 `m[i-1][j+1]`”——时间倒流，结果直接算错！
 
 ---
 
-### 5.3 循环剥离（Loop Peeling）
+### 8.3 循环分块（Loop Tiling / Blocking）：拯救矩阵乘法与片上缓存
 
-**核心做法**：把循环的前几次（或后几次）迭代从循环中“剥”出来放到循环外单独执行，让剩下的主循环变得极其干净。
+在经典三重矩阵乘法 $C[i][j] += A[i][k] \times B[k][j]$ 中，哪怕把循环顺序调整为 `i-k-j`（内层全部连续访存），当矩阵维度 $N = 2048$ 时（单个矩阵占用 $2048 \times 2048 \times 4\text{B} = 16\text{MB}$），L1 Cache 只有区区 **32KB**！每跑完几行 `B`，刚进 L1 Cache 的数据就被新数据挤出去了，等你算下一行 `A` 时又得重新从 DRAM 搬一遍 `B`，总体算术复用率惨不忍睹。
 
-**两大经典用途**：
-1. **消除循环内部特判分支**：例如循环里只有 `i == 0` 时做特殊初始化（`if (i == 0) ... else ...`），把第 `0` 次剥离到循环前面，主循环里立刻没有了分支！
-2. **对齐迭代空间，充当其他优化的“垫脚石”**：例如 Loop 1 从 `i = 1..n-1`，Loop 2 从 `i = 0..n-1`，剥离 Loop 2 的 `i = 0` 后，两个循环的边界就彻底对齐为 `1..n-1`，**循环融合（Loop Fusion）** 就能顺利接手！
+**循环分块（Loop Tiling / Blocking）** 的天才思路是：**不要一口吞下整行，而是把 $N \times N$ 矩阵切成 $B \times B$ 的小方块（Tile），把 3 重循环扩成 6 重循环！**
 
-```cpp
-// 优化前：每次迭代都检查 i == 0
-for (int i = 0; i < n; i++) {
-    if (i == 0) out[0] = init_val;
-    else        out[i] = out[i - 1] + arr[i];
-}
+**分块大小 $B$ 怎么算？**
+只要让当前同时活跃的三个 $B \times B$ 小矩阵块 $A_{\text{tile}}$、$B_{\text{tile}}$、$C_{\text{tile}}$ 的总字节数不超过 L1 Cache 容量（例如 32KB）：
 
-// 优化后（循环剥离）：剥离 i = 0，主循环零分支
-if (n > 0) out[0] = init_val;
-for (int i = 1; i < n; i++) {
-    out[i] = out[i - 1] + arr[i];
+$$3 \times B^2 \times 4\text{ Bytes} \le 32768\text{ Bytes} \implies B^2 \le 2730 \implies B \approx 32 \text{（取 2 的幂如 } 16 \text{ 或 } 32\text{）}$$
+
+这样一来，每从主存把一块 $B \times B$ 搬进 L1 Cache（或 NPU 片上 SRAM），就会在片上反复参与 $B$ 次外积复用，**把对主存的访问总量整整降低 $B$ 倍（例如 32 倍）**！
+
+用 Graphviz 展示 Loop Tiling 如何将大矩阵切分并驻留片上缓存复用：
+
+```graphviz
+digraph LoopTiling {
+  rankdir=LR;
+  node [shape=box, style="filled,rounded", fontname="sans-serif", fontsize=11];
+  edge [fontname="sans-serif", fontsize=10];
+
+  Big [label="片外主存 / HBM\n完整大矩阵 A, B, C (N x N)\n总容量 ~几十 MB，远超 L1 Cache！", fillcolor="#fef2f2", color="#dc2626"];
+  Tile [label="切分出 B x B 小方块 (Tile)\n3 * B^2 * 4B <= 32KB\n完美驻留 L1 Cache / NPU 片上 SRAM！", fillcolor="#eff6ff", color="#2563eb", penwidth=2];
+  Reuse [label="内层微核 (i, k, j in Tile)\n每个元素在片上复用 B 次\n主存访存量暴降 1/B！", fillcolor="#f0fdf4", color="#16a34a"];
+
+  Big -> Tile [label="外层 Tile 循环 (ii, kk, jj)"];
+  Tile -> Reuse [label="内层点算循环 (i, k, j)"];
 }
 ```
+
+---
+
+### 8.4 终极汇聚：前面所有优化如何共同铺平 SIMD 自动向量化之路？
+
+学到这里，你可以回头串联起一条让人拍案叫绝的因果链——**为什么编译器做 SIMD 自动向量化（Auto-Vectorization）之前，必须把前面所有循环优化几乎跑遍？**
 
 ```mermaid
-flowchart LR
-    Orig["原循环 i = 0..n-1<br/>每轮都要判 if (i == 0)"] --> Peel["剥离第 0 轮<br/>if (n > 0) out[0] = init_val"]
-    Peel --> Clean["干净主循环 i = 1..n-1<br/>out[i] = out[i-1] + arr[i]<br/>（内部彻底无分支！）"]
+flowchart TD
+    R["前置铺垫 1: Loop Rotation + Preheader + LICM<br/>保证循环体必执行，且不变表达式全部搬到循环外"] --> U["前置铺垫 2: Loop Unswitching + Loop Peeling<br/>消除不变 if 分支 + 剥离对齐起始内存地址"]
+    U --> I["前置铺垫 3: IVE 归纳变量消除 & Interchange<br/>下标变连续步长-1指针（Stride-1 访存对齐）"]
+    I --> D["前置铺垫 4: 依赖分析 & Loop Fission<br/>确认无跨迭代真依赖冲突（或用裂变隔离开依赖链）"]
+    D --> V["终极收获: SIMD Auto-Vectorization<br/>成功打包为 AVX2 / NEON / RVV 向量指令！<br/>单周期吞吐提升 4x ~ 16x"]
 
-    style Orig fill:#fef2f2,stroke:#dc2626
-    style Peel fill:#f3e8ff,stroke:#9333ea
-    style Clean fill:#f0fdf4,stroke:#16a34a
+    style V fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
 ```
 
 ---
 
-### 5.4 局部性变换（Locality Transformations / Loop Tiling 简介）
+## 九、现代编译器工业视角：LLVM Pass 管线与 MLIR 结构化循环
 
-当遇到矩阵乘法（$C[i][j] += A[i][k] \times B[k][j]$）这种三重循环时，仅仅靠“循环交换”往往无法让 $A$、$B$、$C$ 三个矩阵同时对 Cache 友好（在 $k$ 维度上 $B[k][j]$ 依然在跨行跳跃）。
+最后，我们把视线从概念拉到你未来真正会打交道的工业编译器源码上——**LLVM** 与 **MLIR**。
 
-**局部性变换**（代表性技术是 **循环分块 Loop Tiling / Blocking**）会把巨大的矩阵切成一个个刚好能塞进 CPU L1 Cache 或 NPU 片上 SRAM 的小方块（Tile），先在小方块内部把所有能复用的乘加全部算完，再换下一块——这是高性能 BLAS 库（如 OpenBLAS / cuBLAS）以及现代 AI 编译器（MLIR Affine / Linalg / Triton）最核心的底层数学变换之一。
+### 9.1 LLVM 中的标准 Loop Pass 顺序
 
----
+在 LLVM 新 Pass 管理器（NPM, New Pass Manager）中，针对循环的标准化处理顺序高度讲究（**Phase Ordering**）：
 
-## 六、总结：经典循环优化对照表与分析依赖图
+1. **`LoopSimplifyPass`**：强行构造出唯一的 `Preheader`、单一 `Latch` 和 `Dedicated Exit Blocks`。
+2. **`LoopRotatePass`**：把 `while` 形态旋转成 `Guard + do-while` 形态。
+3. **`LCSSAPass`**：在专用退出块插入闭合 `.lcssa` $\phi$ 节点，隔离内外数据流。
+4. **`LICMPass`**：基于 `MemorySSA` 与别名分析（`AliasAnalysis`）执行安全外提与标量提升。
+5. **`IndVarSimplifyPass`**：调用 `ScalarEvolution (SCEV)` 统一简化归纳变量并执行 LFTR。
+6. **`SimpleLoopUnswitchPass`**：在代价模型约束下外提循环不变分支。
+7. **`LoopVectorizePass` & `LoopUnrollPass`**：在循环已经极其干净纯粹的黄金时机，完成 SIMD 向量化与循环展开！
 
-下面这张 Mermaid 依赖图展示了“**前端分析 Pass**”是如何支撑起“**循环优化 Pass**”的：
+### 9.2 为什么 MLIR 的 `scf.for` / `affine.for` 让循环优化如虎添翼？
 
-```mermaid
-flowchart LR
-    subgraph Analysis["基础分析层（编译器先看懂代码）"]
-        A1["CFG 与支配分析<br/>（自然循环 / 回边识别）"]
-        A2["循环不变性分析<br/>（Loop Invariance）"]
-        A3["归纳变量分析<br/>（基本 IV / 衍生 IV / φ 环）"]
-        A4["数据依赖与活跃分析<br/>（RAW/WAR 依赖 / Liveness）"]
-    end
+在传统的低级 IR（如 LLVM IR / Bril）里，循环被彻底打散成了一堆基本块（BB）和跳转边（`br` / `cond_br`）。每次你想做 **Loop Interchange** 或 **Loop Tiling**，都必须痛苦地：
+- 重新跑支配树和回边搜索来“猜”哪几个块是一个循环；
+- 仔细缝合几十条跳转边和对应的 $\phi$ 节点，稍不留神 CFG 就破损崩溃。
 
-    subgraph Opts["循环变换与优化层（动手改写 IR）"]
-        O1["LICM（不变代码外提）"]
-        O2["IVE（归纳变量消除 & 指针递增）"]
-        O3["Loop Unswitching（循环外提）"]
-        O4["Loop Fusion（循环融合 & 算子融合）"]
-        O5["Loop Interchange（循环交换）"]
-        O6["Loop Unrolling / Peeling（展开与剥离）"]
-    end
+而在 **MLIR**（特别是 **`scf` 结构化控制流方言** 和 **`affine` 多面体仿射方言**）中，循环本身就是一等公民（Region-based 结构化操作）！
 
-    A1 --> O1 & O2 & O3 & O4 & O5 & O6
-    A2 --> O1 & O2 & O3
-    A3 --> O2 & O4
-    A4 --> O2 & O4 & O5
-
-    style Analysis fill:#eff6ff,stroke:#2563eb
-    style Opts fill:#f0fdf4,stroke:#16a34a
+```mlir
+// MLIR affine.for 直接在 IR 语法层保留了边界、步长与多维数组仿射索引！
+affine.for %i = 0 to %N {
+  affine.for %j = 0 to %M {
+    %val = affine.load %A[%i, %j] : memref<?x?xf32>
+    %res = arith.mulf %val, %cst : f32
+    affine.store %res, %B[%i, %j] : memref<?x?xf32>
+  }
+}
 ```
 
-最后，用一张汇总表收束全文所有循环优化技术的核心画像：
-
-| 优化技术 | 核心目标 | 关键依赖分析 | 主要收益 | 潜在风险 / 需要注意的坑 |
-| :--- | :--- | :--- | :--- | :--- |
-| **LICM（循环不变代码外提）** | 把固定计算搬到 `Preheader` | 支配分析、循环不变性分析 | 消除每轮重复计算 | 若语句可能抛异常（如除零），不可盲目投机外提 |
-| **归纳变量消除（IVE）** | 用加法递增替代 `c*i+d` 乘法 | 归纳变量分析（SSA $\phi$ 环）、不变性分析 | 消除乘法器消耗、消除冗余计数器 | 需配合复制传播与 DCE 才能删掉旧变量 `i` |
-| **循环外提（Unswitching）** | 把不变条件分支搬出循环 | 循环不变性分析 | 消除分支惩罚、解锁 SIMD 向量化 | 多个不变分支组合会导致 $2^k$ 代码膨胀 |
-| **循环融合（Loop Fusion）** | 合并同结构相邻循环 | 归纳变量分析、跨迭代依赖分析、活跃分析 | 减少控制开销、消除中间数组、省内存带宽 | 负方向跨迭代依赖（RAW/WAR）会直接算错 |
-| **循环展开（Unrolling）** | 循环体复制 $k$ 份 | 边界/余数处理 | 减少分支次数、增加指令级并行（ILP） | 代码变长、寄存器压力升高 |
-| **循环交换（Interchange）** | 调整嵌套循环内外层顺序 | 数据依赖分析 | 极大提升空间局部性与 Cache 命中率 | 若依赖方向被反转则变换非法 |
-| **循环剥离（Peeling）** | 单独拆出首尾几次迭代 | 边界分析 | 消除边界 `if`、为循环融合/向量化对齐边界 | 轻微代码重复 |
-
-> **CS6120 课程里程碑定位**：本讲（Lecture 11）正式为 Cornell CS6120 的“**函数内经典优化（Intra-procedural Classic Optimizations）**”板块画上句号——从局部优化（DCE/LVN）、数据流分析、全局控制流（支配树/LICM）、SSA 构造，一路走到今天的循环优化全家桶。后续编译器视野将转向跨过程分析、动态语言运行时、内存管理与前端/后端实现。
+在这种高层 IR 上：
+- **没有散落的基本块和 `goto` 边**，循环头和 `Preheader` 天然结构化；
+- **多面体编译模型（Polyhedral Model）**可以直接用线性代数整数矩阵解出跨迭代依赖向量，**几行代码就能一键完成 Loop Interchange、Loop Fusion、Loop Tiling 和向量化**，彻底解决了传统 CFG 级循环优化难以大刀阔斧改造嵌套循环的顽疾！
 
 ---
 
-## 七、完整可运行 C++17 实验代码（编译实测验证）
+## 十、完整可运行 C++17 综合实验源码（编译实测验证）
 
-下面是一份把本文所有核心案例（**LICM、衍生归纳变量消除 + 指针递增、循环外提、合法循环融合 + 中间数组消除、RAW/WAR 两种非法融合反例、循环展开与循环交换**）打包在一起的 C++17 单文件实验源码。
+下面这份自包含的 C++17 实验源码把本文覆盖的 **6 大类 12 个精细实验场景**全部写进一个可执行文件里（LICM 与除零投机陷阱、多级衍生 IV 强度削弱、LFTR 指针化 + DCE、Loop Unswitching、Loop Peeling 辅助对齐融合、合法融合 + 标量替换、RAW/WAR 非法融合反例、Loop Fission 隔离依赖拯救向量化、多路累加器拆分 ILP、方向向量 `(<,>)` 非法交换反例、以及 `64x64` 矩阵乘法 `Loop Tiling` 验证）。
 
-你可以直接保存为 `loop_opt_lab.cpp` 并在本地编译运行，亲眼验证每一种优化的等价性以及非法融合为什么会算错：
+保存为 `loop_opt_lab.cpp` 即可直接编译运行：
 
 ```cpp
+#include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <vector>
 
-// 实验 1：循环不变代码外提 (LICM)
+// ============================================================
+// 实验 1：LICM（循环不变代码外提）与投机安全性
+// ============================================================
 int sum_licm_before(const std::vector<int>& arr, int a, int b) {
     int sum = 0;
     for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
-        int invariant_val = a * b; // 每次迭代都重复计算相同的乘法
+        int invariant_val = a * b; // 循环不变计算，重复执行 n 次
         sum += arr[i] + invariant_val;
     }
     return sum;
 }
 
 int sum_licm_after(const std::vector<int>& arr, int a, int b) {
-    int invariant_val = a * b; // 外提到 Preheader（循环外部）
+    int invariant_val = a * b; // 外提到 Preheader（只执行 1 次）
     int sum = 0;
     for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
         sum += arr[i] + invariant_val;
@@ -837,252 +1159,377 @@ int sum_licm_after(const std::vector<int>& arr, int a, int b) {
     return sum;
 }
 
-// 实验 2：归纳变量消除 (IVE) 与指针递增 (Pointer Bumping)
+// 投机安全性反例演示：若把条件分支里的除法强行外提，在 b==0 时会触发 UB/崩溃
+int licm_speculation_safe(const std::vector<int>& arr, int a, int b) {
+    int sum = 0;
+    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
+        if (b != 0) {
+            int q = a / b; // 虽是循环不变量，但受 b != 0 保护，未支配循环出口！
+            sum += arr[i] + q;
+        } else {
+            sum += arr[i];
+        }
+    }
+    return sum;
+}
+
+// ============================================================
+// 实验 2：归纳变量消除 (IVE)、多级衍生 IV 与 LFTR 指针化
+// ============================================================
 void demo_induction_variable() {
     int sum_original = 0;
     int sum_optimized = 0;
 
-    // 优化前：每次迭代计算衍生归纳变量 j = 4 * i + 10（含乘法）
+    // 2A：单级 + 多级衍生归纳变量（j = 4*i + 10, k = 2*j + 5 = 8*i + 25）
     for (int i = 0; i < 100; ++i) {
         int j = 4 * i + 10;
-        sum_original += j;
+        int k = 2 * j + 5;
+        sum_original += (j + k);
     }
 
-    // 优化后（强度削弱）：用加法递增替代乘法
-    int j = 10;         // j_0 = c * 0 + d = 10
-    int j_step = 4 * 1; // c * e = 4 * 1（循环不变量）
+    // 强度削弱后：Preheader 初始化初值与步长，循环内全改为加法
+    int j = 10;          // j_0 = 4*0 + 10
+    int j_step = 4;      // c1 * e = 4 * 1
+    int k = 25;          // k_0 = 2*10 + 5
+    int k_step = 8;      // c2 * j_step = 2 * 4
     for (int i = 0; i < 100; ++i) {
-        sum_optimized += j;
-        j += j_step;    // 仅加法！
+        sum_optimized += (j + k);
+        j += j_step;
+        k += k_step;
     }
 
-    std::cout << "[实验 2A - 衍生归纳变量消除] 原始: " << sum_original
+    std::cout << "[实验 2A - 多级衍生 IV 强度削弱] 原始: " << sum_original
               << ", 优化后: " << sum_optimized << "\n";
 
-    // 实验 2B：数组下标转为指针递增 + 消除旧归纳变量 i（Copy Prop + DCE 后）
+    // 2B：LFTR（线性函数测试替换）+ 指针递增 + DCE 彻底消除基本归纳变量 i
     std::vector<int> a1(10), a2(10);
     for (int i = 0; i < 10; ++i) {
         a1[i] = i;
         a2[i] = i;
     }
 
-    // 优化前：下标寻址（底层等价于 base + i * sizeof(int)）
     for (int i = 0; i < 10; ++i) {
         a1[i] = a1[i] * 2 + 1;
     }
 
-    // 优化后：指针递增 + 终止条件改写为指针比较，基本归纳变量 i 被彻底消除
     int* a_i = a2.data();
-    int* a_end = a2.data() + 10; // 循环不变量
+    int* a_end = a2.data() + 10; // LFTR 将 i < 10 等价改写为 a_i < a_end
     while (a_i < a_end) {
         *a_i = (*a_i) * 2 + 1;
-        ++a_i; // 底层即地址 += sizeof(int)
+        ++a_i; // 仅指针加法递增，旧计数器 i 被 DCE 完全消除
     }
 
-    std::cout << "[实验 2B - 指针递增替代下标] 结果完全一致: "
+    std::cout << "[实验 2B - LFTR 指针化 + DCE] 结果完全一致: "
               << (a1 == a2 ? "true" : "false") << ", a2[9]=" << a2[9] << "\n";
 }
 
-// 实验 3：循环外提 (Loop Unswitching)
-int unswitch_before(const std::vector<int>& arr, bool cond) {
-    int sum = 0;
-    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
-        if (cond) {
-            sum += arr[i] * 2;
-        } else {
-            sum += arr[i] + 1;
-        }
-    }
-    return sum;
-}
-
-int unswitch_after(const std::vector<int>& arr, bool cond) {
-    int sum = 0;
+// ============================================================
+// 实验 3：循环外提 (Unswitching) 与循环剥离 (Peeling) 对齐边界
+// ============================================================
+void demo_unswitching_and_peeling() {
+    std::vector<int> arr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     int n = static_cast<int>(arr.size());
-    if (cond) {
-        for (int i = 0; i < n; ++i) sum += arr[i] * 2;
-    } else {
-        for (int i = 0; i < n; ++i) sum += arr[i] + 1;
+    bool cond = true;
+
+    // 3A：Loop Unswitching
+    int sum_before = 0, sum_after = 0;
+    for (int i = 0; i < n; ++i) {
+        sum_before += (cond ? arr[i] * 2 : arr[i] + 1);
     }
-    return sum;
+    if (cond) {
+        for (int i = 0; i < n; ++i) sum_after += arr[i] * 2;
+    } else {
+        for (int i = 0; i < n; ++i) sum_after += arr[i] + 1;
+    }
+    std::cout << "[实验 3A - 循环外提] 优化前: " << sum_before
+              << ", 优化后: " << sum_after << "\n";
+
+    // 3B：Loop Peeling 消除边界错位并打通后续融合
+    std::vector<int> a = {5, 2, 3, 4, 5};
+    std::vector<int> b_orig(5, 0);
+    for (int i = 1; i < 5; ++i) a[i] = a[i - 1] + 1;       // i = 1..4
+    for (int i = 0; i < 5; ++i) b_orig[i] = a[i] * 2;      // i = 0..4
+
+    std::vector<int> a2 = {5, 2, 3, 4, 5};
+    std::vector<int> b_peel_fuse(5, 0);
+    // 剥离出 b[0] 后，剩余 i=1..4 边界完全对齐且依赖距离为 0，可直接合法融合！
+    b_peel_fuse[0] = a2[0] * 2;
+    for (int i = 1; i < 5; ++i) {
+        a2[i] = a2[i - 1] + 1;
+        b_peel_fuse[i] = a2[i] * 2;
+    }
+    std::cout << "[实验 3B - 循环剥离辅助合法融合] 结果一致: "
+              << (b_orig == b_peel_fuse ? "true" : "false")
+              << ", b[4]=" << b_peel_fuse[4] << "\n";
 }
 
-// 实验 4：循环融合 (Loop Fusion)、中间数组消除与非法融合反例
-void demo_loop_fusion() {
+// ============================================================
+// 实验 4：循环融合、中间数组消除、RAW/WAR 非法融合、以及逆操作循环裂变
+// ============================================================
+void demo_fusion_and_fission() {
     const int n = 6;
-    std::vector<int> a(n), b(n), c_before(n), c_fused(n), c_no_tmp(n);
-    for (int i = 0; i < n; ++i) a[i] = i + 1; // {1, 2, 3, 4, 5, 6}
+    std::vector<int> a(n), b(n), c_before(n), c_no_tmp(n);
+    for (int i = 0; i < n; ++i) a[i] = i + 1;
 
-    // 优化前：两个独立循环 + 中间数组 b
     for (int i = 0; i < n; ++i) b[i] = a[i] * 2 + 1;
     for (int i = 0; i < n; ++i) c_before[i] = b[i] + 3;
 
-    // 优化后 A：融合为一个循环
+    // 合法融合 + 标量替换消除中间数组 b
     for (int i = 0; i < n; ++i) {
-        b[i] = a[i] * 2 + 1;
-        c_fused[i] = b[i] + 3;
-    }
-
-    // 优化后 B：若 b 在后续不再被使用 (Dead)，彻底消除中间数组 b
-    for (int i = 0; i < n; ++i) {
-        int temp = a[i] * 2 + 1; // 仅存放在寄存器中，零内存写回
+        int temp = a[i] * 2 + 1;
         c_no_tmp[i] = temp + 3;
     }
 
-    std::cout << "[实验 4A - 合法循环融合] c_no_tmp = ";
+    std::cout << "[实验 4A - 合法融合 + 标量替换] c = ";
     for (int x : c_no_tmp) std::cout << x << " ";
-    std::cout << "(与优化前一致: "
-              << (c_before == c_fused && c_before == c_no_tmp ? "true" : "false")
-              << ")\n";
+    std::cout << "(一致: " << (c_before == c_no_tmp ? "true" : "false") << ")\n";
 
-    // 实验 4B：非法融合反例 1（真依赖 RAW 被破坏：Loop 1 写 f[i]，Loop 2 读 f[i+1]）
+    // 非法融合 1：负向真依赖 RAW (d = -1)
     std::vector<int> f1 = {1, 2, 3, 4, 5}, g1(4, 0);
-    for (int i = 0; i < 5; ++i) f1[i] = f1[i] * 10;    // 先全部更新为 {10,20,30,40,50}
-    for (int i = 0; i < 4; ++i) g1[i] = f1[i + 1] + 1; // 读取新值 -> {21,31,41,51}
+    for (int i = 0; i < 5; ++i) f1[i] = f1[i] * 10;
+    for (int i = 0; i < 4; ++i) g1[i] = f1[i + 1] + 1;
 
     std::vector<int> f2 = {1, 2, 3, 4, 5}, g2(4, 0);
     for (int i = 0; i < 4; ++i) {
-        f2[i] = f2[i] * 10;      // i=0 时仅更新了 f2[0]
-        g2[i] = f2[i + 1] + 1;   // 此时 f2[1] 还是旧值 2 -> {3,4,5,6}！语义破坏！
+        f2[i] = f2[i] * 10;
+        g2[i] = f2[i + 1] + 1; // 错误：读取未更新的 f2[i+1]
     }
+    std::cout << "[实验 4B - 非法融合(RAW d=-1)] 正确 g1[0]=" << g1[0]
+              << " vs 错误 g2[0]=" << g2[0] << "\n";
 
-    // 实验 4C：非法融合反例 2（反依赖 WAR 被破坏：Loop 1 读 p[i-1]，Loop 2 写 p[i]）
+    // 非法融合 2：反依赖 WAR 被破坏
     std::vector<int> p1 = {1, 2, 3, 4, 5}, q1(5, 0);
-    for (int i = 1; i < 5; ++i) q1[i] = p1[i - 1] * 2; // 读取旧值 -> {0,2,4,6,8}
-    for (int i = 0; i < 5; ++i) p1[i] = 99;            // 再覆写 p1
+    for (int i = 1; i < 5; ++i) q1[i] = p1[i - 1] * 2;
+    for (int i = 0; i < 5; ++i) p1[i] = 99;
 
     std::vector<int> p2 = {1, 2, 3, 4, 5}, q2(5, 0);
     for (int i = 0; i < 5; ++i) {
-        if (i >= 1) q2[i] = p2[i - 1] * 2; // 读到的 p2[i-1] 已被上一轮覆写成 99！
+        if (i >= 1) q2[i] = p2[i - 1] * 2; // 错误：p2[i-1] 已被上轮覆写成 99
         p2[i] = 99;
     }
+    std::cout << "[实验 4C - 非法融合(WAR 破坏)] 正确 q1[2]=" << q1[2]
+              << " vs 错误 q2[2]=" << q2[2] << "\n";
 
-    std::cout << "[实验 4B - 非法融合(RAW破坏)] 正确 g1=";
-    for (int v : g1) std::cout << v << " ";
-    std::cout << "| 错误 g2=";
-    for (int v : g2) std::cout << v << " ";
-    std::cout << "\n[实验 4C - 非法融合(WAR破坏)] 正确 q1=";
-    for (int v : q1) std::cout << v << " ";
-    std::cout << "| 错误 q2=";
-    for (int v : q2) std::cout << v << " ";
-    std::cout << "\n";
+    // 循环裂变 (Loop Fission)：拆分依赖链与独立语句以拯救 SIMD 向量化
+    std::vector<int> x1 = {1, 2, 3, 4, 5}, y1(5), z1 = {10, 20, 30, 40, 50};
+    for (int i = 1; i < 5; ++i) {
+        x1[i] = x1[i - 1] + 3; // 存在跨迭代真依赖 (不可向量化)
+        y1[i] = z1[i] * 2;     // 与 x1 完全无关 (被迫困在标量循环里！)
+    }
+
+    std::vector<int> x2 = {1, 2, 3, 4, 5}, y2(5), z2 = {10, 20, 30, 40, 50};
+    for (int i = 1; i < 5; ++i) x2[i] = x2[i - 1] + 3; // 标量串行循环
+    for (int i = 1; i < 5; ++i) y2[i] = z2[i] * 2;     // 完全独立，可自动 SIMD 向量化！
+    std::cout << "[实验 4D - 循环裂变隔离依赖] x一致=" << (x1 == x2 ? "true" : "false")
+              << ", y一致=" << (y1 == y2 ? "true" : "false") << "\n";
 }
 
-// 实验 5：循环展开 (Unrolling) 与循环交换 (Interchange)
-void demo_unroll_and_interchange() {
-    std::vector<int> arr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-    int n = static_cast<int>(arr.size());
+// ============================================================
+// 实验 5：循环展开 + 打破累加器串行依赖链 (ILP)
+// ============================================================
+void demo_unroll_ilp() {
+    const int n = 100000;
+    std::vector<double> data(n, 1.0);
 
-    // 展开因子 4
-    int sum_unrolled = 0;
+    // 写法 A：仅展开索引，仍用单个 sum（存在串行浮点加法依赖链）
+    double sum_single = 0.0;
     int i = 0;
     for (; i + 3 < n; i += 4) {
-        sum_unrolled += arr[i] + arr[i + 1] + arr[i + 2] + arr[i + 3];
+        sum_single = sum_single + data[i] + data[i + 1] + data[i + 2] + data[i + 3];
     }
-    for (; i < n; ++i) { // 余数收尾循环 (Epilogue)
-        sum_unrolled += arr[i];
+    for (; i < n; ++i) sum_single += data[i];
+
+    // 写法 B：展开因子 4 + 4 路独立累加器（打破依赖链，真正释放硬件 ILP）
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    i = 0;
+    for (; i + 3 < n; i += 4) {
+        s0 += data[i];
+        s1 += data[i + 1];
+        s2 += data[i + 2];
+        s3 += data[i + 3];
     }
-    std::cout << "[实验 5A - 循环展开 (因子4)] sum = " << sum_unrolled << "\n";
+    double sum_split = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) sum_split += data[i];
 
-    // 循环交换：行优先遍历 3x4 矩阵
-    const int ROWS = 3, COLS = 4;
-    int mat[ROWS][COLS] = {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}};
-    int sum_col = 0, sum_row = 0;
+    std::cout << "[实验 5 - 展开与多路累加器拆分 ILP] single=" << sum_single
+              << ", split=" << sum_split << "\n";
+}
 
-    // 交换前：列优先（跳跃访问内存，Cache 不友好）
-    for (int c = 0; c < COLS; ++c)
-        for (int r = 0; r < ROWS; ++r)
-            sum_col += mat[r][c];
+// ============================================================
+// 实验 6：循环交换合法性边界 + 循环分块 (Tiling) 矩阵乘法
+// ============================================================
+void demo_interchange_and_tiling() {
+    // 6A：非法循环交换反例（方向向量为 (<, >)，交换后变成 (>, <) 违反因果！）
+    // 原循环：a[i][j] = a[i-1][j+1] + 1
+    // 在 (i, j) 空间：写 (i, j) 依赖 (i-1, j+1)，距离向量 (+1, -1)，即方向 (<, >)
+    const int R = 4, C = 4;
+    int m_orig[R][C] = {
+        {1, 1, 1, 1},
+        {1, 1, 1, 1},
+        {1, 1, 1, 1},
+        {1, 1, 1, 1}
+    };
+    int m_bad[R][C] = {
+        {1, 1, 1, 1},
+        {1, 1, 1, 1},
+        {1, 1, 1, 1},
+        {1, 1, 1, 1}
+    };
 
-    // 交换后：行优先（连续顺序访问内存，Cache 友好）
-    for (int r = 0; r < ROWS; ++r)
-        for (int c = 0; c < COLS; ++c)
-            sum_row += mat[r][c];
+    // 正确：i 在外，j 在内
+    for (int i = 1; i < R; ++i)
+        for (int j = 0; j < C - 1; ++j)
+            m_orig[i][j] = m_orig[i - 1][j + 1] + 1;
 
-    std::cout << "[实验 5B - 循环交换] 列优先 sum=" << sum_col
-              << ", 行优先 sum=" << sum_row << "\n";
+    // 非法交换：j 在外，i 在内（i=1..3 时会先读尚未更新的 m[0..2][j+1]，再在下一轮 j+1 才去写！）
+    for (int j = 0; j < C - 1; ++j)
+        for (int i = 1; i < R; ++i)
+            m_bad[i][j] = m_bad[i - 1][j + 1] + 1;
+
+    std::cout << "[实验 6A - 非法循环交换(方向(<,>)变(>,<))] 正确 m[3][0]=" << m_orig[3][0]
+              << " vs 错误 m_bad[3][0]=" << m_bad[3][0] << "\n";
+
+    // 6B：循环分块 (Loop Tiling) 矩阵乘法 C = A * B
+    const int N = 64;
+    const int B = 16; // 分块大小 (Tile Size)，让三个 BxB 小块同时装进 L1 Cache
+    std::vector<int> A(N * N, 1), Bm(N * N, 2), C_naive(N * N, 0), C_tiled(N * N, 0);
+
+    // 普通 i-k-j（行友好，但超大 N 时 B 的整行仍可能被驱逐出 L1 Cache）
+    for (int i = 0; i < N; ++i)
+        for (int k = 0; k < N; ++k)
+            for (int j = 0; j < N; ++j)
+                C_naive[i * N + j] += A[i * N + k] * Bm[k * N + j];
+
+    // Tiled 6 重循环：先按块遍历 (ii, kk, jj)，再在片上小块内完整复用计算
+    for (int ii = 0; ii < N; ii += B)
+        for (int kk = 0; kk < N; kk += B)
+            for (int jj = 0; jj < N; jj += B)
+                for (int i = ii; i < ii + B; ++i)
+                    for (int k = kk; k < kk + B; ++k)
+                        for (int j = jj; j < jj + B; ++j)
+                            C_tiled[i * N + j] += A[i * N + k] * Bm[k * N + j];
+
+    std::cout << "[实验 6B - Loop Tiling 矩阵乘法 (64x64, Tile=16)] 结果完全一致: "
+              << (C_naive == C_tiled ? "true" : "false")
+              << ", C[0]=" << C_tiled[0] << "\n";
 }
 
 int main() {
     std::vector<int> arr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     std::cout << "[实验 1 - LICM] 优化前: " << sum_licm_before(arr, 3, 7)
-              << ", 优化后: " << sum_licm_after(arr, 3, 7) << "\n";
+              << ", 优化后: " << sum_licm_after(arr, 3, 7)
+              << ", 安全守卫(b=0): " << licm_speculation_safe(arr, 3, 0) << "\n";
 
     demo_induction_variable();
-
-    std::cout << "[实验 3 - 循环外提] cond=true: "
-              << unswitch_before(arr, true) << " vs " << unswitch_after(arr, true)
-              << " | cond=false: "
-              << unswitch_before(arr, false) << " vs " << unswitch_after(arr, false) << "\n";
-
-    demo_loop_fusion();
-    demo_unroll_and_interchange();
+    demo_unswitching_and_peeling();
+    demo_fusion_and_fission();
+    demo_unroll_ilp();
+    demo_interchange_and_tiling();
     return 0;
 }
 ```
 
 ### 编译与实际运行输出
 
-使用 `g++ -std=c++17 -O2 -Wall -Wextra loop_opt_lab.cpp -o loop_opt_lab && ./loop_opt_lab` 编译运行，实际输出如下：
+使用 `g++ -std=c++17 -O2 -Wall -Wextra loop_opt_lab.cpp -o loop_opt_lab && ./loop_opt_lab` 编译运行，实测输出如下：
 
 ```text
-[实验 1 - LICM] 优化前: 265, 优化后: 265
-[实验 2A - 衍生归纳变量消除] 原始: 20800, 优化后: 20800
-[实验 2B - 指针递增替代下标] 结果完全一致: true, a2[9]=19
-[实验 3 - 循环外提] cond=true: 110 vs 110 | cond=false: 65 vs 65
-[实验 4A - 合法循环融合] c_no_tmp = 6 8 10 12 14 16 (与优化前一致: true)
-[实验 4B - 非法融合(RAW破坏)] 正确 g1=21 31 41 51 | 错误 g2=3 4 5 6 
-[实验 4C - 非法融合(WAR破坏)] 正确 q1=0 2 4 6 8 | 错误 q2=0 198 198 198 198 
-[实验 5A - 循环展开 (因子4)] sum = 55
-[实验 5B - 循环交换] 列优先 sum=78, 行优先 sum=78
+[实验 1 - LICM] 优化前: 265, 优化后: 265, 安全守卫(b=0): 55
+[实验 2A - 多级衍生 IV 强度削弱] 原始: 62900, 优化后: 62900
+[实验 2B - LFTR 指针化 + DCE] 结果完全一致: true, a2[9]=19
+[实验 3A - 循环外提] 优化前: 110, 优化后: 110
+[实验 3B - 循环剥离辅助合法融合] 结果一致: true, b[4]=18
+[实验 4A - 合法融合 + 标量替换] c = 6 8 10 12 14 16 (一致: true)
+[实验 4B - 非法融合(RAW d=-1)] 正确 g1[0]=21 vs 错误 g2[0]=3
+[实验 4C - 非法融合(WAR 破坏)] 正确 q1[2]=4 vs 错误 q2[2]=198
+[实验 4D - 循环裂变隔离依赖] x一致=true, y一致=true
+[实验 5 - 展开与多路累加器拆分 ILP] single=100000, split=100000
+[实验 6A - 非法循环交换(方向(<,>)变(>,<))] 正确 m[3][0]=4 vs 错误 m_bad[3][0]=2
+[实验 6B - Loop Tiling 矩阵乘法 (64x64, Tile=16)] 结果完全一致: true, C[0]=128
 ```
 
 ---
 
-## 八、五道核心概念自查题
+## 十一、十道进阶核心概念自查题
 
-试着先自己回答，再点击展开核对解析：
+检验你是否真正掌握了循环优化背后的底层逻辑（先自己作答，再点击展开核对解析）：
 
-1. **为什么在做循环不变代码外提（LICM）或归纳变量初始化时，编译器不能直接把指令插在循环头（`Header`）里，而必须单独建一个 `Preheader`？**
+1. **为什么现代编译器在做 LICM 之前，通常要先跑一遍 `LoopRotationPass`（把 `while` 旋转成 `Guard + do-while`）？**
    <details>
    <summary>点击查看答案与解析</summary>
-   **答案：因为循环头 `Header` 会被回边（Back Edge）重复跳入执行。**
-   如果把初始化或外提指令直接放在 `Header` 里，每次迭代绕回 `Header` 时都会再次执行一遍，不仅浪费性能，还会覆盖掉上一轮更新的归纳变量。`Preheader` 位于循环外部、所有外部分支的必经之路上，能保证其中的指令**在进入整个循环前只执行唯一一次**。
+   **答案：为了保证只要进入循环体就至少执行一次，让循环体指令支配所有循环出口（Must-Execute）。**
+   在未旋转的 `while` 循环里，循环头可能第一次检查就退出，因此循环体里的除法、访存等非投机安全指令不支配循环出口，LICM 不敢把它们外提到 `Preheader`。经过 `LoopRotate` 并在外层加上 `Guard` 后，进入 `Preheader` 就意味着肯定会进循环执行至少一轮，大幅解放了 LICM；同时还把每轮两次跳转减少为一次条件回边跳转。
    </details>
 
-2. **在 SSA 形式中根本不允许出现 `i = i + 1` 这样的变量覆写语句，编译器怎么在 SSA IR 里识别“基本归纳变量”？**
+2. **什么叫 LCSSA（Loop-Closed SSA）？只有单个前驱时在退出块插 `phi [%x, %loop_body]` 难道不是浪费吗？**
    <details>
    <summary>点击查看答案与解析</summary>
-   **答案：通过识别循环头上的 $\phi$ 节点与循环体加法构成的闭环。**
-   在 SSA IR 中，基本归纳变量表现为循环头的一条 `i_1 = phi(preheader: i_0, body: i_2)` 与循环体内唯一的一条 `i_2 = i_1 + e`（`e` 为循环不变量）相互连接形成的环路。找到这种 $\phi$ 环，就找到了基本归纳变量。
+   **答案：不是浪费，而是为了将循环内部变量与外部代码完全解耦，实现模块化循环变换。**
+   当编译器对循环进行克隆（如 Loop Unswitching）、展开或删除时，循环内部的变量名会被重命名或复制多份。在 LCSSA 形态下，外部代码一律只引用退出块边界上那几个集中的单参数 $\phi$ 节点，编译器只需维护循环出口这一个“接口”，绝不需要满函数去修改外部所有使用者的引用。
    </details>
 
-3. **做完衍生归纳变量替换（把 `j = c * i + d` 变成 `j += c * e`）之后，为什么旧的基本归纳变量 `i` 往往也能跟着消失？**
+3. **同样是循环不变量，为什么 `a * b` 哪怕在 `if (flag)` 里面也能外提到 `Preheader`，但 `a / b` 却绝对不行？**
    <details>
    <summary>点击查看答案与解析</summary>
-   **答案：得益于“终止条件改写 + 复制传播 + 死代码消除（DCE）”。**
-   很多循环里 `i` 除了算数组下标之外，只剩下 `i < n` 这一处用途。当我们把 `i < n` 等价改写成 `j < c * n + d`（例如指针比较 `a_i < a_end`）后，整个循环再也没人读取 `i` 的值，DCE Pass 就会自动将 `i = 0` 和 `i = i + 1` 连根拔除。
+   **答案：因为 `a * b`（无溢出陷阱的前提下）属于“投机安全（Safe to Speculate）”指令，而 `a / b` 可能引发硬件异常。**
+   当 `flag` 原本为假时，原程序根本不会执行 `if` 内部。把纯计算 `a * b` 投机外提最多白算一次乘法，不会改变程序可观测行为；而把 `a / b` 外提，一旦 `b == 0` 就会在原程序原本安全的情况下凭空触发除零崩溃。
    </details>
 
-4. **为什么说在 GPU / NPU 上运行大模型时，循环融合（Kernel Fusion）带来的加速往往远超省下的循环指令开销？**
+4. **为什么在没有 `__restrict` 或别名分析证明时，编译器不敢把循环内的 `*out_sum += arr[i]` 提升到寄存器变量 `tmp` 里？**
    <details>
    <summary>点击查看答案与解析</summary>
-   **答案：因为它突破了“内存墙”，消除了中间张量往返片外主存（HBM/DRAM）的巨大带宽开销。**
-   AI 芯片的算力极强，但片外内存读写延迟高、带宽有限。融合前 `MatMul` 必须把整个输出矩阵写回 HBM，再由 `ReLU` 读回片上；融合后中间结果直接通过片上寄存器或 SRAM 交给下一阶段消费，彻底省掉中间张量的片外存储往返。
+   **答案：因为存在“可能别名（May-Alias）”风险。**
+   调用者完全有可能传入 `out_sum = &arr[3]`。如果循环体把 `*out_sum` 缓存在寄存器里等到最后再写回内存，那么在第 3 轮之后读取 `arr[3]` 时读到的就是旧值而非更新值（甚至最后写回把 `arr[3]` 覆盖坏），破坏程序语义。
    </details>
 
-5. **两个迭代次数完全相同的相邻循环：循环 1 为 `for (i = 0..n-1) f[i] = f[i] * 10;`，循环 2 为 `for (i = 0..n-2) g[i] = f[i+1] + 1;`。能直接将它们融合成一个循环吗？为什么？**
+5. **为什么把循环外提的“循环不变量”塞进 `Preheader` 太多时，程序运行速度反而可能变慢？**
    <details>
    <summary>点击查看答案与解析</summary>
-   **答案：不能直接融合，因为存在跨迭代真依赖（RAW）冲突。**
-   融合后第 `i` 轮迭代在更新完 `f[i]` 后会立即执行 `g[i] = f[i+1] + 1`，但此时下一轮的 `f[i+1]` 还没有被循环 1 更新，导致 `g[i]` 读到了旧值，彻底破坏了原程序语义。
+   **答案：因为会急剧抬高“寄存器压力（Register Pressure）”，引发寄存器溢出（Register Spilling）。**
+   外提到 `Preheader` 的变量必须在整个循环执行期间持续占用物理寄存器。一旦同时存活变量数超过 CPU 寄存器数量（如 x86-64 只有 16 个通用寄存器），多余变量被迫写入内存栈帧再读回，用昂贵的内存读写替代原本便宜的算术重算，得不偿失。
    </details>
+
+6. **在 LLVM 的 SCEV（标量演化）框架下，如果 `i` 的表达式是 `{0, +, 1}`，那么两级衍生变量 `j = 4*i + 10` 与 `k = 2*j + 5` 对应的 `AddRecExpr` 分别是什么？做 LFTR 把 `i < n` 替换为 `j < 4*n + 10` 时必须检查什么？**
+   <details>
+   <summary>点击查看答案与解析</summary>
+   **答案：`SCEV(j) = {10, +, 4}`，`SCEV(k) = {25, +, 8}`。做 LFTR 必须检查两件事：1）乘法系数 `c` 的正负号（负系数需翻转比较符号，或改用 `!=`）；2）`4*n + 10` 绝对不会发生整数算术溢出回绕（No Signed/Unsigned Wrap）。**
+   </details>
+
+7. **为什么在编译器里既有“循环融合（Loop Fusion）”，又有看似完全相反的“循环裂变（Loop Fission）”？**
+   <details>
+   <summary>点击查看答案与解析</summary>
+   **答案：两者解决的矛盾不同。**
+   当两个相邻循环共享数据（如中间数组）且不超出寄存器/缓存容量时，**Loop Fusion** 能消灭中间内存往返；但当一个大循环内部混杂了“跨迭代串行依赖语句”和“完全独立的语句”，或者工作集过大撑爆寄存器与 L1 Cache 时，**Loop Fission** 可以把独立语句拆分出来单独激活 SIMD 向量化，并缓解缓存颠簸。
+   </details>
+
+8. **为什么单靠 `Loop Unrolling` 写成 `sum += a[i] + a[i+1] + a[i+2] + a[i+3]`，在面对浮点累加时往往达不到 4 倍加速？怎么改写？**
+   <details>
+   <summary>点击查看答案与解析</summary>
+   **答案：因为单个累加器 `sum` 上依然挂着一条长长的串行真依赖（RAW）链，CPU 的多个执行端口在等前一次 3～4 周期的浮点加法算完。**
+   解决方法是**多路累加器拆分（Accumulator Splitting）**：用 `s0, s1, s2, s3` 四个互不依赖的局部变量分别接收 `a[i], a[i+1], a[i+2], a[i+3]`，最后在循环外合并 `(s0 + s1) + (s2 + s3)`。
+   </details>
+
+9. **对于嵌套循环 `for i=1..R-1: for j=0..C-2: m[i][j] = m[i-1][j+1] + 1`，它的依赖方向向量是什么？为什么不能做循环交换（Loop Interchange）？**
+   <details>
+   <summary>点击查看答案与解析</summary>
+   **答案：距离向量为 `(+1, -1)`，方向向量为 `(<, >)`。**
+   在 `i` 在外、`j` 在内时，第一个非零分量是 `<`，因果正常；一旦交换变成 `j` 在外、`i` 在内，方向向量翻转为 **`(>, <)`**，第一个非零分量变成 `>`（负方向依赖），意味着在计算 `m[i][j]` 时必须去读取下一外层轮次 `j+1` 还没算出来的 `m[i-1][j+1]`，变换非法。
+   </details>
+
+10. **在深度学习硬件上做 `MatMul + Bias + ReLU` 算子融合，以及对 `MatMul` 做 `Loop Tiling` 分块，它们在第一性原理上共同对抗的是同一个物理瓶颈——什么瓶颈？**
+    <details>
+    <summary>点击查看答案与解析</summary>
+    **答案：内存墙（Memory Wall）——即芯片计算单元算力极高，但往返片外主存（DRAM/HBM）的带宽有限、延迟极大。**
+    `Loop Tiling` 通过把工作集锁进容量极小的 L1 Cache / 片上 SRAM 让每个读取的元素复用 $B$ 次；`Kernel Fusion` 则让 `MatMul` 算出的累加器块在片上就地完成 `Bias + ReLU`，彻底省掉中间张量往返 HBM 的读写流量。二者本质上都是“**最大化片上数据复用，最小化片外主存访问**”。
+    </details>
 
 ---
 
-## 九、参考资料
+## 十二、参考资料与延伸阅读
 
 1. Cornell CS6120 (Advanced Compilers): *Lecture 11 — Loop Optimizations*
 2. Keith D. Cooper & Linda Torczon: *Engineering a Compiler* (Chapter 10: Scalar Optimization & Loop Optimizations)
-3. Alfred V. Aho, Monica S. Lam, Ravi Sethi, Jeffrey D. Ullman: *Compilers: Principles, Techniques, and Tools* (Dragon Book, Chapter 9: Machine-Independent Optimizations)
-4. [LLVM Loop Terminology & Loop Passes](https://llvm.org/docs/LoopTerminology.html)
+3. Randy Allen & Ken Kennedy: *Optimizing Compilers for Modern Architectures* (经典数据依赖分析、循环交换/融合/裂变/分块圣经)
+4. [LLVM Loop Terminology, Canonical Loops & LCSSA](https://llvm.org/docs/LoopTerminology.html)
+5. [LLVM ScalarEvolution (SCEV) Overview](https://llvm.org/docs/Passes.html#indvars-induction-variable-simplification)
+6. [MLIR Affine & SCF Dialects Documentation](https://mlir.llvm.org/docs/Dialects/Affine/)
