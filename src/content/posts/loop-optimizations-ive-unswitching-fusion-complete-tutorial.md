@@ -15,7 +15,7 @@ tags:
   - MLIR
   - C++
   - 教程
-description: 面向初学者与进阶者的编译器循环优化全链路深度指南（以 Cornell CS6120 Lecture 11 为起点，系统补齐背后必学的全部体系结构、分析理论与工业实践）。从 CPU 流水线/分支预测/SIMD/内存墙等硬件第一性原理出发，详解自然循环逆向识别、Loop Rotation（while 转 do-while）、Preheader/Latch/LCSSA 循环规范化；深入 LICM 传递不变性迭代标记、投机执行安全（isSafeToSpeculativelyExecute）、别名分析与标量提升、寄存器溢出陷阱；手把手推演 SSA φ-环归纳变量识别、SCEV {base,+,step} 标量演化、多级衍生 IV 强度削弱、LFTR 终止条件替换与有符号溢出边界；吃透数据依赖分析（RAW/WAR/WAW、Bernstein 条件、依赖距离与方向向量）这一所有循环变换的统一交通规则，进而打通 Loop Unswitching、Loop Peeling、Loop Fusion vs 逆操作 Loop Fission、Roofline 算术强度与深度学习 Kernel 融合、Loop Unrolling 多路累加器拆分打破 ILP 瓶颈、Loop Interchange 合法性边界与 Loop Tiling 缓存容量计算，最后对接 LLVM Loop Pass 管线与 MLIR scf/affine 方言；全文对每个首次出现的术语给出零门槛解释，配备 18 张 Graphviz 与 Mermaid 可视化图表，附完整实测通过的 C++17 源码与 10 道自查题。
+description: 面向初学者与进阶者的编译器循环优化全链路深度指南（以 Cornell CS6120 Lecture 11 为起点，系统补齐背后必学的全部体系结构、分析理论与工业实践）。从 CPU 流水线/分支预测/SIMD/内存墙等硬件第一性原理出发，详解自然循环逆向识别、Loop Rotation（while 转 do-while）、Preheader/Latch/LCSSA 循环规范化；深入 LICM 传递不变性迭代标记、投机执行安全（isSafeToSpeculativelyExecute）、别名分析与标量提升、寄存器溢出陷阱；手把手推演 SSA φ-环归纳变量识别、SCEV {base,+,step} 标量演化、多级衍生 IV 强度削弱、LFTR 终止条件替换与有符号溢出边界；吃透数据依赖分析（RAW/WAR/WAW、Bernstein 条件、依赖距离与方向向量）这一所有循环变换的统一交通规则，进而打通 Loop Unswitching、Loop Peeling、Loop Fusion vs 逆操作 Loop Fission、Roofline 算术强度与深度学习 Kernel 融合、Loop Unrolling 多路累加器拆分打破 ILP 瓶颈、Loop Interchange 合法性边界与 Loop Tiling 缓存容量计算，最后对接 LLVM Loop Pass 管线与 MLIR scf/affine 方言；全文对每个首次出现的术语给出零门槛解释，配备 18 张 Graphviz 与 Mermaid 可视化图表，并在对应章节嵌入 7 份独立可编译运行的 C++17 实验源码与 10 道自查题。
 ---
 
 > **导读**：在前面的 CS6120 系列教程中，我们已经拿下了程序优化的前三块基石：
@@ -30,7 +30,7 @@ description: 面向初学者与进阶者的编译器循环优化全链路深度�
 > - 凭什么有的循环能**融合（Fusion）**、有的不能？为什么有些情况下编译器反其道而行之，非要把一个循环**裂变（Fission）**拆成两个？判断循环融合、循环交换是否合法的**统一数学交通规则（数据依赖方向向量）**到底是什么？
 > - 循环展开只写 `sum += a[i] + a[i+1] + ...` 为什么在现代 CPU 上依然跑不满流水线？为什么深度学习编译器（MLIR / TVM / Triton）对 **Kernel 融合** 和 **Loop Tiling（分块）** 如痴如醉？
 >
-> 本文将以 **Cornell CS6120 Lecture 11（Loop Optimizations）** 为主干，把掌握循环优化所需涉及的**硬件体系结构直觉、控制流规范化、数据依赖数学理论、现代 LLVM/MLIR 工程实践**全部系统展开，对**每一个首次出现的专业术语**给出通俗解释，配备 **18 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码），文末附带**编译实测通过的完整 C++17 实验源码**与 10 道进阶自查题。
+> 本文将以 **Cornell CS6120 Lecture 11（Loop Optimizations）** 为主干，把掌握循环优化所需涉及的**硬件体系结构直觉、控制流规范化、数据依赖数学理论、现代 LLVM/MLIR 工程实践**全部系统展开，对**每一个首次出现的专业术语**给出通俗解释，配备 **18 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码），并在**每个核心章节末尾就近嵌入独立可编译运行的 C++17 实验源码与实测输出**，文末附带 10 道进阶自查题。
 
 ---
 
@@ -438,6 +438,84 @@ digraph LICMDecisionTree {
 - x86-64 只有 16 个通用寄存器（ARM64 有 31 个）。一旦同时活跃的变量超过物理寄存器总数，寄存器分配器（Register Allocator）被迫触发 **Register Spilling（寄存器溢出）**——把多余变量暂存回内存栈帧（Stack），每次用再从栈内存读回来！
 - **结果变成**：本来在循环内用一条便宜的 `lea` 加法指令 1 周期就能算出来的地址，外提后反而变成了花好几个周期去读栈内存（**Rematerialization / 重物质化**技术就是为了在后端再把它拆回循环内部重新计算！）。
 
+### 3.5 可运行 C++17 实验：LICM、投机安全守卫与标量提升
+
+将下面的独立代码保存为 `exp1_licm.cpp`，验证常规 LICM、受条件保护除法的投机安全边界，以及基于 `__restrict` 消除指针别名后的标量提升（Scalar Promotion）：
+
+```cpp
+#include <iostream>
+#include <vector>
+
+// 1) 循环不变代码外提 (LICM)：把 a * b 提到 Preheader
+int sum_licm_before(const std::vector<int>& arr, int a, int b) {
+    int sum = 0;
+    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
+        int invariant_val = a * b; // 每次迭代重复计算
+        sum += arr[i] + invariant_val;
+    }
+    return sum;
+}
+
+int sum_licm_after(const std::vector<int>& arr, int a, int b) {
+    int invariant_val = a * b; // Preheader：循环外只算 1 次
+    int sum = 0;
+    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
+        sum += arr[i] + invariant_val;
+    }
+    return sum;
+}
+
+// 2) 投机安全性守卫：受 b != 0 保护的除法不可投机外提
+int licm_speculation_safe(const std::vector<int>& arr, int a, int b) {
+    int sum = 0;
+    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
+        if (b != 0) {
+            int q = a / b; // 虽不变，但不支配循环出口且非投机安全
+            sum += arr[i] + q;
+        } else {
+            sum += arr[i];
+        }
+    }
+    return sum;
+}
+
+// 3) 别名分析 + 标量提升 (Scalar Promotion)
+void accumulate_before(const int* arr, int n, int* out_sum) {
+    for (int i = 0; i < n; ++i) {
+        *out_sum += arr[i]; // 每轮 Load + Store 内存
+    }
+}
+
+void accumulate_scalar_promoted(const int* __restrict arr, int n, int* __restrict out_sum) {
+    int tmp = *out_sum; // Preheader：仅 Load 一次进寄存器
+    for (int i = 0; i < n; ++i) {
+        tmp += arr[i];  // 全程寄存器累加
+    }
+    *out_sum = tmp;     // Dedicated Exit：仅 Store 写回一次
+}
+
+int main() {
+    std::vector<int> arr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    std::cout << "LICM 优化前: " << sum_licm_before(arr, 3, 7)
+              << ", 优化后: " << sum_licm_after(arr, 3, 7) << "\n";
+    std::cout << "投机安全守卫 (b=0): " << licm_speculation_safe(arr, 3, 0) << "\n";
+
+    int s1 = 0, s2 = 0;
+    accumulate_before(arr.data(), static_cast<int>(arr.size()), &s1);
+    accumulate_scalar_promoted(arr.data(), static_cast<int>(arr.size()), &s2);
+    std::cout << "标量提升结果对比: s1=" << s1 << ", s2=" << s2 << "\n";
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra exp1_licm.cpp -o exp1_licm && ./exp1_licm` 编译运行输出：
+
+```text
+LICM 优化前: 265, 优化后: 265
+投机安全守卫 (b=0): 55
+标量提升结果对比: s1=55, s2=55
+```
+
 ---
 
 ## 四、归纳变量消除（IVE）、强度削弱与标量演化（SCEV）
@@ -618,6 +696,64 @@ while (a_i < a_end) {
 }
 ```
 
+### 4.5 可运行 C++17 实验：多级衍生 IV 强度削弱与 LFTR 指针化
+
+保存为 `exp2_ive_lftr.cpp`，直接验证两级衍生归纳变量（`j = 4*i + 10`, `k = 2*j + 5`）的 SCEV 强度削弱，以及数组下标经 LFTR 指针化 + DCE 后完全消除旧计数器 `i`：
+
+```cpp
+#include <iostream>
+#include <vector>
+
+int main() {
+    // 1) 多级衍生归纳变量强度削弱：j = 4*i + 10, k = 2*j + 5 (= 8*i + 25)
+    int sum_original = 0, sum_optimized = 0;
+    for (int i = 0; i < 100; ++i) {
+        int j = 4 * i + 10;
+        int k = 2 * j + 5;
+        sum_original += (j + k);
+    }
+
+    int j = 10, j_step = 4; // SCEV(j) = {10, +, 4}
+    int k = 25, k_step = 8; // SCEV(k) = {25, +, 8}
+    for (int i = 0; i < 100; ++i) {
+        sum_optimized += (j + k);
+        j += j_step; // 乘法全部降级为加法
+        k += k_step;
+    }
+    std::cout << "多级衍生 IV 消除: 原始=" << sum_original
+              << ", 优化后=" << sum_optimized << "\n";
+
+    // 2) LFTR 终止条件改写 + 指针递增 + DCE 彻底消除旧计数器 i
+    std::vector<int> a1(10), a2(10);
+    for (int i = 0; i < 10; ++i) {
+        a1[i] = i;
+        a2[i] = i;
+    }
+
+    for (int i = 0; i < 10; ++i) {
+        a1[i] = a1[i] * 2 + 1;
+    }
+
+    int* a_i = a2.data();
+    int* a_end = a2.data() + 10; // LFTR 将 i < 10 改写为 a_i < a_end
+    while (a_i < a_end) {
+        *a_i = (*a_i) * 2 + 1;
+        ++a_i; // 仅指针递增，旧变量 i 被 DCE 彻底删除
+    }
+
+    std::cout << "LFTR 指针化 + DCE 一致性: " << (a1 == a2 ? "true" : "false")
+              << ", a2[9]=" << a2[9] << "\n";
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra exp2_ive_lftr.cpp -o exp2_ive_lftr && ./exp2_ive_lftr` 编译运行输出：
+
+```text
+多级衍生 IV 消除: 原始=62900, 优化后=62900
+LFTR 指针化 + DCE 一致性: true, a2[9]=19
+```
+
 ---
 
 ## 五、控制流清理：循环外提（Loop Unswitching）与循环剥离（Loop Peeling）
@@ -714,6 +850,65 @@ flowchart LR
 
     style P0 fill:#f3e8ff,stroke:#9333ea
     style Fused fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
+```
+
+### 5.3 可运行 C++17 实验：循环外提（Unswitching）与循环剥离（Peeling）
+
+保存为 `exp3_unswitch_peel.cpp`，验证将不变分支提到循环外以及通过剥离 `i = 0` 对齐边界并合法融合两个循环：
+
+```cpp
+#include <iostream>
+#include <vector>
+
+int unswitch_before(const std::vector<int>& arr, bool cond) {
+    int sum = 0;
+    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
+        sum += (cond ? arr[i] * 2 : arr[i] + 1);
+    }
+    return sum;
+}
+
+int unswitch_after(const std::vector<int>& arr, bool cond) {
+    int sum = 0;
+    int n = static_cast<int>(arr.size());
+    if (cond) {
+        for (int i = 0; i < n; ++i) sum += arr[i] * 2; // 无分支，可向量化
+    } else {
+        for (int i = 0; i < n; ++i) sum += arr[i] + 1; // 无分支，可向量化
+    }
+    return sum;
+}
+
+int main() {
+    std::vector<int> arr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    std::cout << "循环外提 cond=true: " << unswitch_before(arr, true)
+              << " vs " << unswitch_after(arr, true) << "\n";
+    std::cout << "循环外提 cond=false: " << unswitch_before(arr, false)
+              << " vs " << unswitch_after(arr, false) << "\n";
+
+    // 循环剥离 (Peeling) 消除边界错位，促成安全融合
+    std::vector<int> a1 = {5, 2, 3, 4, 5}, b_orig(5, 0);
+    for (int i = 1; i < 5; ++i) a1[i] = a1[i - 1] + 1;  // [1..4]
+    for (int i = 0; i < 5; ++i) b_orig[i] = a1[i] * 2; // [0..4]
+
+    std::vector<int> a2 = {5, 2, 3, 4, 5}, b_peel(5, 0);
+    b_peel[0] = a2[0] * 2; // 剥离 i = 0
+    for (int i = 1; i < 5; ++i) {
+        a2[i] = a2[i - 1] + 1;
+        b_peel[i] = a2[i] * 2; // 边界对齐后合法融合
+    }
+    std::cout << "循环剥离辅助融合一致: " << (b_orig == b_peel ? "true" : "false")
+              << ", b[4]=" << b_peel[4] << "\n";
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra exp3_unswitch_peel.cpp -o exp3_unswitch_peel && ./exp3_unswitch_peel` 编译运行输出：
+
+```text
+循环外提 cond=true: 110 vs 110
+循环外提 cond=false: 65 vs 65
+循环剥离辅助融合一致: true, b[4]=18
 ```
 
 ---
@@ -935,6 +1130,81 @@ digraph AICompilerFusion {
 }
 ```
 
+### 7.4 可运行 C++17 实验：合法融合、RAW/WAR 非法反例与循环裂变
+
+保存为 `exp4_fusion_fission.cpp`，一并验证：合法融合消除中间数组 `b`、RAW 负向依赖与 WAR 反依赖破坏如何算错结果，以及 Loop Fission 如何拆分依赖链：
+
+```cpp
+#include <iostream>
+#include <vector>
+
+int main() {
+    const int n = 6;
+    std::vector<int> a(n), b(n), c_before(n), c_no_tmp(n);
+    for (int i = 0; i < n; ++i) a[i] = i + 1;
+
+    // 1) 合法融合 + 标量替换消除中间数组 b
+    for (int i = 0; i < n; ++i) b[i] = a[i] * 2 + 1;
+    for (int i = 0; i < n; ++i) c_before[i] = b[i] + 3;
+
+    for (int i = 0; i < n; ++i) {
+        int temp = a[i] * 2 + 1; // 留在寄存器，不分配/不写回数组 b
+        c_no_tmp[i] = temp + 3;
+    }
+    std::cout << "合法融合 + 标量替换一致: " << (c_before == c_no_tmp ? "true" : "false")
+              << ", c[5]=" << c_no_tmp[5] << "\n";
+
+    // 2) 非法融合反例 1：真依赖 RAW 负向冲突 (d = -1)
+    std::vector<int> f1 = {1, 2, 3, 4, 5}, g1(4, 0);
+    for (int i = 0; i < 5; ++i) f1[i] = f1[i] * 10;
+    for (int i = 0; i < 4; ++i) g1[i] = f1[i + 1] + 1;
+
+    std::vector<int> f2 = {1, 2, 3, 4, 5}, g2(4, 0);
+    for (int i = 0; i < 4; ++i) {
+        f2[i] = f2[i] * 10;
+        g2[i] = f2[i + 1] + 1; // 错误：读取尚未更新的 f2[i+1]
+    }
+    std::cout << "非法融合 (RAW d=-1): 正确 g1[0]=" << g1[0]
+              << " vs 错误 g2[0]=" << g2[0] << "\n";
+
+    // 3) 非法融合反例 2：反依赖 WAR 被破坏
+    std::vector<int> p1 = {1, 2, 3, 4, 5}, q1(5, 0);
+    for (int i = 1; i < 5; ++i) q1[i] = p1[i - 1] * 2;
+    for (int i = 0; i < 5; ++i) p1[i] = 99;
+
+    std::vector<int> p2 = {1, 2, 3, 4, 5}, q2(5, 0);
+    for (int i = 0; i < 5; ++i) {
+        if (i >= 1) q2[i] = p2[i - 1] * 2; // 错误：p2[i-1] 已被上轮覆写成 99
+        p2[i] = 99;
+    }
+    std::cout << "非法融合 (WAR 破坏): 正确 q1[2]=" << q1[2]
+              << " vs 错误 q2[2]=" << q2[2] << "\n";
+
+    // 4) 逆操作循环裂变 (Loop Fission)：隔离依赖链，拯救向量化
+    std::vector<int> x1 = {1, 2, 3, 4, 5}, y1(5), z = {10, 20, 30, 40, 50};
+    for (int i = 1; i < 5; ++i) {
+        x1[i] = x1[i - 1] + 3; // 跨迭代真依赖 (d=+1)
+        y1[i] = z[i] * 2;      // 无依赖，却被一起拖慢
+    }
+
+    std::vector<int> x2 = {1, 2, 3, 4, 5}, y2(5);
+    for (int i = 1; i < 5; ++i) x2[i] = x2[i - 1] + 3; // 串行循环
+    for (int i = 1; i < 5; ++i) y2[i] = z[i] * 2;      // 彻底独立，可 SIMD 向量化！
+    std::cout << "循环裂变一致性: x=" << (x1 == x2 ? "true" : "false")
+              << ", y=" << (y1 == y2 ? "true" : "false") << "\n";
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra exp4_fusion_fission.cpp -o exp4_fusion_fission && ./exp4_fusion_fission` 编译运行输出：
+
+```text
+合法融合 + 标量替换一致: true, c[5]=16
+非法融合 (RAW d=-1): 正确 g1[0]=21 vs 错误 g2[0]=3
+非法融合 (WAR 破坏): 正确 q1[2]=4 vs 错误 q2[2]=198
+循环裂变一致性: x=true, y=true
+```
+
 ---
 
 ## 八、局部性与指令级并行终极优化：展开、交换、分块与向量化
@@ -992,6 +1262,50 @@ digraph UnrollILP {
 }
 ```
 
+#### 可运行 C++17 实验：展开与多路累加器拆分（ILP）
+
+保存为 `exp5_unroll_ilp.cpp`，对比单累加器串行依赖链与 4 路独立累加器拆分的写法：
+
+```cpp
+#include <iostream>
+#include <vector>
+
+int main() {
+    const int n = 100000;
+    std::vector<double> data(n, 1.0);
+
+    // 写法 A：仅展开下标，单累加器依然存在串行浮点加法依赖链
+    double sum_single = 0.0;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        sum_single = sum_single + data[i] + data[i + 1] + data[i + 2] + data[i + 3];
+    }
+    for (; i < n; ++i) sum_single += data[i];
+
+    // 写法 B：展开因子 4 + 4 路独立累加器拆分（打破依赖链，释放硬件 ILP）
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    i = 0;
+    for (; i + 3 < n; i += 4) {
+        s0 += data[i];
+        s1 += data[i + 1];
+        s2 += data[i + 2];
+        s3 += data[i + 3];
+    }
+    double sum_split = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) sum_split += data[i];
+
+    std::cout << "单累加器展开: " << sum_single
+              << ", 四路累加器拆分 ILP: " << sum_split << "\n";
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra exp5_unroll_ilp.cpp -o exp5_unroll_ilp && ./exp5_unroll_ilp` 编译运行输出：
+
+```text
+单累加器展开: 100000, 四路累加器拆分 ILP: 100000
+```
+
 ---
 
 ### 8.2 循环交换（Loop Interchange）：Cache Line 顺行与方向向量红线
@@ -1035,6 +1349,56 @@ digraph LoopInterchangeCache {
    方向向量为 **`(<, >)`**。在外层 `i` 先行的情况下，第一个非零分量是 `<`，完全合法！
    **但如果交换内外层（变成 `j` 在外、`i` 在内）**，方向向量瞬间翻转为 **`(>, <)`**！第一个非零分量成了 `>`，意味着计算 `m[i][j]` 时必须去读“下一轮外层循环 `j+1` 才会被算出来的 `m[i-1][j+1]`”——时间倒流，结果直接算错！
 
+#### 可运行 C++17 实验：合法交换 vs 方向向量 `(<, >)` 非法交换
+
+保存为 `exp6_interchange.cpp`，验证行/列优先交换的等价性以及违背方向向量后结果如何出错：
+
+```cpp
+#include <iostream>
+
+int main() {
+    // 1) 合法循环交换：行优先替代列优先求和
+    const int ROWS = 3, COLS = 4;
+    int mat[ROWS][COLS] = {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}};
+    int sum_col = 0, sum_row = 0;
+
+    for (int c = 0; c < COLS; ++c)
+        for (int r = 0; r < ROWS; ++r)
+            sum_col += mat[r][c];
+
+    for (int r = 0; r < ROWS; ++r)
+        for (int c = 0; c < COLS; ++c)
+            sum_row += mat[r][c];
+
+    std::cout << "合法循环交换求和: 列优先=" << sum_col
+              << ", 行优先=" << sum_row << "\n";
+
+    // 2) 非法循环交换反例：方向向量 (<, >) 交换后变为 (>, <) 因果倒流！
+    const int R = 4, C = 4;
+    int m_orig[R][C] = {{1,1,1,1},{1,1,1,1},{1,1,1,1},{1,1,1,1}};
+    int m_bad[R][C]  = {{1,1,1,1},{1,1,1,1},{1,1,1,1},{1,1,1,1}};
+
+    for (int i = 1; i < R; ++i)
+        for (int j = 0; j < C - 1; ++j)
+            m_orig[i][j] = m_orig[i - 1][j + 1] + 1; // 正确：方向 (<, >)
+
+    for (int j = 0; j < C - 1; ++j)
+        for (int i = 1; i < R; ++i)
+            m_bad[i][j] = m_bad[i - 1][j + 1] + 1;   // 错误：方向 (>, <)
+
+    std::cout << "非法交换 (方向(<,>)变(>,<)): 正确 m[3][0]=" << m_orig[3][0]
+              << " vs 错误 m_bad[3][0]=" << m_bad[3][0] << "\n";
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra exp6_interchange.cpp -o exp6_interchange && ./exp6_interchange` 编译运行输出：
+
+```text
+合法循环交换求和: 列优先=78, 行优先=78
+非法交换 (方向(<,>)变(>,<)): 正确 m[3][0]=4 vs 错误 m_bad[3][0]=2
+```
+
 ---
 
 ### 8.3 循环分块（Loop Tiling / Blocking）：拯救矩阵乘法与片上缓存
@@ -1065,6 +1429,47 @@ digraph LoopTiling {
   Big -> Tile [label="外层 Tile 循环 (ii, kk, jj)"];
   Tile -> Reuse [label="内层点算循环 (i, k, j)"];
 }
+```
+
+#### 可运行 C++17 实验：Loop Tiling（`64x64` 矩阵分块乘法）
+
+保存为 `exp7_tiling.cpp`，验证 6 重分块循环与普通三重 `i-k-j` 矩阵乘法的数值等价性：
+
+```cpp
+#include <iostream>
+#include <vector>
+
+int main() {
+    const int N = 64;
+    const int B = 16; // Tile Size：使三个 BxB 小块能同时装入 L1 Cache
+    std::vector<int> A(N * N, 1), Bm(N * N, 2), C_naive(N * N, 0), C_tiled(N * N, 0);
+
+    // 1) 普通 i-k-j 矩阵乘法
+    for (int i = 0; i < N; ++i)
+        for (int k = 0; k < N; ++k)
+            for (int j = 0; j < N; ++j)
+                C_naive[i * N + j] += A[i * N + k] * Bm[k * N + j];
+
+    // 2) Loop Tiling 6 重分块乘法：显著减少大矩阵场景的片外主存搬运
+    for (int ii = 0; ii < N; ii += B)
+        for (int kk = 0; kk < N; kk += B)
+            for (int jj = 0; jj < N; jj += B)
+                for (int i = ii; i < ii + B; ++i)
+                    for (int k = kk; k < kk + B; ++k)
+                        for (int j = jj; j < jj + B; ++j)
+                            C_tiled[i * N + j] += A[i * N + k] * Bm[k * N + j];
+
+    std::cout << "Loop Tiling (64x64, Tile=16) 一致: "
+              << (C_naive == C_tiled ? "true" : "false")
+              << ", C[0]=" << C_tiled[0] << "\n";
+    return 0;
+}
+```
+
+使用 `g++ -std=c++17 -O2 -Wall -Wextra exp7_tiling.cpp -o exp7_tiling && ./exp7_tiling` 编译运行输出：
+
+```text
+Loop Tiling (64x64, Tile=16) 一致: true, C[0]=128
 ```
 
 ---
@@ -1126,331 +1531,7 @@ affine.for %i = 0 to %N {
 
 ---
 
-## 十、完整可运行 C++17 综合实验源码（编译实测验证）
-
-下面这份自包含的 C++17 实验源码把本文覆盖的 **6 大类 12 个精细实验场景**全部写进一个可执行文件里（LICM 与除零投机陷阱、多级衍生 IV 强度削弱、LFTR 指针化 + DCE、Loop Unswitching、Loop Peeling 辅助对齐融合、合法融合 + 标量替换、RAW/WAR 非法融合反例、Loop Fission 隔离依赖拯救向量化、多路累加器拆分 ILP、方向向量 `(<,>)` 非法交换反例、以及 `64x64` 矩阵乘法 `Loop Tiling` 验证）。
-
-保存为 `loop_opt_lab.cpp` 即可直接编译运行：
-
-```cpp
-#include <chrono>
-#include <cstdint>
-#include <iostream>
-#include <vector>
-
-// ============================================================
-// 实验 1：LICM（循环不变代码外提）与投机安全性
-// ============================================================
-int sum_licm_before(const std::vector<int>& arr, int a, int b) {
-    int sum = 0;
-    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
-        int invariant_val = a * b; // 循环不变计算，重复执行 n 次
-        sum += arr[i] + invariant_val;
-    }
-    return sum;
-}
-
-int sum_licm_after(const std::vector<int>& arr, int a, int b) {
-    int invariant_val = a * b; // 外提到 Preheader（只执行 1 次）
-    int sum = 0;
-    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
-        sum += arr[i] + invariant_val;
-    }
-    return sum;
-}
-
-// 投机安全性反例演示：若把条件分支里的除法强行外提，在 b==0 时会触发 UB/崩溃
-int licm_speculation_safe(const std::vector<int>& arr, int a, int b) {
-    int sum = 0;
-    for (int i = 0; i < static_cast<int>(arr.size()); ++i) {
-        if (b != 0) {
-            int q = a / b; // 虽是循环不变量，但受 b != 0 保护，未支配循环出口！
-            sum += arr[i] + q;
-        } else {
-            sum += arr[i];
-        }
-    }
-    return sum;
-}
-
-// ============================================================
-// 实验 2：归纳变量消除 (IVE)、多级衍生 IV 与 LFTR 指针化
-// ============================================================
-void demo_induction_variable() {
-    int sum_original = 0;
-    int sum_optimized = 0;
-
-    // 2A：单级 + 多级衍生归纳变量（j = 4*i + 10, k = 2*j + 5 = 8*i + 25）
-    for (int i = 0; i < 100; ++i) {
-        int j = 4 * i + 10;
-        int k = 2 * j + 5;
-        sum_original += (j + k);
-    }
-
-    // 强度削弱后：Preheader 初始化初值与步长，循环内全改为加法
-    int j = 10;          // j_0 = 4*0 + 10
-    int j_step = 4;      // c1 * e = 4 * 1
-    int k = 25;          // k_0 = 2*10 + 5
-    int k_step = 8;      // c2 * j_step = 2 * 4
-    for (int i = 0; i < 100; ++i) {
-        sum_optimized += (j + k);
-        j += j_step;
-        k += k_step;
-    }
-
-    std::cout << "[实验 2A - 多级衍生 IV 强度削弱] 原始: " << sum_original
-              << ", 优化后: " << sum_optimized << "\n";
-
-    // 2B：LFTR（线性函数测试替换）+ 指针递增 + DCE 彻底消除基本归纳变量 i
-    std::vector<int> a1(10), a2(10);
-    for (int i = 0; i < 10; ++i) {
-        a1[i] = i;
-        a2[i] = i;
-    }
-
-    for (int i = 0; i < 10; ++i) {
-        a1[i] = a1[i] * 2 + 1;
-    }
-
-    int* a_i = a2.data();
-    int* a_end = a2.data() + 10; // LFTR 将 i < 10 等价改写为 a_i < a_end
-    while (a_i < a_end) {
-        *a_i = (*a_i) * 2 + 1;
-        ++a_i; // 仅指针加法递增，旧计数器 i 被 DCE 完全消除
-    }
-
-    std::cout << "[实验 2B - LFTR 指针化 + DCE] 结果完全一致: "
-              << (a1 == a2 ? "true" : "false") << ", a2[9]=" << a2[9] << "\n";
-}
-
-// ============================================================
-// 实验 3：循环外提 (Unswitching) 与循环剥离 (Peeling) 对齐边界
-// ============================================================
-void demo_unswitching_and_peeling() {
-    std::vector<int> arr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-    int n = static_cast<int>(arr.size());
-    bool cond = true;
-
-    // 3A：Loop Unswitching
-    int sum_before = 0, sum_after = 0;
-    for (int i = 0; i < n; ++i) {
-        sum_before += (cond ? arr[i] * 2 : arr[i] + 1);
-    }
-    if (cond) {
-        for (int i = 0; i < n; ++i) sum_after += arr[i] * 2;
-    } else {
-        for (int i = 0; i < n; ++i) sum_after += arr[i] + 1;
-    }
-    std::cout << "[实验 3A - 循环外提] 优化前: " << sum_before
-              << ", 优化后: " << sum_after << "\n";
-
-    // 3B：Loop Peeling 消除边界错位并打通后续融合
-    std::vector<int> a = {5, 2, 3, 4, 5};
-    std::vector<int> b_orig(5, 0);
-    for (int i = 1; i < 5; ++i) a[i] = a[i - 1] + 1;       // i = 1..4
-    for (int i = 0; i < 5; ++i) b_orig[i] = a[i] * 2;      // i = 0..4
-
-    std::vector<int> a2 = {5, 2, 3, 4, 5};
-    std::vector<int> b_peel_fuse(5, 0);
-    // 剥离出 b[0] 后，剩余 i=1..4 边界完全对齐且依赖距离为 0，可直接合法融合！
-    b_peel_fuse[0] = a2[0] * 2;
-    for (int i = 1; i < 5; ++i) {
-        a2[i] = a2[i - 1] + 1;
-        b_peel_fuse[i] = a2[i] * 2;
-    }
-    std::cout << "[实验 3B - 循环剥离辅助合法融合] 结果一致: "
-              << (b_orig == b_peel_fuse ? "true" : "false")
-              << ", b[4]=" << b_peel_fuse[4] << "\n";
-}
-
-// ============================================================
-// 实验 4：循环融合、中间数组消除、RAW/WAR 非法融合、以及逆操作循环裂变
-// ============================================================
-void demo_fusion_and_fission() {
-    const int n = 6;
-    std::vector<int> a(n), b(n), c_before(n), c_no_tmp(n);
-    for (int i = 0; i < n; ++i) a[i] = i + 1;
-
-    for (int i = 0; i < n; ++i) b[i] = a[i] * 2 + 1;
-    for (int i = 0; i < n; ++i) c_before[i] = b[i] + 3;
-
-    // 合法融合 + 标量替换消除中间数组 b
-    for (int i = 0; i < n; ++i) {
-        int temp = a[i] * 2 + 1;
-        c_no_tmp[i] = temp + 3;
-    }
-
-    std::cout << "[实验 4A - 合法融合 + 标量替换] c = ";
-    for (int x : c_no_tmp) std::cout << x << " ";
-    std::cout << "(一致: " << (c_before == c_no_tmp ? "true" : "false") << ")\n";
-
-    // 非法融合 1：负向真依赖 RAW (d = -1)
-    std::vector<int> f1 = {1, 2, 3, 4, 5}, g1(4, 0);
-    for (int i = 0; i < 5; ++i) f1[i] = f1[i] * 10;
-    for (int i = 0; i < 4; ++i) g1[i] = f1[i + 1] + 1;
-
-    std::vector<int> f2 = {1, 2, 3, 4, 5}, g2(4, 0);
-    for (int i = 0; i < 4; ++i) {
-        f2[i] = f2[i] * 10;
-        g2[i] = f2[i + 1] + 1; // 错误：读取未更新的 f2[i+1]
-    }
-    std::cout << "[实验 4B - 非法融合(RAW d=-1)] 正确 g1[0]=" << g1[0]
-              << " vs 错误 g2[0]=" << g2[0] << "\n";
-
-    // 非法融合 2：反依赖 WAR 被破坏
-    std::vector<int> p1 = {1, 2, 3, 4, 5}, q1(5, 0);
-    for (int i = 1; i < 5; ++i) q1[i] = p1[i - 1] * 2;
-    for (int i = 0; i < 5; ++i) p1[i] = 99;
-
-    std::vector<int> p2 = {1, 2, 3, 4, 5}, q2(5, 0);
-    for (int i = 0; i < 5; ++i) {
-        if (i >= 1) q2[i] = p2[i - 1] * 2; // 错误：p2[i-1] 已被上轮覆写成 99
-        p2[i] = 99;
-    }
-    std::cout << "[实验 4C - 非法融合(WAR 破坏)] 正确 q1[2]=" << q1[2]
-              << " vs 错误 q2[2]=" << q2[2] << "\n";
-
-    // 循环裂变 (Loop Fission)：拆分依赖链与独立语句以拯救 SIMD 向量化
-    std::vector<int> x1 = {1, 2, 3, 4, 5}, y1(5), z1 = {10, 20, 30, 40, 50};
-    for (int i = 1; i < 5; ++i) {
-        x1[i] = x1[i - 1] + 3; // 存在跨迭代真依赖 (不可向量化)
-        y1[i] = z1[i] * 2;     // 与 x1 完全无关 (被迫困在标量循环里！)
-    }
-
-    std::vector<int> x2 = {1, 2, 3, 4, 5}, y2(5), z2 = {10, 20, 30, 40, 50};
-    for (int i = 1; i < 5; ++i) x2[i] = x2[i - 1] + 3; // 标量串行循环
-    for (int i = 1; i < 5; ++i) y2[i] = z2[i] * 2;     // 完全独立，可自动 SIMD 向量化！
-    std::cout << "[实验 4D - 循环裂变隔离依赖] x一致=" << (x1 == x2 ? "true" : "false")
-              << ", y一致=" << (y1 == y2 ? "true" : "false") << "\n";
-}
-
-// ============================================================
-// 实验 5：循环展开 + 打破累加器串行依赖链 (ILP)
-// ============================================================
-void demo_unroll_ilp() {
-    const int n = 100000;
-    std::vector<double> data(n, 1.0);
-
-    // 写法 A：仅展开索引，仍用单个 sum（存在串行浮点加法依赖链）
-    double sum_single = 0.0;
-    int i = 0;
-    for (; i + 3 < n; i += 4) {
-        sum_single = sum_single + data[i] + data[i + 1] + data[i + 2] + data[i + 3];
-    }
-    for (; i < n; ++i) sum_single += data[i];
-
-    // 写法 B：展开因子 4 + 4 路独立累加器（打破依赖链，真正释放硬件 ILP）
-    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-    i = 0;
-    for (; i + 3 < n; i += 4) {
-        s0 += data[i];
-        s1 += data[i + 1];
-        s2 += data[i + 2];
-        s3 += data[i + 3];
-    }
-    double sum_split = (s0 + s1) + (s2 + s3);
-    for (; i < n; ++i) sum_split += data[i];
-
-    std::cout << "[实验 5 - 展开与多路累加器拆分 ILP] single=" << sum_single
-              << ", split=" << sum_split << "\n";
-}
-
-// ============================================================
-// 实验 6：循环交换合法性边界 + 循环分块 (Tiling) 矩阵乘法
-// ============================================================
-void demo_interchange_and_tiling() {
-    // 6A：非法循环交换反例（方向向量为 (<, >)，交换后变成 (>, <) 违反因果！）
-    // 原循环：a[i][j] = a[i-1][j+1] + 1
-    // 在 (i, j) 空间：写 (i, j) 依赖 (i-1, j+1)，距离向量 (+1, -1)，即方向 (<, >)
-    const int R = 4, C = 4;
-    int m_orig[R][C] = {
-        {1, 1, 1, 1},
-        {1, 1, 1, 1},
-        {1, 1, 1, 1},
-        {1, 1, 1, 1}
-    };
-    int m_bad[R][C] = {
-        {1, 1, 1, 1},
-        {1, 1, 1, 1},
-        {1, 1, 1, 1},
-        {1, 1, 1, 1}
-    };
-
-    // 正确：i 在外，j 在内
-    for (int i = 1; i < R; ++i)
-        for (int j = 0; j < C - 1; ++j)
-            m_orig[i][j] = m_orig[i - 1][j + 1] + 1;
-
-    // 非法交换：j 在外，i 在内（i=1..3 时会先读尚未更新的 m[0..2][j+1]，再在下一轮 j+1 才去写！）
-    for (int j = 0; j < C - 1; ++j)
-        for (int i = 1; i < R; ++i)
-            m_bad[i][j] = m_bad[i - 1][j + 1] + 1;
-
-    std::cout << "[实验 6A - 非法循环交换(方向(<,>)变(>,<))] 正确 m[3][0]=" << m_orig[3][0]
-              << " vs 错误 m_bad[3][0]=" << m_bad[3][0] << "\n";
-
-    // 6B：循环分块 (Loop Tiling) 矩阵乘法 C = A * B
-    const int N = 64;
-    const int B = 16; // 分块大小 (Tile Size)，让三个 BxB 小块同时装进 L1 Cache
-    std::vector<int> A(N * N, 1), Bm(N * N, 2), C_naive(N * N, 0), C_tiled(N * N, 0);
-
-    // 普通 i-k-j（行友好，但超大 N 时 B 的整行仍可能被驱逐出 L1 Cache）
-    for (int i = 0; i < N; ++i)
-        for (int k = 0; k < N; ++k)
-            for (int j = 0; j < N; ++j)
-                C_naive[i * N + j] += A[i * N + k] * Bm[k * N + j];
-
-    // Tiled 6 重循环：先按块遍历 (ii, kk, jj)，再在片上小块内完整复用计算
-    for (int ii = 0; ii < N; ii += B)
-        for (int kk = 0; kk < N; kk += B)
-            for (int jj = 0; jj < N; jj += B)
-                for (int i = ii; i < ii + B; ++i)
-                    for (int k = kk; k < kk + B; ++k)
-                        for (int j = jj; j < jj + B; ++j)
-                            C_tiled[i * N + j] += A[i * N + k] * Bm[k * N + j];
-
-    std::cout << "[实验 6B - Loop Tiling 矩阵乘法 (64x64, Tile=16)] 结果完全一致: "
-              << (C_naive == C_tiled ? "true" : "false")
-              << ", C[0]=" << C_tiled[0] << "\n";
-}
-
-int main() {
-    std::vector<int> arr = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-    std::cout << "[实验 1 - LICM] 优化前: " << sum_licm_before(arr, 3, 7)
-              << ", 优化后: " << sum_licm_after(arr, 3, 7)
-              << ", 安全守卫(b=0): " << licm_speculation_safe(arr, 3, 0) << "\n";
-
-    demo_induction_variable();
-    demo_unswitching_and_peeling();
-    demo_fusion_and_fission();
-    demo_unroll_ilp();
-    demo_interchange_and_tiling();
-    return 0;
-}
-```
-
-### 编译与实际运行输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra loop_opt_lab.cpp -o loop_opt_lab && ./loop_opt_lab` 编译运行，实测输出如下：
-
-```text
-[实验 1 - LICM] 优化前: 265, 优化后: 265, 安全守卫(b=0): 55
-[实验 2A - 多级衍生 IV 强度削弱] 原始: 62900, 优化后: 62900
-[实验 2B - LFTR 指针化 + DCE] 结果完全一致: true, a2[9]=19
-[实验 3A - 循环外提] 优化前: 110, 优化后: 110
-[实验 3B - 循环剥离辅助合法融合] 结果一致: true, b[4]=18
-[实验 4A - 合法融合 + 标量替换] c = 6 8 10 12 14 16 (一致: true)
-[实验 4B - 非法融合(RAW d=-1)] 正确 g1[0]=21 vs 错误 g2[0]=3
-[实验 4C - 非法融合(WAR 破坏)] 正确 q1[2]=4 vs 错误 q2[2]=198
-[实验 4D - 循环裂变隔离依赖] x一致=true, y一致=true
-[实验 5 - 展开与多路累加器拆分 ILP] single=100000, split=100000
-[实验 6A - 非法循环交换(方向(<,>)变(>,<))] 正确 m[3][0]=4 vs 错误 m_bad[3][0]=2
-[实验 6B - Loop Tiling 矩阵乘法 (64x64, Tile=16)] 结果完全一致: true, C[0]=128
-```
-
----
-
-## 十一、十道进阶核心概念自查题
+## 十、十道进阶核心概念自查题
 
 检验你是否真正掌握了循环优化背后的底层逻辑（先自己作答，再点击展开核对解析）：
 
@@ -1525,7 +1606,7 @@ int main() {
 
 ---
 
-## 十二、参考资料与延伸阅读
+## 十一、参考资料与延伸阅读
 
 1. Cornell CS6120 (Advanced Compilers): *Lecture 11 — Loop Optimizations*
 2. Keith D. Cooper & Linda Torczon: *Engineering a Compiler* (Chapter 10: Scalar Optimization & Loop Optimizations)
