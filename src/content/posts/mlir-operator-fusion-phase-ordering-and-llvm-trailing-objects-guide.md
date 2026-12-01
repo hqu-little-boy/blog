@@ -14,7 +14,7 @@ tags:
   - 内存优化
   - C++
   - 教程
-description: 面向编译器初学者与 AI 编译器工程师的系统性深度教程。从硬件内存墙与 Roofline 计算密度出发，讲透算子融合的四大拓扑与合法性边界；深入 MLIR 重写引擎（PatternRewriter / GreedyPatternRewriteDriver / PDL / DRR），剖析相位排序问题（Phase Ordering Problem）与过早 Bufferize/Lowering 的灾难；手把手推演 E-Graph（并查集 + 同余闭包 + 环路提取）、分析与改写分离（菱形依赖成环检测 + ILP 数学模型 + 重计算）、Transform Dialect + 束搜索与 Pass 分层四大架构；并从 CPU Cache Line 与 C++ 对象模型出发，源码级拆解 llvm::TrailingObjects、mlir::Operation 前置+尾随一体布局、BumpPtrAllocator、StorageUniquer、侵入式链表 ilist、SmallVector/PointerIntPair 与事务型 Undo Log，文末附带本地编译实测通过的完整 C++17 零 Clone 融合规划器源码与自查思考题。
+description: 面向编译器初学者与 AI 编译器工程师的系统性深度教程。从硬件内存墙与 Roofline 计算密度出发，讲透算子融合的四大拓扑与合法性边界；深入 MLIR 重写引擎（PatternRewriter / GreedyPatternRewriteDriver / PDL / DRR），剖析相位排序问题（Phase Ordering Problem）与过早 Bufferize/Lowering 的灾难；手把手推演 E-Graph（并查集 + 同余闭包 + 环路提取）、分析与改写分离（菱形依赖成环检测 + ILP 数学模型 + 重计算）、Transform Dialect + 束搜索与 Pass 分层四大架构；并从 CPU Cache Line 与 C++ 对象模型出发，源码级拆解 llvm::TrailingObjects、mlir::Operation 前置+尾随一体布局、BumpPtrAllocator、StorageUniquer、侵入式链表 ilist、SmallVector/PointerIntPair 与事务型 Undo Log，且在各对应章节穿插 3 个独立精简、本地编译实测通过的 C++17 可运行实验源码与自查思考题。
 ---
 
 > **导读**：在开发 AI 编译器（例如基于 MLIR 的深度学习或 NPU 编译器）时，你很可能会被两个看似毫不相干、实则紧紧咬合的问题卡住：
@@ -24,7 +24,7 @@ description: 面向编译器初学者与 AI 编译器工程师的系统性深度
 >
 > 真正掌握这部分的知识，不能只背“四种方案的名字”或“TrailingObjects 的 API”。本文将**补齐背后所有必须掌握的前置与关联知识**——从硬件内存墙、算子融合拓扑与合法性约束，到 MLIR 模式匹配引擎内部机制、E-Graph 手算推演、菱形依赖死锁与 ILP 数学建模，再到 CPU Cache Line、内存对齐手算、`mlir::Operation` 字节级布局与完整可编译运行的 C++17 实战源码。
 >
-> 全文**对每一个首次出现的专业术语都提供通俗解释**，配备 **15 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽与源码查看），并附带**本地 `g++ -std=c++17` 编译实测通过的完整代码**与自查思考题。
+> 全文**对每一个首次出现的专业术语都提供通俗解释**，配备 **15 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽与源码查看），并在各核心章节末尾分别嵌入 **3 个独立精简、本地 `g++ -std=c++17` 编译实测通过的可运行 C++17 小实验**（拒绝百行堆砌，按需即学即跑）与自查思考题。
 
 ---
 
@@ -66,10 +66,10 @@ description: 面向编译器初学者与 AI 编译器工程师的系统性深度
 ```mermaid
 flowchart TD
     M1["一、硬件第一性原理<br/>内存墙 / Roofline / 4大融合拓扑 / 合法性边界"] --> M2["二、MLIR 重写引擎与相位排序<br/>Pattern / Greedy 机制 / 过早 Bufferize & Lowering 陷阱"]
-    M2 --> M3["三、破解全局最优四大架构<br/>E-Graph 演练 / DP+ILP 规划 / Transform+Beam / Pass 分层"]
-    M3 --> M4["四、LLVM 底层内存基石<br/>Cache Line / TrailingObjects 对齐手算 / Operation 布局"]
-    M4 --> M5["五、海量 Fuse 廉价化八大武器<br/>BumpPtr / StorageUniquer / ilist / Proxy DAG / Undo Log"]
-    M5 --> M6["六、C++17 完整实战 + 实测<br/>手写 TrailingObjects + 零 Clone 融合规划器 + 自查题"]
+    M2 --> M3["三、破解全局最优四大架构<br/>E-Graph / DP+ILP 规划 / 实验1: 零Clone规划器"]
+    M3 --> M4["四、LLVM 底层内存基石<br/>Cache Line / 实验2: TrailingObjects 对齐 / Operation 布局"]
+    M4 --> M5["五、海量 Fuse 廉价化八大武器<br/>BumpPtr / ilist / Undo Log / 实验3: 内存池与回滚"]
+    M5 --> M6["六 & 七、自查思考题与第一性原理总结"]
 
     style M1 fill:#eff6ff,stroke:#2563eb,stroke-width:2px
     style M2 fill:#fef2f2,stroke:#dc2626
@@ -523,6 +523,203 @@ flowchart LR
     style B fill:#f0fdf4,stroke:#16a34a
 ```
 
+#### 4. 动手实验 1：零 Clone 全局融合规划器与菱形死锁判环实战（`lab1_fusion_planner.cpp`）
+
+为了直观验证“只读规划 + 菱形跨边防环 + 破解贪心陷阱”，下面是一个独立可运行的精简 C++17 实验程序（不依赖任何外部库）。它构造了经典的 `MatMul(0) -> BiasAdd(1) -> GeLU(2) -> CastFP16(3)` 含残差跨边 `0 -> 2` 菱形图，对比“局部贪心合并 `{0, 1}`”与“基于 Kahn 拓扑判环的全局搜索”：
+
+```cpp
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <vector>
+
+struct ProxyOp {
+  uint32_t id;
+  const char *name;
+  uint64_t computeCycles;
+};
+
+struct ProxyEdge {
+  uint32_t from;
+  uint32_t to;
+  uint64_t tensorBytes; // 未融合时需 HBM 写+读 = 2 * tensorBytes
+};
+
+class GlobalFusionPlanner {
+public:
+  GlobalFusionPlanner(std::vector<ProxyOp> ops, std::vector<ProxyEdge> edges)
+      : ops_(std::move(ops)), edges_(std::move(edges)),
+        n_(static_cast<uint32_t>(ops_.size())), groups_(n_) {
+    for (uint32_t i = 0; i < n_; ++i) groups_[i] = i;
+  }
+
+  // 把同一 Group 缩点后做 Kahn 拓扑排序判环：
+  // 拦截诸如 A->B->C 且 A->C 时，强行把 {A, C} 合并却跳过 B 导致的死锁环
+  bool isGroupDAGValid(const std::vector<uint32_t> &grp) const {
+    std::vector<std::vector<uint32_t>> gAdj(n_);
+    std::vector<int> inDeg(n_, 0);
+    std::vector<bool> active(n_, false);
+    for (uint32_t u = 0; u < n_; ++u) active[grp[u]] = true;
+
+    for (const auto &e : edges_) {
+      uint32_t gu = grp[e.from], gv = grp[e.to];
+      if (gu != gv) {
+        gAdj[gu].push_back(gv);
+        ++inDeg[gv];
+      }
+    }
+
+    std::vector<uint32_t> q;
+    uint32_t totalActive = 0;
+    for (uint32_t g = 0; g < n_; ++g) {
+      if (active[g]) {
+        ++totalActive;
+        if (inDeg[g] == 0) q.push_back(g);
+      }
+    }
+
+    uint32_t visited = 0;
+    for (size_t i = 0; i < q.size(); ++i) {
+      ++visited;
+      for (uint32_t v : gAdj[q[i]]) {
+        if (--inDeg[v] == 0) q.push_back(v);
+      }
+    }
+    return visited == totalActive;
+  }
+
+  uint64_t evaluatePlanCost(const std::vector<uint32_t> &grp) const {
+    uint64_t cost = 0;
+    for (const auto &op : ops_) cost += op.computeCycles;
+    for (const auto &e : edges_) {
+      if (grp[e.from] != grp[e.to]) cost += 2 * e.tensorBytes; // HBM 写 + 读
+    }
+    // 模拟 BiasAdd(1) + GeLU(2) 同组触发专用融合指令红利 (-120)
+    if (n_ >= 3 && grp[1] == grp[2]) cost = (cost > 120) ? (cost - 120) : 0;
+    // 模拟单 Kernel 最多容纳 3 个算子 (防寄存器溢出惩罚)
+    std::vector<uint32_t> groupSize(n_, 0);
+    for (uint32_t g : grp) ++groupSize[g];
+    for (uint32_t c : groupSize) {
+      if (c > 3) cost += 10000;
+    }
+    return cost;
+  }
+
+  // 贪心基线：先抓到 (0 -> 1) 就原地合并，模拟破坏性贪心锁死在局部最优
+  std::vector<uint32_t> runGreedyBaseline() const {
+    std::vector<uint32_t> grp(n_);
+    for (uint32_t i = 0; i < n_; ++i) grp[i] = i;
+    if (n_ >= 2) grp[1] = grp[0];
+    return grp;
+  }
+
+  void solveGlobalOptimal() {
+    bestCost_ = UINT64_MAX;
+    exploredStates_ = 0;
+    rejectedByCycle_ = 0;
+    dfsAssign(0);
+  }
+
+  uint64_t bestCost() const { return bestCost_; }
+  const std::vector<uint32_t> &bestGroups() const { return bestGroups_; }
+  size_t exploredStates() const { return exploredStates_; }
+  size_t rejectedByCycle() const { return rejectedByCycle_; }
+
+private:
+  void dfsAssign(uint32_t idx) {
+    if (idx == n_) {
+      if (!isGroupDAGValid(groups_)) {
+        ++rejectedByCycle_;
+        return;
+      }
+      ++exploredStates_;
+      uint64_t c = evaluatePlanCost(groups_);
+      if (c < bestCost_) {
+        bestCost_ = c;
+        bestGroups_ = groups_;
+      }
+      return;
+    }
+
+    // 规范化 Bell 划分枚举：仅放入新组或前面已有组，天然不重复
+    std::vector<uint32_t> candidates = {idx};
+    for (uint32_t prev = 0; prev < idx; ++prev) {
+      uint32_t pg = groups_[prev];
+      if (std::find(candidates.begin(), candidates.end(), pg) == candidates.end()) {
+        candidates.push_back(pg);
+      }
+    }
+    for (uint32_t cand : candidates) {
+      groups_[idx] = cand;
+      dfsAssign(idx + 1);
+    }
+    groups_[idx] = idx;
+  }
+
+  std::vector<ProxyOp> ops_;
+  std::vector<ProxyEdge> edges_;
+  uint32_t n_;
+  std::vector<uint32_t> groups_;
+  std::vector<uint32_t> bestGroups_;
+  uint64_t bestCost_ = UINT64_MAX;
+  size_t exploredStates_ = 0;
+  size_t rejectedByCycle_ = 0;
+};
+
+int main() {
+  std::vector<ProxyOp> ops = {
+      {0, "MatMul", 200},
+      {1, "BiasAdd", 40},
+      {2, "GeLU", 60},
+      {3, "CastFP16", 20},
+  };
+  // 经典菱形依赖：0->1->2->3 且存在跨边 0->2
+  std::vector<ProxyEdge> edges = {
+      {0, 1, 256},
+      {1, 2, 256},
+      {0, 2, 128},
+      {2, 3, 128},
+  };
+
+  GlobalFusionPlanner planner(ops, edges);
+  auto greedy = planner.runGreedyBaseline();
+  planner.solveGlobalOptimal();
+
+  auto printVec = [](const std::vector<uint32_t> &v) {
+    std::cout << "[";
+    for (size_t i = 0; i < v.size(); ++i)
+      std::cout << v[i] << (i + 1 < v.size() ? ", " : "");
+    std::cout << "]";
+  };
+
+  std::cout << "贪心基线方案: Groups = ";
+  printVec(greedy);
+  std::cout << ", 总代价 = " << planner.evaluatePlanCost(greedy) << "\n";
+
+  std::cout << "全局最优方案: Groups = ";
+  printVec(planner.bestGroups());
+  std::cout << ", 总代价 = " << planner.bestCost() << "\n";
+  std::cout << "统计: 合法方案=" << planner.exploredStates()
+            << ", 跨边成环拦截=" << planner.rejectedByCycle() << "\n";
+  return 0;
+}
+```
+
+编译与实测输出：
+
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra lab1_fusion_planner.cpp -o lab1_fusion_planner && ./lab1_fusion_planner
+```
+
+```text
+贪心基线方案: Groups = [0, 0, 2, 3], 总代价 = 1344
+全局最优方案: Groups = [0, 0, 0, 3], 总代价 = 456
+统计: 合法方案=8, 跨边成环拦截=7
+```
+
+> [!TIP] 实验 1 观察重点
+> 全程没有复制任何重型节点：仅在纯结构体代理图上枚举了 4 节点的全部规范化划分（Bell 数 $B_4 = 15$），Kahn 拓扑排序精准拦下了 **7 种跨边成环非法融合**，最终从 8 种合法划分中选中 `[0, 0, 0, 3]`，把总代价从贪心的 `1344` 压低到 **`456`**（降幅约 **66%**）。
+
 ---
 
 ### 3.3 方案三：IR Clone + 分支搜索（Beam Search / MCTS）与 Transform Dialect
@@ -702,7 +899,7 @@ $$\text{alignedOffset} = (\text{offset} + \text{align} - 1) \ \& \ \sim(\text{al
 - `MyOp` 占据 `[0, 32)`；
 - 第 1 段 `uint32_t` 对齐到 $4$ 的倍数 $\to$ 从偏移 `+32` 开始，1 个元素占 4 字节，占据 `[32, 36)`；
 - 第 2 段 `uint64_t` 必须对齐到 $8$ 的倍数！此时 `36` 不是 8 的倍数，公式算出 `alignTo(36, 8) = 40`！自动插入 **4 字节 Padding** `[36, 40)`，随后 2 个 `uint64_t` 占据 `[40, 56)`；
-- `totalSizeToAlloc<uint32_t, uint64_t>(1, 2)` 精确返回 **$56$ 字节**！（注意：在本文第六节的 C++17 实战程序里，我们将亲手编译运行并打印出 `+32B` 和 `+40B` 这两个地址偏移实测值！）
+- `totalSizeToAlloc<uint32_t, uint64_t>(1, 2)` 精确返回 **$56$ 字节**！（在紧接着的实验 2 中，我们将用 `sizeof = 16B` 的精简版 `MyFusionOp` 实测打印出 `+16B` 与 `+24B` 的自动对齐跳变！）
 - 同时，基类在编译期执行 `static_assert`，**强制要求 `alignof(MyOp) >= alignof(Ti)`**，防止整块内存首地址对齐不够导致尾随数组越界错位。
 
 #### 3. 一次分配 + Placement New 就地构造 + 零指针 $O(1)$ 寻址
@@ -714,6 +911,168 @@ $$\text{alignedOffset} = (\text{offset} + \text{align} - 1) \ \& \ \sim(\text{al
 1. **构造函数必须设为 `private`**：绝不能让外部在栈上写 `MyOp op;` 或用普通 `new MyOp()` 创建对象（那样尾部根本没有预留空间，一访问就内存越界崩溃！），必须强制通过静态工厂方法 `MyOp::create(...)` 创建。
 2. **基类对齐度守卫**：如果主类本身只有几个 `uint32_t` 成员（`alignof = 4`），但尾部放了 `uint64_t` 或指针（`alignof = 8`），必须给主类加上 `alignas(8)` 或 `alignas(alignof(uint64_t))`。
 3. **尾随对象的析构责任**：由于尾随对象是 `Placement New` 构造在裸内存上的，C++ 默认析构 `~MyOp()` **不会自动调用尾随数组元素的析构函数**！如果尾随类型非平凡析构（如包含智能指针），必须自己在销毁函数里手动逆序调用 `~T()`；或者像 MLIR 一样把元素做成轻量 POD 并配合 `BumpPtrAllocator` 直接整片丢弃。
+
+#### 5. 动手实验 2：手写极简 `TrailingObjects` 验证编译期对齐与 Padding 偏移（`lab2_trailing_objects.cpp`）
+
+下面这段 130 行左右的 C++17 源码剥离了复杂的优化逻辑，专门聚焦 **`MiniTrailingObjects` 的核心实现**：CRTP + 变参模板 + `OverloadToken<T>` + `static_assert` 对齐守卫，并刻意把 1 个 `uint32_t`（4 字节）和 2 个 `uint64_t`（8 字节对齐）拼在 16 字节 `MyFusionOp` 后面，实测验证偏移计算与读写：
+
+```cpp
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <type_traits>
+#include <vector>
+
+template <typename BaseTy, typename... TrailingTys>
+class MiniTrailingObjects {
+protected:
+  template <typename T>
+  struct OverloadToken {};
+
+private:
+  template <typename TargetT, typename FirstT, typename... RestT>
+  struct OffsetHelper {
+    static size_t compute(const BaseTy *base, size_t curOffset) {
+      size_t alignedOffset =
+          (curOffset + alignof(FirstT) - 1) & ~(alignof(FirstT) - 1);
+      if constexpr (std::is_same_v<TargetT, FirstT>) {
+        return alignedOffset;
+      } else {
+        size_t count = base->numTrailingObjects(OverloadToken<FirstT>{});
+        return OffsetHelper<TargetT, RestT...>::compute(
+            base, alignedOffset + count * sizeof(FirstT));
+      }
+    }
+  };
+
+  template <typename FirstT, typename... RestT>
+  struct TotalSizeHelper {
+    template <typename... Counts>
+    static size_t compute(size_t curOffset, size_t firstCount, Counts... rest) {
+      size_t alignedOffset =
+          (curOffset + alignof(FirstT) - 1) & ~(alignof(FirstT) - 1);
+      size_t nextOffset = alignedOffset + firstCount * sizeof(FirstT);
+      if constexpr (sizeof...(RestT) == 0) {
+        return nextOffset;
+      } else {
+        return TotalSizeHelper<RestT...>::compute(nextOffset, rest...);
+      }
+    }
+  };
+
+  static constexpr bool checkAlignments() {
+    return ((alignof(BaseTy) >= alignof(TrailingTys)) && ...);
+  }
+
+public:
+  template <typename... Counts>
+  static size_t totalSizeToAlloc(Counts... counts) {
+    static_assert(checkAlignments(),
+                  "BaseTy alignment must be >= every trailing type alignment");
+    static_assert(sizeof...(Counts) == sizeof...(TrailingTys),
+                  "Count arguments must match trailing types");
+    return TotalSizeHelper<TrailingTys...>::compute(sizeof(BaseTy), counts...);
+  }
+
+  template <typename TargetT>
+  TargetT *getTrailingObjects() {
+    const BaseTy *base = static_cast<const BaseTy *>(this);
+    size_t offset =
+        OffsetHelper<TargetT, TrailingTys...>::compute(base, sizeof(BaseTy));
+    return reinterpret_cast<TargetT *>(reinterpret_cast<char *>(this) + offset);
+  }
+
+  template <typename TargetT>
+  const TargetT *getTrailingObjects() const {
+    return const_cast<MiniTrailingObjects *>(this)->getTrailingObjects<TargetT>();
+  }
+};
+
+// 刻意混合 uint32_t (align=4) 与 uint64_t (align=8) 演示编译期对齐与 Padding 插入
+struct alignas(8) MyFusionOp final
+    : private MiniTrailingObjects<MyFusionOp, uint32_t, uint64_t> {
+  friend MiniTrailingObjects;
+
+  uint32_t opId;
+  uint32_t numOperands;
+  uint32_t numShapes;
+  uint32_t reserved = 0;
+
+  MyFusionOp(uint32_t id, uint32_t nOps, uint32_t nShapes)
+      : opId(id), numOperands(nOps), numShapes(nShapes) {}
+
+  size_t numTrailingObjects(OverloadToken<uint32_t>) const {
+    return numOperands;
+  }
+
+public:
+  static MyFusionOp *create(uint32_t id, const std::vector<uint32_t> &operands,
+                            const std::vector<uint64_t> &shapes) {
+    size_t bytes =
+        totalSizeToAlloc<uint32_t, uint64_t>(operands.size(), shapes.size());
+    void *mem = ::operator new(bytes, std::align_val_t{alignof(MyFusionOp)});
+    auto *op = new (mem) MyFusionOp(id, static_cast<uint32_t>(operands.size()),
+                                    static_cast<uint32_t>(shapes.size()));
+    std::memcpy(op->getTrailingObjects<uint32_t>(), operands.data(),
+                operands.size() * sizeof(uint32_t));
+    std::memcpy(op->getTrailingObjects<uint64_t>(), shapes.data(),
+                shapes.size() * sizeof(uint64_t));
+    return op;
+  }
+
+  static void destroy(MyFusionOp *op) {
+    op->~MyFusionOp();
+    ::operator delete(op, std::align_val_t{alignof(MyFusionOp)});
+  }
+
+  const uint32_t *operandsBegin() const { return getTrailingObjects<uint32_t>(); }
+  const uint64_t *shapesBegin() const { return getTrailingObjects<uint64_t>(); }
+  static size_t bytesFor(size_t nOps, size_t nShapes) {
+    return totalSizeToAlloc<uint32_t, uint64_t>(nOps, nShapes);
+  }
+};
+
+int main() {
+  // 传入 1 个 uint32_t (4B) 和 2 个 uint64_t (16B)
+  auto *op = MyFusionOp::create(7, {42}, {1024, 2048});
+
+  auto offOps = reinterpret_cast<const char *>(op->operandsBegin()) -
+                reinterpret_cast<const char *>(op);
+  auto offShapes = reinterpret_cast<const char *>(op->shapesBegin()) -
+                   reinterpret_cast<const char *>(op);
+
+  std::cout << "sizeof(MyFusionOp) = " << sizeof(MyFusionOp) << " bytes\n";
+  std::cout << "totalSizeToAlloc(1, 2) = "
+            << MyFusionOp::bytesFor(1, 2) << " bytes\n";
+  std::cout << "operands 起始偏移 = +" << offOps << "B\n";
+  std::cout << "shapes(uint64_t) 起始偏移 = +" << offShapes
+            << "B (自动跳过 4B Padding 对齐到 8 字节边界!)\n";
+  std::cout << "读取验证: operand[0]=" << op->operandsBegin()[0]
+            << ", shapes=[" << op->shapesBegin()[0] << ", "
+            << op->shapesBegin()[1] << "]\n";
+
+  MyFusionOp::destroy(op);
+  return 0;
+}
+```
+
+编译与实测输出：
+
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra lab2_trailing_objects.cpp -o lab2_trailing_objects && ./lab2_trailing_objects
+```
+
+```text
+sizeof(MyFusionOp) = 16 bytes
+totalSizeToAlloc(1, 2) = 40 bytes
+operands 起始偏移 = +16B
+shapes(uint64_t) 起始偏移 = +24B (自动跳过 4B Padding 对齐到 8 字节边界!)
+读取验证: operand[0]=42, shapes=[1024, 2048]
+```
+
+> [!TIP] 实验 2 观察重点
+> `MyFusionOp` 占 `16B`，后面的 1 个 `uint32_t` 占 `16B..20B`；紧随其后的 `uint64_t` 自动跳过 `[20B, 24B)` 的 4 字节对齐填充，精准落在 **`+24B`**，整块内存总共 `16 + 4 + 4(Padding) + 16 = 40 bytes`，一次分配搞定！
 
 ---
 
@@ -868,37 +1227,18 @@ sequenceDiagram
     Arena->>Arena: 5. Reset() 一键清零整片内存池
 ```
 
----
+#### 杀招 5（实战）：动手实验 3 —— `BumpPtrAllocator` 线性内存池与 `Undo Log` 事务回滚（`lab3_bump_ptr_arena_and_undo.cpp`）
 
-## 六、完整可运行 C++17 工程实战：手写 `TrailingObjects` + 零 Clone 全局融合规划器
-
-纸上得来终觉浅。下面我们不依赖外部庞大的 LLVM 编译环境，用标准 **C++17** 从零实现一个麻雀虽小、五脏俱全的实战程序，把本文的核心机制全部跑通验证：
-
-1. **`MiniBumpPtrAllocator`**：支持 Slab 扩容、2 的幂次内存对齐碰撞与 `reset()` 整池回收；
-2. **`MiniTrailingObjects`**：完整实现 CRTP + 变参模板 + `OverloadToken<T>` 标签分发 + `static_assert` 对齐校验 + 自动计算含 Padding 的总字节偏移（刻意混合 `uint32_t` 与 `uint64_t` 展示自动 4 字节对齐填充！）；
-3. **`GlobalFusionPlanner`（零 Clone 全局融合规划器）**：
-   - 构造经典的**含残差跨边菱形图**（`MatMul(0) -> BiasAdd(1) -> GeLU(2) -> CastFP16(3)`，外加跨边 `0 -> 2`）；
-   - 实现 **Kahn 拓扑排序判环**（自动拦截 `0` 和 `2` 强行融合却跳过 `1` 引发的死锁环）；
-   - 对比**局部贪心基线**与**全局非破坏性递归搜索**的总硬件访存+计算代价，并打印搜索状态数与成环拦截统计！
-
-### 6.1 完整 C++17 源码（可直接复制编译）
+下面这段约 100 行的独立 C++17 实验程序，专门用来验证本章最核心的两大性能引擎：**指针碰撞线性内存池（Slab 自动扩容 + `reset()` 整池秒回收）**，以及**模拟 `DialectConversion` 的增量 `Undo Log` 事务回滚**（分支探索失败时零 IR Clone 逆序还原）：
 
 ```cpp
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
-#include <memory>
-#include <new>
-#include <tuple>
-#include <type_traits>
-#include <unordered_map>
 #include <vector>
 
-// ============================================================================
-// Part 1: 迷你版 BumpPtrAllocator (Arena 线性内存池)
-// ============================================================================
+// 1. 迷你版 BumpPtrAllocator (Arena 线性内存池)
 class MiniBumpPtrAllocator {
 public:
   explicit MiniBumpPtrAllocator(size_t slabSize = 4096) : slabSize_(slabSize) {
@@ -906,9 +1246,7 @@ public:
   }
 
   ~MiniBumpPtrAllocator() {
-    for (void *slab : slabs_) {
-      ::operator delete(slab);
-    }
+    for (void *slab : slabs_) ::operator delete(slab);
   }
 
   MiniBumpPtrAllocator(const MiniBumpPtrAllocator &) = delete;
@@ -921,12 +1259,10 @@ public:
     size_t padding = aligned - cur;
 
     if (padding + size > static_cast<size_t>(endPtr_ - curPtr_)) {
-      size_t needed = std::max(slabSize_, size + alignment);
-      allocateNewSlab(needed);
+      allocateNewSlab(std::max(slabSize_, size + alignment));
       cur = reinterpret_cast<uintptr_t>(curPtr_);
       aligned = (cur + alignment - 1) & ~(alignment - 1);
     }
-
     curPtr_ = reinterpret_cast<char *>(aligned + size);
     totalAllocatedBytes_ += size;
     ++allocationCount_;
@@ -934,10 +1270,7 @@ public:
   }
 
   void reset() {
-    // 保留第一块 Slab，释放多余 Slab，游标瞬间归零
-    for (size_t i = 1; i < slabs_.size(); ++i) {
-      ::operator delete(slabs_[i]);
-    }
+    for (size_t i = 1; i < slabs_.size(); ++i) ::operator delete(slabs_[i]);
     slabs_.resize(1);
     curPtr_ = static_cast<char *>(slabs_[0]);
     endPtr_ = curPtr_ + slabSize_;
@@ -965,395 +1298,84 @@ private:
   size_t allocationCount_ = 0;
 };
 
-// ============================================================================
-// Part 2: 迷你版 TrailingObjects (CRTP + 变参模板 + 编译期对齐推导)
-// ============================================================================
-template <typename BaseTy, typename... TrailingTys>
-class MiniTrailingObjects {
-protected:
-  template <typename T>
-  struct OverloadToken {};
-
-private:
-  // 递归辅助：计算从 BaseTy 末尾到目标类型 TargetT 之间的总偏移（含对齐填充）
-  template <typename TargetT, typename FirstT, typename... RestT>
-  struct OffsetHelper {
-    static size_t compute(const BaseTy *base, size_t curOffset) {
-      size_t alignedOffset =
-          (curOffset + alignof(FirstT) - 1) & ~(alignof(FirstT) - 1);
-      if constexpr (std::is_same_v<TargetT, FirstT>) {
-        return alignedOffset;
-      } else {
-        size_t count = base->numTrailingObjects(OverloadToken<FirstT>{});
-        size_t nextOffset = alignedOffset + count * sizeof(FirstT);
-        return OffsetHelper<TargetT, RestT...>::compute(base, nextOffset);
-      }
-    }
+// 2. 迷你版事务型 Undo Log (模拟 DialectConversion 增量回滚)
+struct OpGroupTransaction {
+  struct UndoEntry {
+    uint32_t opIndex;
+    uint32_t oldGroup;
   };
 
-  // 递归辅助：计算分配总字节数 (C++17 if constexpr 避免显式空特化)
-  template <typename FirstT, typename... RestT>
-  struct TotalSizeHelper {
-    template <typename... Counts>
-    static size_t compute(size_t curOffset, size_t firstCount, Counts... rest) {
-      size_t alignedOffset =
-          (curOffset + alignof(FirstT) - 1) & ~(alignof(FirstT) - 1);
-      size_t nextOffset = alignedOffset + firstCount * sizeof(FirstT);
-      if constexpr (sizeof...(RestT) == 0) {
-        return nextOffset;
-      } else {
-        return TotalSizeHelper<RestT...>::compute(nextOffset, rest...);
-      }
-    }
-  };
+  std::vector<uint32_t> opGroups;
+  std::vector<UndoEntry> undoStack;
 
-  // 编译期对齐校验：主对象对齐度不能低于任意尾随对象
-  static constexpr bool checkAlignments() {
-    return ((alignof(BaseTy) >= alignof(TrailingTys)) && ...);
+  size_t checkpoint() const { return undoStack.size(); }
+
+  void assignGroup(uint32_t opIdx, uint32_t newGroup) {
+    undoStack.push_back({opIdx, opGroups[opIdx]});
+    opGroups[opIdx] = newGroup;
   }
 
-public:
-  template <typename... Counts>
-  static size_t totalSizeToAlloc(Counts... counts) {
-    static_assert(checkAlignments(),
-                  "BaseTy alignment must be >= every trailing type alignment");
-    static_assert(sizeof...(Counts) == sizeof...(TrailingTys),
-                  "Count arguments must match trailing types");
-    return TotalSizeHelper<TrailingTys...>::compute(sizeof(BaseTy), counts...);
+  // 探索分支失败时，按逆序弹栈恢复，零 IR Clone！
+  void rollbackTo(size_t mark) {
+    while (undoStack.size() > mark) {
+      UndoEntry e = undoStack.back();
+      undoStack.pop_back();
+      opGroups[e.opIndex] = e.oldGroup;
+    }
   }
-
-  template <typename TargetT>
-  TargetT *getTrailingObjects() {
-    const BaseTy *base = static_cast<const BaseTy *>(this);
-    size_t offset =
-        OffsetHelper<TargetT, TrailingTys...>::compute(base, sizeof(BaseTy));
-    return reinterpret_cast<TargetT *>(reinterpret_cast<char *>(this) + offset);
-  }
-
-  template <typename TargetT>
-  const TargetT *getTrailingObjects() const {
-    return const_cast<MiniTrailingObjects *>(this)->getTrailingObjects<TargetT>();
-  }
-};
-
-// 演示一个在 BumpPtrAllocator 中使用 TrailingObjects 构造的轻量代理算子
-// 刻意混合 uint32_t (align 4) 与 uint64_t (align 8) 以展示自动对齐填充
-struct alignas(8) CompactProxyOp final
-    : private MiniTrailingObjects<CompactProxyOp, uint32_t, uint64_t> {
-  friend MiniTrailingObjects;
-
-  uint32_t id;
-  uint32_t numUsers;
-  uint32_t numShapes;
-  uint64_t computeCycles;
-  const char *name;
-
-  CompactProxyOp(uint32_t opId, const char *opName, uint32_t nUsers,
-                 uint32_t nShapes, uint64_t cycles)
-      : id(opId), numUsers(nUsers), numShapes(nShapes), computeCycles(cycles),
-        name(opName) {}
-
-  size_t numTrailingObjects(OverloadToken<uint32_t>) const { return numUsers; }
-
-public:
-  static CompactProxyOp *create(MiniBumpPtrAllocator &arena, uint32_t id,
-                                const char *name,
-                                const std::vector<uint32_t> &users,
-                                const std::vector<uint64_t> &shapeBytes,
-                                uint64_t cycles) {
-    size_t bytes =
-        totalSizeToAlloc<uint32_t, uint64_t>(users.size(), shapeBytes.size());
-    void *mem = arena.allocate(bytes, alignof(CompactProxyOp));
-    auto *op = new (mem) CompactProxyOp(
-        id, name, static_cast<uint32_t>(users.size()),
-        static_cast<uint32_t>(shapeBytes.size()), cycles);
-    if (!users.empty()) {
-      std::memcpy(op->getTrailingObjects<uint32_t>(), users.data(),
-                  users.size() * sizeof(uint32_t));
-    }
-    if (!shapeBytes.empty()) {
-      std::memcpy(op->getTrailingObjects<uint64_t>(), shapeBytes.data(),
-                  shapeBytes.size() * sizeof(uint64_t));
-    }
-    return op;
-  }
-
-  const uint32_t *usersBegin() const { return getTrailingObjects<uint32_t>(); }
-  const uint64_t *shapesBegin() const { return getTrailingObjects<uint64_t>(); }
-};
-
-// ============================================================================
-// Part 3: 零 Clone 全局融合规划器 (含菱形环路合法性检测 + Hash-Consing 剪枝)
-// ============================================================================
-struct ProxyGraph {
-  struct Edge {
-    uint32_t from;
-    uint32_t to;
-    uint64_t tensorBytes; // 若未融合，写入 HBM + 读出 HBM = 2 * tensorBytes
-  };
-
-  std::vector<CompactProxyOp *> ops;
-  std::vector<Edge> edges;
-  std::vector<std::vector<uint32_t>> adj;
-
-  void addEdge(uint32_t u, uint32_t v, uint64_t bytes) {
-    edges.push_back({u, v, bytes});
-    adj[u].push_back(v);
-  }
-};
-
-class GlobalFusionPlanner {
-public:
-  explicit GlobalFusionPlanner(const ProxyGraph &g) : graph_(g) {
-    n_ = static_cast<uint32_t>(g.ops.size());
-    groups_.resize(n_);
-    for (uint32_t i = 0; i < n_; ++i) groups_[i] = i;
-  }
-
-  // 检查当前分组方案是否合法：把同一 Group 缩点后，Group 之间必须仍为有向无环图(DAG)!
-  // 这能自动拦截经典“菱形/跨边死锁”：如 A->B->C 且 A->C，若把 A 和 C 强行融合，
-  // 则 Group(AC) -> Group(B) -> Group(AC) 形成死锁环！
-  bool isGroupDAGValid(const std::vector<uint32_t> &grp) const {
-    std::vector<std::vector<uint32_t>> gAdj(n_);
-    std::vector<int> inDeg(n_, 0);
-    std::vector<bool> active(n_, false);
-    for (uint32_t u = 0; u < n_; ++u) active[grp[u]] = true;
-
-    for (const auto &e : graph_.edges) {
-      uint32_t gu = grp[e.from];
-      uint32_t gv = grp[e.to];
-      if (gu != gv) {
-        gAdj[gu].push_back(gv);
-        ++inDeg[gv];
-      }
-    }
-
-    // Kahn 拓扑排序判环
-    std::vector<uint32_t> q;
-    uint32_t totalActive = 0;
-    for (uint32_t g = 0; g < n_; ++g) {
-      if (active[g]) {
-        ++totalActive;
-        if (inDeg[g] == 0) q.push_back(g);
-      }
-    }
-
-    uint32_t visited = 0;
-    for (size_t i = 0; i < q.size(); ++i) {
-      uint32_t u = q[i];
-      ++visited;
-      for (uint32_t v : gAdj[u]) {
-        if (--inDeg[v] == 0) q.push_back(v);
-      }
-    }
-    return visited == totalActive;
-  }
-
-  // 硬件代价模型：
-  // 1. 跨 Group 的边需要 HBM 读写 (2 * tensorBytes)；同 Group 边在片上 SRAM/寄存器完成 (0 外部访存)
-  // 2. 引入宏观硬件指令奖励：BiasAdd(1)+GeLU(2) 同组带来额外指令级融合红利，模拟相位排序冲突
-  uint64_t evaluatePlanCost(const std::vector<uint32_t> &grp) const {
-    uint64_t cost = 0;
-    for (uint32_t i = 0; i < n_; ++i) {
-      cost += graph_.ops[i]->computeCycles;
-    }
-    for (const auto &e : graph_.edges) {
-      if (grp[e.from] != grp[e.to]) {
-        cost += 2 * e.tensorBytes; // HBM Write + HBM Read
-      }
-    }
-    if (n_ >= 3 && grp[1] == grp[2]) {
-      cost = (cost > 120) ? (cost - 120) : 0;
-    }
-    // 模拟单 Kernel 最大容量约束：每个 Group 最多容纳 3 个算子 (防寄存器溢出惩罚)
-    std::vector<uint32_t> groupSize(n_, 0);
-    for (uint32_t g : grp) ++groupSize[g];
-    for (uint32_t c : groupSize) {
-      if (c > 3) cost += 10000;
-    }
-    return cost;
-  }
-
-  // 演示“贪心局部重写”会如何掉进局部最优陷阱：先抓到 (0->1) 就立刻合并
-  std::vector<uint32_t> runGreedyBaseline() const {
-    std::vector<uint32_t> grp(n_);
-    for (uint32_t i = 0; i < n_; ++i) grp[i] = i;
-    if (n_ >= 2) grp[1] = grp[0];
-    return grp;
-  }
-
-  // 全局非破坏性递归搜索（带规范化分组枚举与跨边判环拦截）
-  void solveGlobalOptimal() {
-    bestCost_ = UINT64_MAX;
-    exploredStates_ = 0;
-    prunedByHash_ = 0;
-    rejectedByCycle_ = 0;
-    memo_.clear();
-    dfsAssign(0);
-  }
-
-  uint64_t bestCost() const { return bestCost_; }
-  const std::vector<uint32_t> &bestGroups() const { return bestGroups_; }
-  size_t exploredStates() const { return exploredStates_; }
-  size_t prunedByHash() const { return prunedByHash_; }
-  size_t rejectedByCycle() const { return rejectedByCycle_; }
-
-private:
-  uint64_t canonicalHash(const std::vector<uint32_t> &grp) const {
-    std::vector<int> remap(n_, -1);
-    int nextId = 0;
-    uint64_t h = 14695981039346656037ULL;
-    for (uint32_t g : grp) {
-      if (remap[g] == -1) remap[g] = nextId++;
-      h ^= static_cast<uint64_t>(remap[g]);
-      h *= 1099511628211ULL;
-    }
-    return h;
-  }
-
-  void dfsAssign(uint32_t idx) {
-    if (idx == n_) {
-      uint64_t sig = canonicalHash(groups_);
-      if (!memo_.emplace(sig, true).second) {
-        ++prunedByHash_;
-        return;
-      }
-      if (!isGroupDAGValid(groups_)) {
-        ++rejectedByCycle_;
-        return;
-      }
-      ++exploredStates_;
-      uint64_t c = evaluatePlanCost(groups_);
-      if (c < bestCost_) {
-        bestCost_ = c;
-        bestGroups_ = groups_;
-      }
-      return;
-    }
-
-    std::vector<uint32_t> candidateGroups;
-    candidateGroups.push_back(idx);
-    for (uint32_t prev = 0; prev < idx; ++prev) {
-      uint32_t pg = groups_[prev];
-      if (std::find(candidateGroups.begin(), candidateGroups.end(), pg) ==
-          candidateGroups.end()) {
-        candidateGroups.push_back(pg);
-      }
-    }
-
-    for (uint32_t cand : candidateGroups) {
-      groups_[idx] = cand;
-      dfsAssign(idx + 1);
-    }
-    groups_[idx] = idx;
-  }
-
-  const ProxyGraph &graph_;
-  uint32_t n_;
-  std::vector<uint32_t> groups_;
-  std::vector<uint32_t> bestGroups_;
-  uint64_t bestCost_ = UINT64_MAX;
-  std::unordered_map<uint64_t, bool> memo_;
-  size_t exploredStates_ = 0;
-  size_t prunedByHash_ = 0;
-  size_t rejectedByCycle_ = 0;
 };
 
 int main() {
   MiniBumpPtrAllocator arena(4096);
-
-  // 1. 测试 TrailingObjects 连续内存布局与对齐
-  auto *op0 = CompactProxyOp::create(arena, 0, "MatMul", {1, 2}, {256, 512}, 200);
-  auto *op1 = CompactProxyOp::create(arena, 1, "BiasAdd", {2}, {256}, 40);
-  auto *op2 = CompactProxyOp::create(arena, 2, "GeLU", {3}, {256}, 60);
-  auto *op3 = CompactProxyOp::create(arena, 3, "CastFP16", {}, {128}, 20);
-
-  std::cout << "=== 1. BumpPtrAllocator + TrailingObjects 内存布局实测 ===\n";
-  std::cout << "sizeof(CompactProxyOp) = " << sizeof(CompactProxyOp) << " bytes\n";
-  std::cout << "op1 (1个uint32_t=4B) 地址 = " << static_cast<const void *>(op1)
-            << ", users 偏移 = +"
-            << (reinterpret_cast<const char *>(op1->usersBegin()) -
-                reinterpret_cast<const char *>(op1))
-            << "B, shapes(uint64_t) 偏移 = +"
-            << (reinterpret_cast<const char *>(op1->shapesBegin()) -
-                reinterpret_cast<const char *>(op1))
-            << "B (自动跳过 4B Padding 对齐到 8 的倍数!)\n";
-  std::cout << "4 个节点仅分配 " << arena.allocationCount()
-            << " 次，总占用 " << arena.totalAllocatedBytes()
-            << " bytes，使用 Slab 数 = " << arena.slabCount() << "\n\n";
-
-  // 2. 构建经典菱形图:
-  //    MatMul(0) -> BiasAdd(1) -> GeLU(2) -> CastFP16(3)
-  //    且 MatMul(0) 直接跨边连向 GeLU(2)
-  ProxyGraph g;
-  g.ops = {op0, op1, op2, op3};
-  g.adj.resize(4);
-  g.addEdge(0, 1, 256); // 写+读 = 512
-  g.addEdge(1, 2, 256); // 写+读 = 512
-  g.addEdge(0, 2, 128); // 残差跨边: 写+读 = 256 (若强行把 0 和 2 合并但不包含 1，则会成环死锁!)
-  g.addEdge(2, 3, 128); // 写+读 = 256
-
-  GlobalFusionPlanner planner(g);
-
-  auto greedyGrp = planner.runGreedyBaseline();
-  uint64_t greedyCost = planner.evaluatePlanCost(greedyGrp);
-
-  planner.solveGlobalOptimal();
-
-  std::cout << "=== 2. 相位排序对比与菱形死锁合法性拦截实测 ===\n";
-  std::cout << "贪心基线方案 (仅合并 {0,1}): Groups = [";
-  for (size_t i = 0; i < greedyGrp.size(); ++i)
-    std::cout << greedyGrp[i] << (i + 1 < greedyGrp.size() ? ", " : "");
-  std::cout << "], 总代价 = " << greedyCost << "\n";
-
-  std::cout << "全局最优方案 (0 Clone 搜索): Groups = [";
-  const auto &best = planner.bestGroups();
-  for (size_t i = 0; i < best.size(); ++i)
-    std::cout << best[i] << (i + 1 < best.size() ? ", " : "");
-  std::cout << "], 总代价 = " << planner.bestCost() << "\n";
-  std::cout << "搜索统计: 合法探索状态=" << planner.exploredStates()
-            << ", 哈希同构剪枝=" << planner.prunedByHash()
-            << ", 跨边成环拦截=" << planner.rejectedByCycle() << "\n";
-
+  // 模拟连续申请 200 个候选融合节点 (每个 48 字节)
+  for (int i = 0; i < 200; ++i) {
+    (void)arena.allocate(48, 8);
+  }
+  std::cout << "=== 1. BumpPtrAllocator 实测 ===\n";
+  std::cout << "连续分配 200 个节点: 占用=" << arena.totalAllocatedBytes()
+            << "B, Slab数=" << arena.slabCount() << "\n";
   arena.reset();
-  std::cout << "\narena.reset() 后当前占用 = " << arena.totalAllocatedBytes()
-            << " bytes (整池瞬间回收完毕)\n";
+  std::cout << "调用 reset() 后占用=" << arena.totalAllocatedBytes()
+            << "B (整池瞬间回收)\n\n";
+
+  OpGroupTransaction tx{{0, 1, 2, 3}, {}};
+  size_t mark = tx.checkpoint();
+  tx.assignGroup(1, 0);
+  tx.assignGroup(2, 0);
+  std::cout << "=== 2. 事务型 Undo Log 增量回滚实测 ===\n";
+  std::cout << "试探合并后 groups = [" << tx.opGroups[0] << ", "
+            << tx.opGroups[1] << ", " << tx.opGroups[2] << ", "
+            << tx.opGroups[3] << "]\n";
+  tx.rollbackTo(mark);
+  std::cout << "合法性失败触发 rollbackTo 后 = [" << tx.opGroups[0] << ", "
+            << tx.opGroups[1] << ", " << tx.opGroups[2] << ", "
+            << tx.opGroups[3] << "] (零拷贝还原!)\n";
   return 0;
 }
 ```
 
-### 6.2 本地编译命令与实测输出
-
-使用 `g++` 开启 `-std=c++17 -O2 -Wall -Wextra` 零警告编译并运行：
+编译与实测输出：
 
 ```bash
-g++ -std=c++17 -O2 -Wall -Wextra fusion_lab.cpp -o fusion_lab && ./fusion_lab
+g++ -std=c++17 -O2 -Wall -Wextra lab3_bump_ptr_arena_and_undo.cpp -o lab3_bump_ptr_arena_and_undo && ./lab3_bump_ptr_arena_and_undo
 ```
-
-实际运行输出如下：
 
 ```text
-=== 1. BumpPtrAllocator + TrailingObjects 内存布局实测 ===
-sizeof(CompactProxyOp) = 32 bytes
-op1 (1个uint32_t=4B) 地址 = 0xbb584d47d2e8, users 偏移 = +32B, shapes(uint64_t) 偏移 = +40B (自动跳过 4B Padding 对齐到 8 的倍数!)
-4 个节点仅分配 4 次，总占用 192 bytes，使用 Slab 数 = 1
+=== 1. BumpPtrAllocator 实测 ===
+连续分配 200 个节点: 占用=9600B, Slab数=3
+调用 reset() 后占用=0B (整池瞬间回收)
 
-=== 2. 相位排序对比与菱形死锁合法性拦截实测 ===
-贪心基线方案 (仅合并 {0,1}): Groups = [0, 0, 2, 3], 总代价 = 1344
-全局最优方案 (0 Clone 搜索): Groups = [0, 0, 0, 3], 总代价 = 456
-搜索统计: 合法探索状态=8, 哈希同构剪枝=0, 跨边成环拦截=7
-
-arena.reset() 后当前占用 = 0 bytes (整池瞬间回收完毕)
+=== 2. 事务型 Undo Log 增量回滚实测 ===
+试探合并后 groups = [0, 0, 0, 3]
+合法性失败触发 rollbackTo 后 = [0, 1, 2, 3] (零拷贝还原!)
 ```
 
-> [!TIP] 从实测数字里读懂工程细节
->
-> 1. **`op1` 的字节偏移精准印证了对齐推导**：`CompactProxyOp` 占 32 字节，`users`（1 个 `uint32_t`，占 4 字节）在 `+32B ~ +36B`，而紧随其后的 `shapes`（`uint64_t` 要求 8 字节对齐）被编译期逻辑自动推到了 **`+40B`**，丝毫不差！
-> 2. **零重复状态 + 自动拦截 7 种成环死锁**：在 4 个节点的 Bell 划分总数 $B_4 = 15$ 种划分中，因为规范化枚举天然避免了等价编号重复（故哈希同构剪枝显示为 0），Kahn 拓扑排序则精准拦截了 7 种因跨边 `0 -> 2` 导致的非法成环融合方案，最终从 8 种合法方案中选出了代价最低的 `[0, 0, 0, 3]`（456 vs 贪心基线的 1344，代价降低了约 **66%**），全程没有调用过一次 IR 节点克隆！
+> [!TIP] 三个独立实验的串接视角
+> 把这三个短小精悍的实验拼在一起，正是工业界高性能编译器引擎的完整切面：用 **实验 2（`TrailingObjects`）** 压实节点内存布局，放在 **实验 3（`BumpPtrAllocator` + `Undo Log`）** 的高速内存池与事务框架里运转，再去跑 **实验 1（`Proxy DAG` + 拓扑判环）** 的全局最优算子融合规划！
 
 ---
 
-## 七、六道核心概念自查思考题（附参考解析）
+## 六、六道核心概念自查思考题（附参考解析）
 
 学完后不妨遮住解析，自己测试一下是否真正掌握了这些关联知识：
 
@@ -1372,7 +1394,7 @@ arena.reset() 后当前占用 = 0 bytes (整池瞬间回收完毕)
 
 ---
 
-## 八、总结：带走这五条第一性原理直觉
+## 七、总结：带走这五条第一性原理直觉
 
 1. **算子融合的本质是与“内存墙”抢带宽**：优化的目标是消除中间张量往返慢速 HBM 的读写，而不是盲目追求融合算子数量（要时刻警惕寄存器溢出与环路死锁）。
 2. **贪心必陷局部最优，全局最优靠“非破坏性”或“先算后改”**：代数化简与局部多路等价选择用 **E-Graph**；大规模张量融合边界用 **分析与改写分离（Proxy DAG + DP/ILP）**；循环级联合调优用 **Transform Dialect + 搜索**。
