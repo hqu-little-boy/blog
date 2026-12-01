@@ -70,7 +70,7 @@ export default {
 
     statsTitle: "Activity & Stats",
     statsDesc:
-      "Daily contribution heatmap, writing streaks, and topic distribution.",
+      "Daily contribution heatmap, cumulative totals, and activity streaks.",
 
     searchTitle: "Search",
     searchDesc: "Search any article ...",

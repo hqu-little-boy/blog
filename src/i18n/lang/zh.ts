@@ -68,7 +68,7 @@ export default {
     compileDesc: "支持 C、C++ 与 Rust 的在线编译运行与汇编查看。",
 
     statsTitle: "创作统计",
-    statsDesc: "记录每日提交、文章产出、连续活跃天数与知识领域分布。",
+    statsDesc: "每日提交与创作记录、累计产出及连续活跃统计。",
 
     searchTitle: "搜索",
     searchDesc: "输入关键词搜索文章...",

@@ -1,12 +1,10 @@
 ---
 import { getCollection } from "astro:content";
-import { getRelativeLocaleUrl } from "astro:i18n";
 import Layout from "@/layouts/Layout.astro";
 import Header from "@/components/Header.astro";
 import Breadcrumb from "@/components/Breadcrumb.astro";
 import Main from "@/components/Main.astro";
 import Footer from "@/components/Footer.astro";
-import IconArrowRight from "@/assets/icons/IconArrowRight.svg";
 import { getBlogStats } from "@/utils/getBlogStats";
 import { useTranslations } from "@/i18n";
 import config from "@/config";
@@ -69,18 +67,6 @@ const monthNames = isZh
       "Dec",
     ];
 
-const weekdayShortLabels = isZh
-  ? ["一", "二", "三", "四", "五", "六", "日"]
-  : ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
-const topSixTags = stats.topTags.slice(0, 6);
-const recentFiveDays = stats.recentActiveDays.slice(0, 5);
-
-const primaryRhythmValues = stats.weekdayStats.map(w =>
-  stats.hasGitHistory ? w.commitCount : w.postCount
-);
-const maxWeekdayVal = Math.max(1, ...primaryRhythmValues);
-
 const initialDayDetail = stats.dayDetails[defaultActiveDate] ?? {
   dateKey: defaultActiveDate,
   posts: [],
@@ -106,7 +92,7 @@ const clientPayload = {
   <Breadcrumb />
 
   <Main pageTitle={t.pages.statsTitle} pageDesc={t.pages.statsDesc}>
-    <div class="mt-2 flex flex-col gap-4 sm:gap-5">
+    <div class="flex flex-col gap-4 sm:gap-5">
       <!-- 1. Unified M3 Tonal Overview Strip -->
       <section
         aria-label={isZh ? "总览统计" : "Overview Metrics"}
@@ -550,206 +536,6 @@ const clientPayload = {
           </div>
         </div>
       </section>
-
-      <!-- 3. Calm Two-Column Insights: Top Topics & Weekly Rhythm -->
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <!-- Left: Top 6 Topics -->
-        <section
-          class="bg-surface-container-low dark:bg-surface-container rounded-[24px] p-5 sm:rounded-[28px] sm:p-6"
-        >
-          <div class="mb-4 flex items-center justify-between gap-2">
-            <h2 class="text-on-surface text-base font-semibold tracking-tight">
-              {isZh ? "常写主题" : "Top Topics"}
-            </h2>
-            <a
-              href={getRelativeLocaleUrl(locale, "tags")}
-              class="text-on-surface-variant hover:text-primary inline-flex items-center gap-1 text-xs font-medium transition-colors"
-            >
-              <span
-                >{
-                  isZh ? `共 ${stats.totalTags} 个` : `${stats.totalTags} all`
-                }</span
-              >
-              <IconArrowRight class="size-3.5 rtl:rotate-180" />
-            </a>
-          </div>
-
-          <ul class="space-y-3">
-            {
-              topSixTags.map(item => (
-                <li>
-                  <a
-                    href={getRelativeLocaleUrl(locale, `tags/${item.tag}/`)}
-                    class="group block"
-                  >
-                    <div class="mb-1 flex items-center justify-between text-xs">
-                      <span class="text-on-surface group-hover:text-primary font-medium transition-colors">
-                        <span class="opacity-50">#</span>
-                        {item.tagName}
-                      </span>
-                      <span class="text-on-surface-variant/80 font-mono text-[11px] tabular-nums">
-                        {item.count} {isZh ? "篇" : "posts"}
-                      </span>
-                    </div>
-                    <div class="bg-surface-container-high dark:bg-surface-container-highest h-1.5 w-full overflow-hidden rounded-full">
-                      <div
-                        class="bg-primary/85 group-hover:bg-primary h-full rounded-full transition-all duration-300"
-                        style={`width: ${Math.max(8, item.percentOfPosts)}%`}
-                      />
-                    </div>
-                  </a>
-                </li>
-              ))
-            }
-          </ul>
-        </section>
-
-        <!-- Right: Weekly Rhythm -->
-        <section
-          class="bg-surface-container-low dark:bg-surface-container flex flex-col justify-between gap-4 rounded-[24px] p-5 sm:rounded-[28px] sm:p-6"
-        >
-          <div>
-            <div class="mb-4 flex items-center justify-between gap-2">
-              <h2
-                class="text-on-surface text-base font-semibold tracking-tight"
-              >
-                {isZh ? "周内节律" : "Weekly Rhythm"}
-              </h2>
-              <span class="text-on-surface-variant text-xs">
-                {
-                  stats.hasGitHistory
-                    ? isZh
-                      ? "按提交分布"
-                      : "By commits"
-                    : isZh
-                      ? "按发布分布"
-                      : "By posts"
-                }
-              </span>
-            </div>
-
-            <div class="grid h-36 grid-cols-7 items-end gap-2 pt-2">
-              {
-                stats.weekdayStats.map((w, idx) => {
-                  const val = stats.hasGitHistory ? w.commitCount : w.postCount;
-                  const heightPct =
-                    val > 0
-                      ? Math.max(14, Math.round((val / maxWeekdayVal) * 100))
-                      : 6;
-                  const isPeak = val === maxWeekdayVal && val > 0;
-                  return (
-                    <div class="flex h-full flex-col items-center justify-end gap-1.5">
-                      <span class="text-on-surface-variant/80 font-mono text-[10px] tabular-nums">
-                        {val}
-                      </span>
-                      <div class="bg-surface-container-high dark:bg-surface-container-highest flex h-24 w-full max-w-6 items-end overflow-hidden rounded-full p-0.5">
-                        <div
-                          class:list={[
-                            "w-full rounded-full transition-all duration-300",
-                            isPeak
-                              ? "bg-primary"
-                              : val > 0
-                                ? "bg-secondary-container dark:bg-primary/40"
-                                : "bg-transparent",
-                          ]}
-                          style={`height: ${heightPct}%`}
-                        />
-                      </div>
-                      <span
-                        class:list={[
-                          "text-[11px]",
-                          isPeak
-                            ? "text-primary font-semibold"
-                            : "text-on-surface-variant font-medium",
-                        ]}
-                      >
-                        {weekdayShortLabels[idx]}
-                      </span>
-                    </div>
-                  );
-                })
-              }
-            </div>
-          </div>
-
-          {
-            stats.longestPost && (
-              <div class="border-outline-variant/25 flex items-center justify-between gap-2 border-t pt-3 text-xs">
-                <span class="text-on-surface-variant shrink-0">
-                  {isZh ? "篇幅之最" : "Longest"}
-                </span>
-                <a
-                  href={stats.longestPost.url}
-                  class="text-on-surface hover:text-primary truncate font-medium transition-colors"
-                  title={stats.longestPost.title}
-                >
-                  {stats.longestPost.title}
-                </a>
-              </div>
-            )
-          }
-        </section>
-      </div>
-
-      <!-- 4. Minimal Recent Activity List -->
-      {
-        recentFiveDays.length > 0 && (
-          <section class="bg-surface-container-low dark:bg-surface-container rounded-[24px] p-5 sm:rounded-[28px] sm:p-6">
-            <div class="mb-3 flex items-center justify-between gap-2">
-              <h2 class="text-on-surface text-base font-semibold tracking-tight">
-                {isZh ? "近期记录" : "Recent Activity"}
-              </h2>
-              <a
-                href={getRelativeLocaleUrl(locale, "archives")}
-                class="text-on-surface-variant hover:text-primary inline-flex items-center gap-1 text-xs font-medium transition-colors"
-              >
-                <span>{isZh ? "查看归档" : "Archives"}</span>
-                <IconArrowRight class="size-3.5 rtl:rotate-180" />
-              </a>
-            </div>
-
-            <ul class="divide-outline-variant/20 divide-y">
-              {recentFiveDays.map(day => (
-                <li class="flex flex-col gap-1.5 py-3 first:pt-1 last:pb-0 sm:flex-row sm:items-baseline sm:gap-5">
-                  <div class="text-on-surface-variant shrink-0 font-mono text-xs sm:w-24">
-                    {day.dateKey}
-                  </div>
-                  <div class="min-w-0 flex-1 space-y-1">
-                    {day.posts.length > 0 ? (
-                      day.posts.map(p => (
-                        <div class="text-xs sm:text-sm">
-                          <a
-                            href={p.url}
-                            class="text-on-surface hover:text-primary line-clamp-1 font-medium transition-colors"
-                          >
-                            {p.title}
-                          </a>
-                        </div>
-                      ))
-                    ) : (
-                      <p class="text-on-surface-variant line-clamp-1 text-xs sm:text-sm">
-                        {day.commits[0]?.subject}
-                      </p>
-                    )}
-                    <p class="text-on-surface-variant/70 text-[11px]">
-                      {[
-                        day.commits.length > 0
-                          ? `${day.commits.length} ${isZh ? "次提交" : "commits"}`
-                          : "",
-                        day.posts.length > 0
-                          ? `${day.posts.length} ${isZh ? "篇文章" : "posts"}`
-                          : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )
-      }
     </div>
 
     <script
