@@ -1,7 +1,7 @@
 ---
 author: hqu-little-boy
 pubDatetime: 2026-12-01T08:20:00Z
-modDatetime: 2026-12-01T08:35:00Z
+modDatetime: 2026-12-01T15:55:00Z
 title: 别名分析（Alias Analysis）与指针分析完全指南：从硬件微架构、数据流/MemorySSA、堆抽象、Steensgaard/Andersen/CFL 到上下文敏感与 LLVM 工程实践
 featured: false
 draft: false
@@ -18,7 +18,7 @@ tags:
   - MLIR
   - C++
   - 教程
-description: 面向初学者与进阶者的编译器别名分析（Alias Analysis）与指针分析（Pointer Analysis）全景深度指南（以 Cornell CS6120 Lecture 13 为主干并全面拓展现代工业架构）。从 CPU 乱序执行存储缓冲区（LSQ/STLF）、AI/NPU 片上内存 DMA 双缓冲等硬件第一性原理出发，讲透指针别名为何阻断 DSE/CSE/LICM/SIMD 向量化；系统拆解必然/必不/可能三类别名判定、安全性不对称法则与停机问题不可判定性、Top-Level vs Address-Taken 变量与 MemorySSA（MemoryDef/MemoryUse/MemoryPhi）、流敏感数据流框架（强更新 vs 弱更新）、堆模型（分配站点抽象、字段/字节偏移/SCEV/TBAA/近因抽象）、指针血统（Pointer Provenance）与严格别名陷阱；深入剖析 Steensgaard 并查集（O(n·α(n))）、完整 Andersen 子集约束图（Base/Copy/Load/Store 动态加边与 Tarjan SCC 环缩点）、CFL-Reachability 按需分析与形状分析；最后详解上下文敏感（k-CFA、k-对象敏感、摘要）、逃逸分析与 SROA、Mod/Ref 副作用、LLVM AAResults 分层流水线、C restrict 与 Rust 借用检查器；对每个首次出现的术语给出零门槛解释，配备 15 张 Graphviz 与 Mermaid 可视化图表，并附带编译实测通过的 6 合 1 完整 C++17 实验源码与 8 道进阶思考题。
+description: 面向初学者与进阶者的编译器别名分析（Alias Analysis）与指针分析（Pointer Analysis）全景深度指南（以 Cornell CS6120 Lecture 13 为主干并全面拓展现代工业架构）。从 CPU 乱序执行存储缓冲区（LSQ/STLF）、AI/NPU 片上内存 DMA 双缓冲等硬件第一性原理出发，讲透指针别名为何阻断 DSE/CSE/LICM/SIMD 向量化；系统拆解必然/必不/可能三类别名判定、安全性不对称法则与停机问题不可判定性、Top-Level vs Address-Taken 变量与 MemorySSA（MemoryDef/MemoryUse/MemoryPhi）、流敏感数据流框架（强更新 vs 弱更新）、堆模型（分配站点抽象、字段/字节偏移/SCEV/TBAA/近因抽象）、指针血统（Pointer Provenance）与严格别名陷阱；深入剖析 Steensgaard 并查集（O(n·α(n))）、完整 Andersen 子集约束图（Base/Copy/Load/Store 动态加边与 Tarjan SCC 环缩点）、CFL-Reachability 按需分析与形状分析；最后详解上下文敏感（k-CFA、k-对象敏感、摘要）、逃逸分析与 SROA、Mod/Ref 副作用、LLVM AAResults 分层流水线、C restrict 与 Rust 借用检查器；对每个首次出现的术语给出零门槛解释，配备 15 张 Graphviz 与 Mermaid 可视化图表，并在各对应章节内置 8 个独立可编译运行的 C++17 实战实验源码及 8 道进阶思考题。
 ---
 
 > **导读**：在前面的编译器优化系列教程中，我们已经系统打通了编译器优化的几大支柱：
@@ -32,7 +32,7 @@ description: 面向初学者与进阶者的编译器别名分析（Alias Analysi
 > **可一旦程序开始读写内存（指针、数组、结构体、堆对象），这个舒适区瞬间崩塌！**
 > 两个名字完全不同的指针 `p` 和 `q`，在运行时完全可能指向**同一块内存地址**——这就是**别名（Alias）**。只要编译器拿不准 `*p` 和 `*q` 是不是同一个地址，它就不敢删死代码、不敢提循环不变量、不敢把循环自动并行化或向量化，甚至在 AI 芯片 NPU 上连 **DMA 搬运与计算双缓冲重叠**都不敢做！
 >
-> 本文将以 **Cornell CS6120: Alias Analysis（P13）** 为起点，并全面拓展到**硬件微架构、MemorySSA、Pointer Provenance（指针血统）、完整 Andersen（含 Load/Store 动态加边与 Tarjan 环消除）、CFL 按需分析、形状分析、逃逸分析与 SROA、LLVM/MLIR 工程实践**。文中对**每一个首次出现的专业术语**均给出零门槛通俗解释，配备 **15 张 Graphviz 与 Mermaid 可视化图表**，并在文末附上**编译实测通过的 6 合 1 完整 C++17 实验源码**与 8 道深度思考题。
+> 本文将以 **Cornell CS6120: Alias Analysis（P13）** 为起点，并全面拓展到**硬件微架构、MemorySSA、Pointer Provenance（指针血统）、完整 Andersen（含 Load/Store 动态加边与 Tarjan 环消除）、CFL 按需分析、形状分析、逃逸分析与 SROA、LLVM/MLIR 工程实践**。文中对**每一个首次出现的专业术语**均给出零门槛通俗解释，配备 **15 张 Graphviz 与 Mermaid 可视化图表**；同时在**每个核心章节就地嵌入独立、简短、可直接编译运行的 C++17 实验源码（共 8 个独立小实验）**，方便边学原理边对照实测，文末还附带 8 道深度思考题。
 
 ---
 
@@ -80,7 +80,7 @@ flowchart TD
     S4 --> S5["五、流不敏感、按需与形状分析<br/>Steensgaard vs 完整 Andersen | Tarjan SCC | CFL-Reachability | Shape"]
     S5 --> S6["六、上下文敏感与下游赋能<br/>k-CFA vs k-obj | 摘要/克隆 | 逃逸分析/SROA | Mod/Ref"]
     S6 --> S7["七、工业界流水线与实战避坑<br/>LLVM AAResults | MLIR MemRef | C restrict & Rust | TBAA 踩坑"]
-    S7 --> S8["八、6 合 1 完整 C++17 实验源码实测 & 8 道思考题"]
+    S7 --> S8["八、8 个独立实验源码总索引 & 关键要点与 8 道思考题"]
 
     style Root fill:#eff6ff,stroke:#2563eb,stroke-width:2px
     style S1 fill:#f8fafc,stroke:#64748b
@@ -203,6 +203,50 @@ flowchart LR
     style Safe fill:#f0fdf4,stroke:#16a34a,stroke-width:2px
     style Risk fill:#fef2f2,stroke:#dc2626,stroke-width:2px
     style Block fill:#fee2e2,stroke:#dc2626
+```
+
+#### 动手实验 1：验证别名覆盖与 `__restrict__` 优化契约
+
+下面这份独立小程序对比了普通指针参数在传入不同地址 vs 相同地址时的结果差异，以及 `__restrict__` 给编译器的承诺（你可以直接点击代码块上的运行 / 汇编按钮观察 `-O2` 下生成的机器指令差异）：
+
+```cpp file="exp1_alias_vs_restrict.cpp"
+#include <iostream>
+
+// 编译器不知道 a 与 b 是否指向同一块内存，必须保守假设“可能别名”
+bool example_without_alias(int* a, int* b) {
+    *a = 42;
+    *b = 100;
+    return (*a == 42);
+}
+
+// __restrict__ 承诺：在函数作用域内，a 与 b 指向的内存绝不重叠
+bool example_with_restrict(int* __restrict__ a, int* __restrict__ b) {
+    *a = 42;
+    *b = 100;
+    return (*a == 42); // -O2 下可安全常量折叠为 return true
+}
+
+int main() {
+    int x = 0, y = 0;
+    std::cout << "传入不同地址 (&x, &y): *a == 42 -> "
+              << (example_without_alias(&x, &y) ? "true" : "false") << "\n";
+    std::cout << "传入相同地址 (&x, &x): *a == 42 -> "
+              << (example_without_alias(&x, &x) ? "true" : "false")
+              << " (发生别名覆盖!)\n";
+
+    int u = 0, v = 0;
+    std::cout << "使用 __restrict__ (&u, &v): *a == 42 -> "
+              << (example_with_restrict(&u, &v) ? "true" : "false") << "\n";
+    return 0;
+}
+```
+
+编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp1_alias_vs_restrict.cpp -o exp1 && ./exp1` 实测输出：
+
+```text
+传入不同地址 (&x, &y): *a == 42 -> true
+传入相同地址 (&x, &x): *a == 42 -> false (发生别名覆盖!)
+使用 __restrict__ (&u, &v): *a == 42 -> true
 ```
 
 ---
@@ -422,6 +466,181 @@ digraph FlowSensitivePointsTo {
   注意最后一个条件！如果 `pts(x) = pts(y) = {L_loop}`，哪怕集合一模一样且大小为 1，因为 `L_loop` 代表多个动态堆对象，绝不能判为 `Must-Alias`，只能判为 `May-Alias`！
 - **May-Alias（可能别名）**：上述两者以外的所有情况。
 
+#### 动手实验 2：流敏感 CFG Worklist 指针分析求解器（含强/弱更新与循环收敛）
+
+下面的独立程序实现了一个支持分支、自环 `alloc`（摘要节点）、`STORE` 强/弱更新及 `Must/May/Must-Not` 三态查询的完整流敏感分析器：
+
+```cpp file="exp2_flow_sensitive_worklist.cpp"
+#include <iostream>
+#include <map>
+#include <queue>
+#include <set>
+#include <string>
+#include <vector>
+
+struct MemLoc {
+    std::string name;
+    bool is_summary; // true 表示分配站点摘要节点（代表多个运行时实例）
+    bool operator<(const MemLoc& o) const { return name < o.name; }
+    bool operator==(const MemLoc& o) const {
+        return name == o.name && is_summary == o.is_summary;
+    }
+};
+
+using PointsToMap = std::map<std::string, std::set<MemLoc>>;
+
+enum class OpKind { CONST_NULL, ADDR_OF, ALLOC, COPY, STORE, LOAD };
+struct Inst { OpKind kind; std::string dest, src; };
+struct BasicBlock {
+    std::string name;
+    std::vector<Inst> insts;
+    std::vector<int> preds, succs;
+};
+
+static std::string format_pts(const std::set<MemLoc>& s) {
+    if (s.empty()) return "{}";
+    std::string res = "{";
+    bool first = true;
+    for (const auto& loc : s) {
+        if (!first) res += ", ";
+        res += loc.name + (loc.is_summary ? "(summary)" : "");
+        first = false;
+    }
+    return res + "}";
+}
+
+class FlowSensitiveAliasSolver {
+public:
+    PointsToMap merge(const PointsToMap& a, const PointsToMap& b) const {
+        PointsToMap res = a;
+        for (const auto& [k, locs] : b) res[k].insert(locs.begin(), locs.end());
+        return res;
+    }
+
+    PointsToMap transfer_inst(const PointsToMap& in, const Inst& inst) const {
+        PointsToMap out = in;
+        switch (inst.kind) {
+            case OpKind::CONST_NULL: out[inst.dest] = {}; break;
+            case OpKind::ADDR_OF:    out[inst.dest] = {MemLoc{inst.src, false}}; break;
+            case OpKind::ALLOC:      out[inst.dest] = {MemLoc{inst.src, true}}; break;
+            case OpKind::COPY: {
+                auto it = in.find(inst.src);
+                out[inst.dest] = (it != in.end()) ? it->second : std::set<MemLoc>{};
+                break;
+            }
+            case OpKind::STORE: {
+                auto it_ptr = in.find(inst.dest);
+                if (it_ptr == in.end() || it_ptr->second.empty()) break;
+                const auto& targets = it_ptr->second;
+                std::set<MemLoc> rhs;
+                if (auto it_src = in.find(inst.src); it_src != in.end()) rhs = it_src->second;
+
+                if (targets.size() == 1 && !targets.begin()->is_summary) {
+                    out[targets.begin()->name] = rhs; // 强更新：直接覆盖
+                } else {
+                    for (const auto& loc : targets) {
+                        out[loc.name].insert(rhs.begin(), rhs.end()); // 弱更新：保守并入
+                    }
+                }
+                break;
+            }
+            case OpKind::LOAD: {
+                std::set<MemLoc> loaded;
+                if (auto it_ptr = in.find(inst.src); it_ptr != in.end()) {
+                    for (const auto& loc : it_ptr->second) {
+                        if (auto it_cell = in.find(loc.name); it_cell != in.end()) {
+                            loaded.insert(it_cell->second.begin(), it_cell->second.end());
+                        }
+                    }
+                }
+                out[inst.dest] = std::move(loaded);
+                break;
+            }
+        }
+        return out;
+    }
+
+    std::vector<PointsToMap> solve(const std::vector<BasicBlock>& cfg) const {
+        int n = static_cast<int>(cfg.size());
+        std::vector<PointsToMap> out_states(n);
+        std::queue<int> wl;
+        std::vector<bool> in_q(n, true);
+        for (int i = 0; i < n; ++i) wl.push(i);
+
+        int iter = 0;
+        while (!wl.empty()) {
+            int b = wl.front(); wl.pop(); in_q[b] = false; ++iter;
+            PointsToMap cur;
+            for (int p : cfg[b].preds) cur = merge(cur, out_states[p]);
+            for (const auto& inst : cfg[b].insts) cur = transfer_inst(cur, inst);
+            if (cur != out_states[b]) {
+                out_states[b] = std::move(cur);
+                for (int s : cfg[b].succs) {
+                    if (!in_q[s]) { wl.push(s); in_q[s] = true; }
+                }
+            }
+        }
+        std::cout << "Worklist 迭代次数: " << iter << " (带循环 CFG 成功收敛!)\n";
+        return out_states;
+    }
+
+    std::string query_alias(const PointsToMap& st, const std::string& x, const std::string& y) const {
+        auto ix = st.find(x), iy = st.find(y);
+        if (ix == st.end() || iy == st.end() || ix->second.empty() || iy->second.empty())
+            return "Must-Not-Alias";
+        bool overlap = false;
+        for (const auto& loc : ix->second) if (iy->second.count(loc)) { overlap = true; break; }
+        if (!overlap) return "Must-Not-Alias";
+        if (ix->second.size() == 1 && ix->second == iy->second && !ix->second.begin()->is_summary)
+            return "Must-Alias";
+        return "May-Alias";
+    }
+};
+
+int main() {
+    std::vector<BasicBlock> cfg(4);
+    cfg[0] = {"B0_Entry", {
+        {OpKind::ADDR_OF, "p", "slot_a"}, {OpKind::COPY, "q", "p"},
+        {OpKind::ADDR_OF, "t1", "val_1"}, {OpKind::STORE, "p", "t1"}, // 强更新 slot_a={val_1}
+        {OpKind::ADDR_OF, "t2", "val_2"}, {OpKind::STORE, "q", "t2"}, // 强更新覆盖为 {val_2}
+    }, {}, {1, 2}};
+    cfg[1] = {"B1_Then", {{OpKind::ADDR_OF, "r", "slot_b"}}, {0}, {3}};
+    cfg[2] = {"B2_Loop", {
+        {OpKind::ALLOC, "h", "L_loop"},
+        {OpKind::ADDR_OF, "t4", "val_4"}, {OpKind::STORE, "h", "t4"}, // 弱更新摘要节点
+    }, {0, 2}, {2, 3}};
+    cfg[3] = {"B3_Exit", {{OpKind::LOAD, "loaded_from_p", "p"}}, {1, 2}, {}};
+
+    FlowSensitiveAliasSolver solver;
+    auto out = solver.solve(cfg);
+    const auto& exit_st = out[3];
+    for (const auto& v : {"p", "q", "r", "h", "slot_a", "L_loop", "loaded_from_p"}) {
+        auto it = exit_st.find(v);
+        std::cout << "pts(" << v << ") = " << (it != exit_st.end() ? format_pts(it->second) : "{}") << "\n";
+    }
+    std::cout << "查询 (p, q): " << solver.query_alias(exit_st, "p", "q") << "\n";
+    std::cout << "查询 (p, r): " << solver.query_alias(exit_st, "p", "r") << "\n";
+    std::cout << "查询 (h, h): " << solver.query_alias(exit_st, "h", "h") << "\n";
+    return 0;
+}
+```
+
+编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp2_flow_sensitive_worklist.cpp -o exp2 && ./exp2` 实测输出：
+
+```text
+Worklist 迭代次数: 5 (带循环 CFG 成功收敛!)
+pts(p) = {slot_a}
+pts(q) = {slot_a}
+pts(r) = {slot_b}
+pts(h) = {L_loop(summary)}
+pts(slot_a) = {val_2}
+pts(L_loop) = {val_4}
+pts(loaded_from_p) = {val_2}
+查询 (p, q): Must-Alias
+查询 (p, r): Must-Not-Alias
+查询 (h, h): May-Alias
+```
+
 ---
 
 ### 3.5 工业界的“内存稀疏革命”：MemorySSA（LLVM / GCC 的核心武器）
@@ -458,6 +677,60 @@ digraph MemorySSAWorkflow {
   M3 -> M2 [label="Clobber Walker 提问: alias(arrA, arrB)?\nBasicAA 回答: NoAlias -> 跳过!", style=dashed, color="#0891b2"];
   M2 -> M1 [label="继续向上回溯提问: alias(arrA, arrA)?\n✅ MustAlias! 转发值 42!", style=dashed, color="#16a34a"];
 }
+```
+
+#### 动手实验 3：模拟 `MemorySSA` Clobber Walker 与 `BasicAA` 协同回溯
+
+```cpp file="exp3_memory_ssa_clobber.cpp"
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct MemOp {
+    int id;
+    std::string ir_text;
+    std::string target_base;
+    int defining_access_id; // MemorySSA 向上依赖的最近写版本
+};
+
+int main() {
+    std::vector<MemOp> ops = {
+        {0, "liveOnEntry", "", -1},
+        {1, "store 42, *%p_arrA", "arrA", 0},
+        {2, "store 99, *%q_arrB", "arrB", 1},
+        {3, "load *%p_arrA", "arrA", 2},
+    };
+
+    auto basic_aa_may_alias = [](const std::string& a, const std::string& b) {
+        return a == b; // 不同局部基址 alloca 直接返回 NoAlias
+    };
+
+    const MemOp& query_load = ops[3];
+    int cur = query_load.defining_access_id;
+    std::cout << "查询 [" << query_load.ir_text << "] 的真正 Clobber 写源:\n";
+    while (cur > 0) {
+        const MemOp& def = ops[cur];
+        bool aliases = basic_aa_may_alias(query_load.target_base, def.target_base);
+        std::cout << "  检查 MemoryDef(" << def.id << ") [" << def.ir_text << "] -> BasicAA: "
+                  << (aliases ? "MustAlias (命中写源，停止回溯!)" : "NoAlias (安全跳过，继续向上)")
+                  << "\n";
+        if (aliases) {
+            std::cout << "=> 结论: load 可安全跳过 store#2，直接由 store#1 转发值 42!\n";
+            break;
+        }
+        cur = def.defining_access_id;
+    }
+    return 0;
+}
+```
+
+编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp3_memory_ssa_clobber.cpp -o exp3 && ./exp3` 实测输出：
+
+```text
+查询 [load *%p_arrA] 的真正 Clobber 写源:
+  检查 MemoryDef(2) [store 99, *%q_arrB] -> BasicAA: NoAlias (安全跳过，继续向上)
+  检查 MemoryDef(1) [store 42, *%p_arrA] -> BasicAA: MustAlias (命中写源，停止回溯!)
+=> 结论: load 可安全跳过 store#2，直接由 store#1 转发值 42!
 ```
 
 ---
@@ -609,6 +882,75 @@ Bjarne Steensgaard（POPL 1996）提出了一个惊人的妥协：**把原本“
   ```
   Steensgaard 直接把 `p` 与 `q` 的等价类合并成 `{x, y}`——导致 **`q` 也被反向污染，被误判为可能指向 `x`！**
 
+#### 动手实验 4：手写 Steensgaard 并查集算法与双向污染复现
+
+```cpp file="exp4_steensgaard_union_find.cpp"
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+
+class SteensgaardSolver {
+    std::map<std::string, std::string> parent;
+    std::map<std::string, std::set<std::string>> pts_rep;
+
+    std::string find(const std::string& x) {
+        if (!parent.count(x)) parent[x] = x;
+        if (parent[x] != x) parent[x] = find(parent[x]);
+        return parent[x];
+    }
+
+    void unite(const std::string& a, const std::string& b) {
+        std::string ra = find(a), rb = find(b);
+        if (ra == rb) return;
+        parent[rb] = ra;
+        pts_rep[ra].insert(pts_rep[rb].begin(), pts_rep[rb].end());
+        pts_rep.erase(rb);
+    }
+
+public:
+    void add_addr_of(const std::string& dest, const std::string& obj) {
+        pts_rep[find(dest)].insert(obj);
+    }
+    void add_copy(const std::string& dest, const std::string& src) {
+        unite(dest, src); // 双向等价合并：pts(dest) = pts(src)
+    }
+    std::set<std::string> get_pts(const std::string& v) {
+        return pts_rep[find(v)];
+    }
+};
+
+static void print_pts(const std::string& name, const std::set<std::string>& s) {
+    std::cout << "pts(" << name << ") = {";
+    bool first = true;
+    for (const auto& x : s) { std::cout << (first ? "" : ", ") << x; first = false; }
+    std::cout << "}\n";
+}
+
+int main() {
+    // 模拟代码: p = &x; q = &y; p = q; s = p;
+    SteensgaardSolver solver;
+    solver.add_addr_of("p", "x");
+    solver.add_addr_of("q", "y");
+    solver.add_copy("p", "q");
+    solver.add_copy("s", "p");
+
+    for (const auto& v : {"p", "q", "s"}) print_pts(v, solver.get_pts(v));
+    std::cout << "q 是否被误报可能指向 x? "
+              << (solver.get_pts("q").count("x") ? "是 (并查集双向污染!)" : "否") << "\n";
+    return 0;
+}
+```
+
+编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp4_steensgaard_union_find.cpp -o exp4 && ./exp4` 实测输出：
+
+```text
+pts(p) = {x, y}
+pts(q) = {x, y}
+pts(s) = {x, y}
+q 是否被误报可能指向 x? 是 (并查集双向污染!)
+```
+
 ---
 
 ### 5.3 Andersen 算法（1994）：完整子集约束图与动态加边求解
@@ -686,9 +1028,155 @@ digraph AndersenDynamicEdges {
 ### 5.4 工程加速绝招：Andersen 如何跑得动百万行代码？
 
 虽然理论最坏复杂度是 $O(n^3)$，但工业级分析框架（如 **SVF**、**WALA**、**Doop**）通过以下三大工程优化把 Andersen 加速了 10～100 倍：
-1. **环消除（Cycle Elimination / Tarjan SCC 缩点）**：如果在 Copy 约束图里出现一个环 $c_1 \to c_2 \to \dots \to c_k \to c_1$，根据集合论的传递包含性，环上所有节点最终的 points-to 集合**必然完全一模一样**！直接用 Tarjan 算法找出强连通分量（SCC）并把它们**缩成一个代表节点**，瞬间削减大量节点和无效冗余传播（参见本文实验 3B 源码实现！）。
+1. **环消除（Cycle Elimination / Tarjan SCC 缩点）**：如果在 Copy 约束图里出现一个环 $c_1 \to c_2 \to \dots \to c_k \to c_1$，根据集合论的传递包含性，环上所有节点最终的 points-to 集合**必然完全一模一样**！直接用 Tarjan 算法找出强连通分量（SCC）并把它们**缩成一个代表节点**，瞬间削减大量节点和无效冗余传播。
 2. **波传播（Wave Propagation）**：先把当前无环 DAG 按拓扑序排好，顺着拓扑序一次性把整个波峰推进到底，大幅减少 Worklist 重复入队。
 3. **稀疏位向量（Sparse BitVector）与 BDD**：把每个抽象位置编码为整数 ID，集合求并集变成极快的 CPU 位运算 `OR`。
+
+#### 动手实验 5：完整 Andersen 求解器（支持 `Base/Copy/Load/Store` 动态加边与 Tarjan SCC 环检测）
+
+```cpp file="exp5_andersen_subset_tarjan.cpp"
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <queue>
+#include <set>
+#include <stack>
+#include <string>
+#include <vector>
+
+class FullAndersenSolver {
+    std::set<std::string> nodes;
+    std::map<std::string, std::set<std::string>> pts;
+    std::map<std::string, std::set<std::string>> copy_edges;        // src -> {dest}
+    std::map<std::string, std::vector<std::string>> load_constraints;  // src -> [dest] (dest = *src)
+    std::map<std::string, std::vector<std::string>> store_constraints; // dest -> [src] (*dest = src)
+
+public:
+    void add_addr_of(const std::string& dest, const std::string& obj) {
+        nodes.insert(dest); nodes.insert(obj);
+        pts[dest].insert(obj);
+    }
+    void add_copy(const std::string& dest, const std::string& src) {
+        nodes.insert(dest); nodes.insert(src);
+        copy_edges[src].insert(dest);
+    }
+    void add_load(const std::string& dest, const std::string& src) {
+        nodes.insert(dest); nodes.insert(src);
+        load_constraints[src].push_back(dest);
+    }
+    void add_store(const std::string& dest, const std::string& src) {
+        nodes.insert(dest); nodes.insert(src);
+        store_constraints[dest].push_back(src);
+    }
+
+    int count_copy_cycles() const {
+        std::map<std::string, int> dfn, low;
+        std::set<std::string> on_stack;
+        std::stack<std::string> st;
+        int timer = 0, cycles = 0;
+
+        auto dfs = [&](auto& self, const std::string& u) -> void {
+            dfn[u] = low[u] = ++timer;
+            st.push(u); on_stack.insert(u);
+            if (auto it = copy_edges.find(u); it != copy_edges.end()) {
+                for (const auto& v : it->second) {
+                    if (!dfn.count(v)) {
+                        self(self, v);
+                        low[u] = std::min(low[u], low[v]);
+                    } else if (on_stack.count(v)) {
+                        low[u] = std::min(low[u], dfn[v]);
+                    }
+                }
+            }
+            if (low[u] == dfn[u]) {
+                int sz = 0;
+                while (true) {
+                    std::string w = st.top(); st.pop(); on_stack.erase(w); ++sz;
+                    if (w == u) break;
+                }
+                if (sz > 1) ++cycles;
+            }
+        };
+        for (const auto& n : nodes) if (!dfn.count(n)) dfs(dfs, n);
+        return cycles;
+    }
+
+    void solve() {
+        std::queue<std::string> wl;
+        std::set<std::string> in_q;
+        auto enqueue = [&](const std::string& v) {
+            if (in_q.insert(v).second) wl.push(v);
+        };
+        for (const auto& n : nodes) if (!pts[n].empty()) enqueue(n);
+
+        while (!wl.empty()) {
+            std::string u = wl.front(); wl.pop(); in_q.erase(u);
+            // 1. Load/Store 动态加边
+            for (const auto& v : pts[u]) {
+                for (const auto& dest : load_constraints[u]) {
+                    if (copy_edges[v].insert(dest).second) enqueue(v);
+                }
+                for (const auto& src : store_constraints[u]) {
+                    if (copy_edges[src].insert(v).second) enqueue(src);
+                }
+            }
+            // 2. 沿有向 Copy 边单向传递子集
+            for (const auto& w : copy_edges[u]) {
+                size_t before = pts[w].size();
+                pts[w].insert(pts[u].begin(), pts[u].end());
+                if (pts[w].size() > before) enqueue(w);
+            }
+        }
+    }
+
+    const std::set<std::string>& get_pts(const std::string& v) { return pts[v]; }
+};
+
+static void print_pts(const std::string& name, const std::set<std::string>& s) {
+    std::cout << "pts(" << name << ") = {";
+    bool first = true;
+    for (const auto& x : s) { std::cout << (first ? "" : ", ") << x; first = false; }
+    std::cout << "}\n";
+}
+
+int main() {
+    FullAndersenSolver solver;
+    // 1) 非对称拷贝: p=&x; q=&y; p=q; (验证 q 不会反向污染)
+    solver.add_addr_of("p", "x");
+    solver.add_addr_of("q", "y");
+    solver.add_copy("p", "q");
+    // 2) 二级指针 Store/Load: a=&x; b=&y; r=&a; *r=b; z=*r;
+    solver.add_addr_of("a", "x");
+    solver.add_addr_of("b", "y");
+    solver.add_addr_of("r", "a");
+    solver.add_store("r", "b");
+    solver.add_load("z", "r");
+    // 3) Copy 环检测: c1 = c2; c2 = c1; c1 = &w;
+    solver.add_copy("c1", "c2");
+    solver.add_copy("c2", "c1");
+    solver.add_addr_of("c1", "w");
+
+    solver.solve();
+    std::cout << "检测到 Copy SCC 环个数 (可 Tarjan 缩点加速): "
+              << solver.count_copy_cycles() << "\n";
+    for (const auto& v : {"p", "q", "a", "z", "c1", "c2"}) print_pts(v, solver.get_pts(v));
+    std::cout << "q 是否可能指向 x? " << (solver.get_pts("q").count("x") ? "是" : "否 (单向约束精确区分!)") << "\n";
+    return 0;
+}
+```
+
+编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp5_andersen_subset_tarjan.cpp -o exp5 && ./exp5` 实测输出：
+
+```text
+检测到 Copy SCC 环个数 (可 Tarjan 缩点加速): 1
+pts(p) = {x, y}
+pts(q) = {y}
+pts(a) = {x, y}
+pts(z) = {x, y}
+pts(c1) = {w}
+pts(c2) = {w}
+q 是否可能指向 x? 否 (单向约束精确区分!)
+```
 
 ---
 
@@ -711,6 +1199,70 @@ flowchart LR
     style A fill:#f0fdf4,stroke:#16a34a
     style Note fill:#fefce8,stroke:#ca8a04
 ```
+
+   #### 动手实验 6：按需局部逆向追踪（CFL-Reachability 简化实现）
+
+   ```cpp file="exp6_cfl_demand_driven.cpp"
+   #include <iostream>
+   #include <map>
+   #include <queue>
+   #include <set>
+   #include <string>
+   #include <vector>
+
+   // 按需查询：只沿反向 copy 边追踪 p 与 q 的来源对象，避免计算全程序无关节点 u1..u3
+   class DemandDrivenCFLAlias {
+       std::map<std::string, std::vector<std::string>> rev_copy;
+       std::map<std::string, std::set<std::string>> addr_of;
+
+       std::set<std::string> trace_origin_objects(const std::string& start) const {
+           std::set<std::string> origins, visited;
+           std::queue<std::string> q;
+           q.push(start);
+           visited.insert(start);
+
+           while (!q.empty()) {
+               std::string cur = q.front(); q.pop();
+               if (auto it = addr_of.find(cur); it != addr_of.end())
+                   origins.insert(it->second.begin(), it->second.end());
+               if (auto it = rev_copy.find(cur); it != rev_copy.end()) {
+                   for (const auto& src : it->second)
+                       if (visited.insert(src).second) q.push(src);
+               }
+           }
+           return origins;
+       }
+
+   public:
+       void add_addr_of(const std::string& v, const std::string& obj) { addr_of[v].insert(obj); }
+       void add_copy(const std::string& dest, const std::string& src) { rev_copy[dest].push_back(src); }
+
+       bool query_may_alias(const std::string& p, const std::string& q) const {
+           auto orig_p = trace_origin_objects(p);
+           auto orig_q = trace_origin_objects(q);
+           for (const auto& obj : orig_p) if (orig_q.count(obj)) return true;
+           return false;
+       }
+   };
+
+   int main() {
+       DemandDrivenCFLAlias cfl;
+       cfl.add_addr_of("a", "obj_A"); cfl.add_copy("p", "a"); cfl.add_copy("q", "p");
+       cfl.add_addr_of("b", "obj_B"); cfl.add_copy("r", "b");
+       cfl.add_addr_of("u1", "obj_U"); cfl.add_copy("u2", "u1"); cfl.add_copy("u3", "u2");
+
+       std::cout << "按需查询 may_alias(p, q): " << (cfl.query_may_alias("p", "q") ? "true" : "false") << "\n";
+       std::cout << "按需查询 may_alias(p, r): " << (cfl.query_may_alias("p", "r") ? "true" : "false") << "\n";
+       return 0;
+   }
+   ```
+
+   编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp6_cfl_demand_driven.cpp -o exp6 && ./exp6` 实测输出：
+
+   ```text
+   按需查询 may_alias(p, q): true
+   按需查询 may_alias(p, r): false
+   ```
 
 2. **形状分析（Shape Analysis）—— 打破链表/树结构的摘要瓶颈**
    - **痛点**：链表 `Node* head = ...` 全部来自同一个 `malloc()` 分配站点，在分配站点抽象下，整个链表缩成一个摘要节点 `L_node`：分析器分不清 `head` 和 `head->next` 是不是同一个节点，也分不清这是一个**无环单链表**还是**带环链表**！
@@ -796,6 +1348,59 @@ digraph ContextSensitivityAlias {
 }
 ```
 
+#### 动手实验 7：上下文不敏感（0-CFA）污染 vs 调用点敏感（1-CFA）隔离实测
+
+```cpp file="exp7_context_sensitivity.cpp"
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+
+static std::string fmt(const std::set<std::string>& s) {
+    std::string res = "{";
+    bool first = true;
+    for (const auto& x : s) { res += (first ? "" : ", ") + x; first = false; }
+    return res + "}";
+}
+
+static bool has_overlap(const std::set<std::string>& a, const std::set<std::string>& b) {
+    for (const auto& x : a) if (b.count(x)) return true;
+    return false;
+}
+
+int main() {
+    // 代码模式: int* id(int* param) { return param; }
+    // L1: r1 = id(&a);   L2: r2 = id(&b);
+
+    // 0-CFA：不区分调用上下文，param 合并了两次调用的入参
+    std::set<std::string> zero_cfa_param = {"&a", "&b"};
+    auto zero_r1 = zero_cfa_param, zero_r2 = zero_cfa_param;
+
+    // 1-CFA：用 (变量名, 调用点) 切分上下文
+    std::map<std::pair<std::string, std::string>, std::set<std::string>> one_cfa;
+    one_cfa[{"param", "L1"}].insert("&a");
+    one_cfa[{"param", "L2"}].insert("&b");
+    auto one_r1 = one_cfa[{"param", "L1"}];
+    auto one_r2 = one_cfa[{"param", "L2"}];
+
+    std::cout << "0-CFA: pts(r1)=" << fmt(zero_r1) << ", pts(r2)=" << fmt(zero_r2)
+              << " -> may_alias(r1, r2) = "
+              << (has_overlap(zero_r1, zero_r2) ? "true (虚假路径污染!)" : "false") << "\n";
+    std::cout << "1-CFA: pts(r1)=" << fmt(one_r1) << ", pts(r2)=" << fmt(one_r2)
+              << " -> may_alias(r1, r2) = "
+              << (has_overlap(one_r1, one_r2) ? "true" : "false (精确证明互不别名!)") << "\n";
+    return 0;
+}
+```
+
+编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp7_context_sensitivity.cpp -o exp7 && ./exp7` 实测输出：
+
+```text
+0-CFA: pts(r1)={&a, &b}, pts(r2)={&a, &b} -> may_alias(r1, r2) = true (虚假路径污染!)
+1-CFA: pts(r1)={&a}, pts(r2)={&b} -> may_alias(r1, r2) = false (精确证明互不别名!)
+```
+
 ---
 
 ### 6.2 四种上下文敏感机制与 $O(n^k)$ 复杂度权衡
@@ -844,6 +1449,51 @@ flowchart LR
    - **`NoModRef`**：`bar` 既不读也不写 `Loc`（完全无关，放行外提与删除！）；
    - **`Ref`**：`bar` 只读 `Loc` 不写（允许两个读操作共存重排，但不能把前面的写入当死代码删掉！）；
    - **`Mod` / `ModRef`**：`bar` 会修改 `Loc`（必须终止之前的寄存器缓存，重新加载）。
+
+#### 动手实验 8：基于指向状态的逃逸分析与 SROA 标量替换决策
+
+```cpp file="exp8_escape_sroa.cpp"
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct HeapObject {
+    std::string site_name;
+    bool returned_from_func = false;
+    bool stored_in_global = false;
+    bool passed_to_unknown_call = false;
+
+    bool escapes() const {
+        return returned_from_func || stored_in_global || passed_to_unknown_call;
+    }
+};
+
+int main() {
+    std::vector<HeapObject> objects = {
+        {"alloc_Point_local", false, false, false},
+        {"alloc_Node_returned", true, false, false},
+        {"alloc_Buf_global", false, true, false},
+    };
+
+    for (const auto& obj : objects) {
+        std::cout << "对象 " << obj.site_name << ": 是否逃逸=" << (obj.escapes() ? "是" : "否")
+                  << " -> 决策: "
+                  << (obj.escapes()
+                          ? "必须保留堆分配，外部指针可能与其别名"
+                          : "可栈上化 (alloca) + SROA 拆成纯 SSA 寄存器，彻底消灭别名!")
+                  << "\n";
+    }
+    return 0;
+}
+```
+
+编译命令 `g++ -std=c++17 -O2 -Wall -Wextra exp8_escape_sroa.cpp -o exp8 && ./exp8` 实测输出：
+
+```text
+对象 alloc_Point_local: 是否逃逸=否 -> 决策: 可栈上化 (alloca) + SROA 拆成纯 SSA 寄存器，彻底消灭别名!
+对象 alloc_Node_returned: 是否逃逸=是 -> 决策: 必须保留堆分配，外部指针可能与其别名
+对象 alloc_Buf_global: 是否逃逸=是 -> 决策: 必须保留堆分配，外部指针可能与其别名
+```
 
 ---
 
@@ -907,672 +1557,20 @@ flowchart TD
 
 ---
 
-## 八、完整 C++17 实验源码实测：6 合 1 核心引擎手写落地
-
-下面这份零外部依赖的 **C++17** 单文件实验程序（`alias_analysis_lab.cpp`），涵盖了本文全部 6 大核心模块：
-1. **实验 1**：别名阻断优化 vs `__restrict__` 解锁优化；
-2. **实验 2**：**流敏感 CFG 数据流指针分析求解器**（Worklist 不动点 + 循环分配站点摘要收敛 + 强/弱更新 + 三态查询）；
-3. **实验 3**：**Steensgaard 并查集** vs **完整 Andersen 求解器（支持 Base + Copy + Load `*r` + Store `*r=` 动态加边 + Tarjan SCC 环检测）**；
-4. **实验 4**：**0-CFA 上下文不敏感污染** vs **1-CFA 调用点敏感消除虚假别名**；
-5. **实验 5**：**逃逸分析（Escape Analysis）与 SROA 标量替换决策**；
-6. **实验 6**：**LLVM `MemorySSA` Clobber Walker 与 `BasicAA` 协同回溯转发**。
-
-```cpp
-#include <algorithm>
-#include <iostream>
-#include <map>
-#include <queue>
-#include <set>
-#include <stack>
-#include <string>
-#include <utility>
-#include <vector>
-
-// ============================================================================
-// 实验 1：别名如何阻断编译器优化（No-Alias vs May-Alias vs __restrict__）
-// ============================================================================
-bool example_without_alias(int* a, int* b) {
-    *a = 42;
-    *b = 100;
-    return (*a == 42);
-}
-
-// 使用 __restrict__ 向编译器承诺：在当前作用域内，a 与 b 指向的内存绝不重叠
-bool example_with_restrict(int* __restrict__ a, int* __restrict__ b) {
-    *a = 42;
-    *b = 100;
-    // 编译器可安全推理出 *a 必然仍为 42，直接常量折叠为 return true
-    return (*a == 42);
-}
-
-void demo_alias_blocks_optimization() {
-    std::cout << "[实验 1 - 别名如何影响编译器优化假设]\n";
-    int x = 0, y = 0;
-    std::cout << "  传入不同地址 (&x, &y): *a == 42 -> "
-              << (example_without_alias(&x, &y) ? "true" : "false") << "\n";
-    std::cout << "  传入相同地址 (&x, &x): *a == 42 -> "
-              << (example_without_alias(&x, &x) ? "true" : "false")
-              << "  (发生了别名覆盖!)\n";
-    int u = 0, v = 0;
-    std::cout << "  使用 __restrict__ 承诺不别名 (&u, &v): *a == 42 -> "
-              << (example_with_restrict(&u, &v) ? "true" : "false") << "\n";
-}
-
-// ============================================================================
-// 实验 2：流敏感数据流指针分析（Worklist + 分配站点抽象 + 强/弱更新）
-// ============================================================================
-struct MemLoc {
-    std::string name;
-    bool is_summary; // true 表示循环/堆分配站点抽象（代表多个运行时实例）
-
-    bool operator<(const MemLoc& other) const {
-        return name < other.name;
-    }
-    bool operator==(const MemLoc& other) const {
-        return name == other.name && is_summary == other.is_summary;
-    }
-};
-
-using PointsToMap = std::map<std::string, std::set<MemLoc>>;
-
-enum class OpKind {
-    CONST_NULL, // dest = null
-    ADDR_OF,    // dest = &sym (concrete stack/global)
-    ALLOC,      // dest = alloc(site) (summary heap location)
-    COPY,       // dest = src
-    STORE,      // *dest = src
-    LOAD        // dest = *src
-};
-
-struct Inst {
-    OpKind kind;
-    std::string dest;
-    std::string src;
-};
-
-struct BasicBlock {
-    std::string name;
-    std::vector<Inst> insts;
-    std::vector<int> preds;
-    std::vector<int> succs;
-};
-
-static std::string format_pts(const std::set<MemLoc>& s) {
-    if (s.empty()) return "{}";
-    std::string res = "{";
-    bool first = true;
-    for (const auto& loc : s) {
-        if (!first) res += ", ";
-        res += loc.name + (loc.is_summary ? "(summary)" : "");
-        first = false;
-    }
-    return res + "}";
-}
-
-class FlowSensitiveAliasSolver {
-public:
-    PointsToMap merge(const PointsToMap& a, const PointsToMap& b) const {
-        PointsToMap res = a;
-        for (const auto& [k, locs] : b) {
-            res[k].insert(locs.begin(), locs.end());
-        }
-        return res;
-    }
-
-    PointsToMap transfer_inst(const PointsToMap& in, const Inst& inst) const {
-        PointsToMap out = in;
-        switch (inst.kind) {
-            case OpKind::CONST_NULL:
-                out[inst.dest] = {};
-                break;
-            case OpKind::ADDR_OF:
-                out[inst.dest] = {MemLoc{inst.src, false}};
-                break;
-            case OpKind::ALLOC:
-                // 分配站点抽象：同一静态 alloc 指令映射为唯一摘要节点，保证循环必收敛
-                out[inst.dest] = {MemLoc{inst.src, true}};
-                break;
-            case OpKind::COPY: {
-                auto it = in.find(inst.src);
-                out[inst.dest] = (it != in.end()) ? it->second : std::set<MemLoc>{};
-                break;
-            }
-            case OpKind::STORE: {
-                auto it_ptr = in.find(inst.dest);
-                if (it_ptr == in.end() || it_ptr->second.empty()) break;
-                const auto& targets = it_ptr->second;
-                std::set<MemLoc> rhs;
-                auto it_src = in.find(inst.src);
-                if (it_src != in.end()) rhs = it_src->second;
-
-                if (targets.size() == 1 && !targets.begin()->is_summary) {
-                    // 强更新 (Strong Update)：确定只指向唯一的非摘要具体位置
-                    out[targets.begin()->name] = rhs;
-                } else {
-                    // 弱更新 (Weak Update)：目标不唯一或是摘要节点，必须保守并入
-                    for (const auto& loc : targets) {
-                        out[loc.name].insert(rhs.begin(), rhs.end());
-                    }
-                }
-                break;
-            }
-            case OpKind::LOAD: {
-                std::set<MemLoc> loaded;
-                auto it_ptr = in.find(inst.src);
-                if (it_ptr != in.end()) {
-                    for (const auto& loc : it_ptr->second) {
-                        auto it_cell = in.find(loc.name);
-                        if (it_cell != in.end()) {
-                            loaded.insert(it_cell->second.begin(), it_cell->second.end());
-                        }
-                    }
-                }
-                out[inst.dest] = std::move(loaded);
-                break;
-            }
-        }
-        return out;
-    }
-
-    PointsToMap transfer_block(const PointsToMap& in, const BasicBlock& bb) const {
-        PointsToMap cur = in;
-        for (const auto& inst : bb.insts) {
-            cur = transfer_inst(cur, inst);
-        }
-        return cur;
-    }
-
-    std::vector<PointsToMap> solve(const std::vector<BasicBlock>& cfg) const {
-        int n = static_cast<int>(cfg.size());
-        std::vector<PointsToMap> in_states(n), out_states(n);
-        std::queue<int> worklist;
-        std::vector<bool> in_queue(n, false);
-
-        for (int i = 0; i < n; ++i) {
-            worklist.push(i);
-            in_queue[i] = true;
-        }
-
-        int iter = 0;
-        while (!worklist.empty()) {
-            int b = worklist.front();
-            worklist.pop();
-            in_queue[b] = false;
-            ++iter;
-
-            PointsToMap merged;
-            for (int p : cfg[b].preds) {
-                merged = merge(merged, out_states[p]);
-            }
-            in_states[b] = merged;
-
-            PointsToMap new_out = transfer_block(in_states[b], cfg[b]);
-            if (new_out != out_states[b]) {
-                out_states[b] = std::move(new_out);
-                for (int s : cfg[b].succs) {
-                    if (!in_queue[s]) {
-                        worklist.push(s);
-                        in_queue[s] = true;
-                    }
-                }
-            }
-        }
-        std::cout << "  Worklist 迭代次数: " << iter << " (带循环 CFG 成功收敛!)\n";
-        return out_states;
-    }
-
-    std::string query_alias(const PointsToMap& state,
-                            const std::string& x,
-                            const std::string& y) const {
-        auto ix = state.find(x);
-        auto iy = state.find(y);
-        if (ix == state.end() || iy == state.end()) return "Must-Not-Alias";
-        const auto& sx = ix->second;
-        const auto& sy = iy->second;
-        if (sx.empty() || sy.empty()) return "Must-Not-Alias";
-
-        bool has_overlap = false;
-        for (const auto& loc : sx) {
-            if (sy.count(loc)) {
-                has_overlap = true;
-                break;
-            }
-        }
-        if (!has_overlap) return "Must-Not-Alias";
-        if (sx.size() == 1 && sx == sy && !sx.begin()->is_summary) {
-            return "Must-Alias";
-        }
-        return "May-Alias";
-    }
-};
-
-void demo_flow_sensitive_dataflow() {
-    std::cout << "\n[实验 2 - 流敏感数据流指针分析 (含分支、循环分配与强/弱更新)]\n";
-    std::vector<BasicBlock> cfg(4);
-    cfg[0] = {"B0_Entry",
-              {
-                  {OpKind::ADDR_OF, "p", "slot_a"},
-                  {OpKind::COPY, "q", "p"},
-                  {OpKind::ADDR_OF, "t1", "val_1"},
-                  {OpKind::STORE, "p", "t1"}, // 强更新 slot_a = {val_1}
-                  {OpKind::ADDR_OF, "t2", "val_2"},
-                  {OpKind::STORE, "q", "t2"}, // q 唯一指向 slot_a，再次强更新覆盖为 {val_2}!
-              },
-              {},
-              {1, 2}};
-    cfg[1] = {"B1_Then",
-              {
-                  {OpKind::ADDR_OF, "r", "slot_b"},
-                  {OpKind::ADDR_OF, "t3", "val_3"},
-                  {OpKind::STORE, "r", "t3"},
-              },
-              {0},
-              {3}};
-    cfg[2] = {"B2_Loop",
-              {
-                  {OpKind::ALLOC, "h", "L_loop"},
-                  {OpKind::ADDR_OF, "t4", "val_4"},
-                  {OpKind::STORE, "h", "t4"}, // 弱更新 L_loop(summary) |= {val_4}
-              },
-              {0, 2},
-              {2, 3}};
-    cfg[3] = {"B3_Exit",
-              {
-                  {OpKind::LOAD, "loaded_from_p", "p"},
-              },
-              {1, 2},
-              {}};
-
-    FlowSensitiveAliasSolver solver;
-    auto out = solver.solve(cfg);
-    const auto& exit_state = out[3];
-
-    for (const auto& var : {"p", "q", "r", "h", "slot_a", "L_loop", "loaded_from_p"}) {
-        auto it = exit_state.find(var);
-        std::cout << "  pts(" << var << ") = "
-                  << (it != exit_state.end() ? format_pts(it->second) : "{}") << "\n";
-    }
-    std::cout << "  查询 (p, q): " << solver.query_alias(exit_state, "p", "q") << "\n";
-    std::cout << "  查询 (p, r): " << solver.query_alias(exit_state, "p", "r") << "\n";
-    std::cout << "  查询 (h, h): " << solver.query_alias(exit_state, "h", "h")
-              << "  (同一摘要节点的不同运行时实例未必同一地址!)\n";
-}
-
-// ============================================================================
-// 实验 3：Steensgaard (并查集等价类) vs 完整 Andersen (含 Base/Copy/Load/Store + SCC 环缩点)
-// ============================================================================
-static std::string format_str_set(const std::set<std::string>& s) {
-    std::string res = "{";
-    bool first = true;
-    for (const auto& item : s) {
-        if (!first) res += ", ";
-        res += item;
-        first = false;
-    }
-    return res + "}";
-}
-
-class SteensgaardSolver {
-    std::map<std::string, std::string> parent;
-    std::map<std::string, std::set<std::string>> pts_rep;
-
-    std::string find(const std::string& x) {
-        if (!parent.count(x)) parent[x] = x;
-        if (parent[x] != x) parent[x] = find(parent[x]);
-        return parent[x];
-    }
-
-    void unite(const std::string& a, const std::string& b) {
-        std::string ra = find(a);
-        std::string rb = find(b);
-        if (ra == rb) return;
-        parent[rb] = ra;
-        pts_rep[ra].insert(pts_rep[rb].begin(), pts_rep[rb].end());
-        pts_rep.erase(rb);
-    }
-
-public:
-    void add_addr_of(const std::string& dest, const std::string& obj) {
-        pts_rep[find(dest)].insert(obj);
-    }
-    void add_copy(const std::string& dest, const std::string& src) {
-        unite(dest, src);
-    }
-    std::set<std::string> get_pts(const std::string& v) {
-        return pts_rep[find(v)];
-    }
-};
-
-class FullAndersenSolver {
-    std::set<std::string> nodes;
-    std::map<std::string, std::set<std::string>> pts;
-    std::map<std::string, std::set<std::string>> copy_edges; // src -> {dest}
-    // Load 约束: dest = *src (当 v ∈ pts(src) 时动态加边 v -> dest)
-    std::map<std::string, std::vector<std::string>> load_constraints;
-    // Store 约束: *dest = src (当 v ∈ pts(dest) 时动态加边 src -> v)
-    std::map<std::string, std::vector<std::string>> store_constraints;
-
-public:
-    void add_addr_of(const std::string& dest, const std::string& obj) {
-        nodes.insert(dest);
-        nodes.insert(obj);
-        pts[dest].insert(obj);
-    }
-
-    void add_copy(const std::string& dest, const std::string& src) {
-        nodes.insert(dest);
-        nodes.insert(src);
-        copy_edges[src].insert(dest);
-    }
-
-    // dest = *src
-    void add_load(const std::string& dest, const std::string& src) {
-        nodes.insert(dest);
-        nodes.insert(src);
-        load_constraints[src].push_back(dest);
-    }
-
-    // *dest = src
-    void add_store(const std::string& dest, const std::string& src) {
-        nodes.insert(dest);
-        nodes.insert(src);
-        store_constraints[dest].push_back(src);
-    }
-
-    // Tarjan SCC 检测 Copy 环并统计可缩并环数
-    int count_copy_cycles() const {
-        std::map<std::string, int> dfn, low;
-        std::set<std::string> on_stack;
-        std::stack<std::string> st;
-        int timer = 0, scc_gt1 = 0;
-
-        auto dfs = [&](auto& self, const std::string& u) -> void {
-            dfn[u] = low[u] = ++timer;
-            st.push(u);
-            on_stack.insert(u);
-            auto it = copy_edges.find(u);
-            if (it != copy_edges.end()) {
-                for (const auto& v : it->second) {
-                    if (!dfn.count(v)) {
-                        self(self, v);
-                        low[u] = std::min(low[u], low[v]);
-                    } else if (on_stack.count(v)) {
-                        low[u] = std::min(low[u], dfn[v]);
-                    }
-                }
-            }
-            if (low[u] == dfn[u]) {
-                int sz = 0;
-                while (true) {
-                    std::string w = st.top();
-                    st.pop();
-                    on_stack.erase(w);
-                    ++sz;
-                    if (w == u) break;
-                }
-                if (sz > 1) ++scc_gt1;
-            }
-        };
-
-        for (const auto& n : nodes) {
-            if (!dfn.count(n)) dfs(dfs, n);
-        }
-        return scc_gt1;
-    }
-
-    void solve() {
-        std::queue<std::string> worklist;
-        std::set<std::string> in_q;
-        auto enqueue = [&](const std::string& v) {
-            if (!in_q.count(v)) {
-                worklist.push(v);
-                in_q.insert(v);
-            }
-        };
-
-        for (const auto& n : nodes) {
-            if (!pts[n].empty()) enqueue(n);
-        }
-
-        while (!worklist.empty()) {
-            std::string u = worklist.front();
-            worklist.pop();
-            in_q.erase(u);
-
-            // 1. 根据当前 pts(u) 动态补全 Load/Store 衍生的新 Copy 边
-            for (const auto& v : pts[u]) {
-                for (const auto& dest : load_constraints[u]) {
-                    if (copy_edges[v].insert(dest).second) {
-                        enqueue(v);
-                    }
-                }
-                for (const auto& src : store_constraints[u]) {
-                    if (copy_edges[src].insert(v).second) {
-                        enqueue(src);
-                    }
-                }
-            }
-
-            // 2. 沿所有 Copy 边 u -> w 传播 pts(u) ⊆ pts(w)
-            for (const auto& w : copy_edges[u]) {
-                size_t before = pts[w].size();
-                pts[w].insert(pts[u].begin(), pts[u].end());
-                if (pts[w].size() > before) {
-                    enqueue(w);
-                }
-            }
-        }
-    }
-
-    const std::set<std::string>& get_pts(const std::string& v) {
-        return pts[v];
-    }
-};
-
-void demo_steensgaard_vs_andersen() {
-    std::cout << "\n[实验 3 - Steensgaard vs 完整 Andersen (含 Load/Store 动态加边与环检测)]\n";
-    SteensgaardSolver steen;
-    steen.add_addr_of("p", "x");
-    steen.add_addr_of("q", "y");
-    steen.add_copy("p", "q");
-    steen.add_copy("s", "p");
-
-    FullAndersenSolver ander_asym;
-    ander_asym.add_addr_of("p", "x");
-    ander_asym.add_addr_of("q", "y");
-    ander_asym.add_copy("p", "q");
-    ander_asym.add_copy("s", "p");
-    ander_asym.solve();
-
-    std::cout << "  [3A 非对称赋值 p=&x; q=&y; p=q; s=p;]\n";
-    std::cout << "    Steensgaard: pts(p)=" << format_str_set(steen.get_pts("p"))
-              << ", pts(q)=" << format_str_set(steen.get_pts("q"))
-              << " -> q 误报含 x? " << (steen.get_pts("q").count("x") ? "是" : "否") << "\n";
-    std::cout << "    Andersen:    pts(p)=" << format_str_set(ander_asym.get_pts("p"))
-              << ", pts(q)=" << format_str_set(ander_asym.get_pts("q"))
-              << " -> q 误报含 x? " << (ander_asym.get_pts("q").count("x") ? "是" : "否 (精确区分!)") << "\n";
-
-    FullAndersenSolver ander_full;
-    ander_full.add_addr_of("a", "x");
-    ander_full.add_addr_of("b", "y");
-    ander_full.add_addr_of("r", "a");
-    ander_full.add_store("r", "b"); // *r = b
-    ander_full.add_load("z", "r");  // z = *r
-    ander_full.add_copy("c1", "c2");
-    ander_full.add_copy("c2", "c1");
-    ander_full.add_addr_of("c1", "w");
-    ander_full.solve();
-
-    std::cout << "  [3B 二级指针 Store/Load (*r=b; z=*r;) 与 Copy 环求解]\n";
-    std::cout << "    检测到 Copy SCC 环个数 (可 Tarjan 缩点加速): " << ander_full.count_copy_cycles() << "\n";
-    std::cout << "    pts(a) = " << format_str_set(ander_full.get_pts("a")) << " (经由 *r=b 动态注入 y)\n";
-    std::cout << "    pts(z) = " << format_str_set(ander_full.get_pts("z")) << " (经由 z=*r 动态读出 {x, y})\n";
-    std::cout << "    pts(c1) = " << format_str_set(ander_full.get_pts("c1"))
-              << ", pts(c2) = " << format_str_set(ander_full.get_pts("c2")) << "\n";
-}
-
-// ============================================================================
-// 实验 4：上下文不敏感 (0-CFA) vs 调用点上下文敏感 (1-CFA)
-// ============================================================================
-void demo_context_sensitivity() {
-    std::cout << "\n[实验 4 - 上下文不敏感 (0-CFA) vs 1-CFA 消除虚假别名]\n";
-    std::set<std::string> zero_cfa_param = {"&a", "&b"};
-    auto zero_cfa_r1 = zero_cfa_param;
-    auto zero_cfa_r2 = zero_cfa_param;
-
-    std::map<std::pair<std::string, std::string>, std::set<std::string>> one_cfa_pts;
-    one_cfa_pts[{"param", "L1"}].insert("&a");
-    one_cfa_pts[{"param", "L2"}].insert("&b");
-    auto one_cfa_r1 = one_cfa_pts[{"param", "L1"}];
-    auto one_cfa_r2 = one_cfa_pts[{"param", "L2"}];
-
-    auto has_intersection = [](const std::set<std::string>& s1, const std::set<std::string>& s2) {
-        for (const auto& e : s1) {
-            if (s2.count(e)) return true;
-        }
-        return false;
-    };
-
-    std::cout << "  0-CFA: pts(r1)=" << format_str_set(zero_cfa_r1)
-              << ", pts(r2)=" << format_str_set(zero_cfa_r2)
-              << " -> may_alias(r1, r2) = "
-              << (has_intersection(zero_cfa_r1, zero_cfa_r2) ? "true (上下文污染误报!)" : "false") << "\n";
-    std::cout << "  1-CFA: pts(r1)=" << format_str_set(one_cfa_r1)
-              << ", pts(r2)=" << format_str_set(one_cfa_r2)
-              << " -> may_alias(r1, r2) = "
-              << (has_intersection(one_cfa_r1, one_cfa_r2) ? "true" : "false (精确证明互不别名!)") << "\n";
-}
-
-// ============================================================================
-// 实验 5：逃逸分析 (Escape Analysis) 与 SROA 标量替换判定
-// ============================================================================
-struct HeapObject {
-    std::string site_name;
-    bool returned_from_func = false;
-    bool stored_in_global = false;
-    bool passed_to_unknown_call = false;
-
-    bool escapes() const {
-        return returned_from_func || stored_in_global || passed_to_unknown_call;
-    }
-};
-
-void demo_escape_analysis() {
-    std::cout << "\n[实验 5 - 基于指向分析的逃逸分析与 SROA 优化决策]\n";
-    HeapObject obj_local{"alloc_Point_local", false, false, false};
-    HeapObject obj_ret{"alloc_Node_returned", true, false, false};
-    HeapObject obj_global{"alloc_Buf_global", false, true, false};
-
-    for (const auto& obj : {obj_local, obj_ret, obj_global}) {
-        std::cout << "  对象 " << obj.site_name << ": 是否逃逸=" << (obj.escapes() ? "是" : "否")
-                  << " -> 优化决策: "
-                  << (obj.escapes()
-                          ? "必须保留堆分配，且外部指针可能与其别名"
-                          : "可栈上化 (alloca) + SROA 拆成纯 SSA 寄存器，彻底消灭堆与别名!")
-                  << "\n";
-    }
-}
-
-// ============================================================================
-// 实验 6：LLVM MemorySSA Clobber Walker 模拟（快速定位最近干扰写指令）
-// ============================================================================
-struct MemOp {
-    int id;
-    std::string ir_text;
-    std::string target_base;
-    bool is_store;
-    int defining_access_id;
-};
-
-void demo_memory_ssa_clobber() {
-    std::cout << "\n[实验 6 - MemorySSA Clobber 链与别名查询协同]\n";
-    std::vector<MemOp> ops = {
-        {0, "LiveOnEntry", "", true, -1},
-        {1, "store 42, *%p_arrA", "arrA", true, 0},
-        {2, "store 99, *%q_arrB", "arrB", true, 1},
-        {3, "load *%p_arrA", "arrA", false, 2},
-    };
-
-    auto basic_aa_may_alias = [](const std::string& a, const std::string& b) {
-        return a == b;
-    };
-
-    const MemOp& query_load = ops[3];
-    int cur = query_load.defining_access_id;
-    std::cout << "  查询指令 [" << query_load.ir_text << "] 的真正 Clobber 写源:\n";
-    while (cur > 0) {
-        const MemOp& def = ops[cur];
-        bool aliases = basic_aa_may_alias(query_load.target_base, def.target_base);
-        std::cout << "    检查 MemoryDef(" << def.id << ") [" << def.ir_text << "] -> BasicAA 判定: "
-                  << (aliases ? "Must/May-Alias (命中写源，停止回溯!)" : "NoAlias (安全跳过，继续向上)")
-                  << "\n";
-        if (aliases) {
-            std::cout << "  => MemorySSA 优化结论: load 可跳过 store#2，直接由 store#1 转发值 42!\n";
-            break;
-        }
-        cur = def.defining_access_id;
-    }
-}
-
-int main() {
-    demo_alias_blocks_optimization();
-    demo_flow_sensitive_dataflow();
-    demo_steensgaard_vs_andersen();
-    demo_context_sensitivity();
-    demo_escape_analysis();
-    demo_memory_ssa_clobber();
-    return 0;
-}
-```
-
-### 编译与实测输出
-
-使用 `g++ -std=c++17 -O2 -Wall -Wextra alias_analysis_lab.cpp -o alias_analysis_lab && ./alias_analysis_lab` 编译运行，实测输出如下：
-
-```text
-[实验 1 - 别名如何影响编译器优化假设]
-  传入不同地址 (&x, &y): *a == 42 -> true
-  传入相同地址 (&x, &x): *a == 42 -> false  (发生了别名覆盖!)
-  使用 __restrict__ 承诺不别名 (&u, &v): *a == 42 -> true
-
-[实验 2 - 流敏感数据流指针分析 (含分支、循环分配与强/弱更新)]
-  Worklist 迭代次数: 5 (带循环 CFG 成功收敛!)
-  pts(p) = {slot_a}
-  pts(q) = {slot_a}
-  pts(r) = {slot_b}
-  pts(h) = {L_loop(summary)}
-  pts(slot_a) = {val_2}
-  pts(L_loop) = {val_4}
-  pts(loaded_from_p) = {val_2}
-  查询 (p, q): Must-Alias
-  查询 (p, r): Must-Not-Alias
-  查询 (h, h): May-Alias  (同一摘要节点的不同运行时实例未必同一地址!)
-
-[实验 3 - Steensgaard vs 完整 Andersen (含 Load/Store 动态加边与环检测)]
-  [3A 非对称赋值 p=&x; q=&y; p=q; s=p;]
-    Steensgaard: pts(p)={x, y}, pts(q)={x, y} -> q 误报含 x? 是
-    Andersen:    pts(p)={x, y}, pts(q)={y} -> q 误报含 x? 否 (精确区分!)
-  [3B 二级指针 Store/Load (*r=b; z=*r;) 与 Copy 环求解]
-    检测到 Copy SCC 环个数 (可 Tarjan 缩点加速): 1
-    pts(a) = {x, y} (经由 *r=b 动态注入 y)
-    pts(z) = {x, y} (经由 z=*r 动态读出 {x, y})
-    pts(c1) = {w}, pts(c2) = {w}
-
-[实验 4 - 上下文不敏感 (0-CFA) vs 1-CFA 消除虚假别名]
-  0-CFA: pts(r1)={&a, &b}, pts(r2)={&a, &b} -> may_alias(r1, r2) = true (上下文污染误报!)
-  1-CFA: pts(r1)={&a}, pts(r2)={&b} -> may_alias(r1, r2) = false (精确证明互不别名!)
-
-[实验 5 - 基于指向分析的逃逸分析与 SROA 优化决策]
-  对象 alloc_Point_local: 是否逃逸=否 -> 优化决策: 可栈上化 (alloca) + SROA 拆成纯 SSA 寄存器，彻底消灭堆与别名!
-  对象 alloc_Node_returned: 是否逃逸=是 -> 优化决策: 必须保留堆分配，且外部指针可能与其别名
-  对象 alloc_Buf_global: 是否逃逸=是 -> 优化决策: 必须保留堆分配，且外部指针可能与其别名
-
-[实验 6 - MemorySSA Clobber 链与别名查询协同]
-  查询指令 [load *%p_arrA] 的真正 Clobber 写源:
-    检查 MemoryDef(2) [store 99, *%q_arrB] -> BasicAA 判定: NoAlias (安全跳过，继续向上)
-    检查 MemoryDef(1) [store 42, *%p_arrA] -> BasicAA 判定: Must/May-Alias (命中写源，停止回溯!)
-  => MemorySSA 优化结论: load 可跳过 store#2，直接由 store#1 转发值 42!
-```
+## 八、8 个独立实验源码总索引
+
+为了便于边学边练、避免单文件过于冗长，本文已将全部 **8 个独立可编译运行的 C++17 实验程序**就地嵌入对应章节（所有源码均已通过 `g++ -std=c++17 -O2 -Wall -Wextra` 零警告实测，也可直接在页面代码块上点击运行）：
+
+| 实验编号 | 源码文件名 | 所在章节 | 核心验证内容与算法亮点 |
+| :--- | :--- | :--- | :--- |
+| **实验 1** | `exp1_alias_vs_restrict.cpp` | [1.3 别名阻断优化](#13-别名如何一票否决四大核心编译器优化) | 对比普通指针别名覆盖与 `__restrict__` 解锁常量折叠（可看汇编） |
+| **实验 2** | `exp2_flow_sensitive_worklist.cpp` | [3.4 回答三大别名查询](#34-如何根据-points-to-集合回答三大别名查询) | 流敏感 CFG Worklist + 循环 `alloc` 分配站点摘要收敛 + 强/弱更新 |
+| **实验 3** | `exp3_memory_ssa_clobber.cpp` | [3.5 工业级 MemorySSA](#35-工业界的内存稀疏革命memoryssallvm--gcc-的核心武器) | 模拟 `MemorySSA` Clobber Walker 协同 `BasicAA` 跳过无关写入 |
+| **实验 4** | `exp4_steensgaard_union_find.cpp` | [5.2 Steensgaard 算法](#52-steensgaard-算法1996用并查集换取近线性速度) | 手写并查集（Union-Find）版 Steensgaard，复现双向污染误报 |
+| **实验 5** | `exp5_andersen_subset_tarjan.cpp` | [5.4 Andersen 工程加速](#54-工程加速绝招andersen-如何跑得动百万行代码) | 完整 Andersen（Base/Copy/Load/Store 动态加边 + Tarjan SCC 环检测） |
+| **实验 6** | `exp6_cfl_demand_driven.cpp` | [5.5 按需 CFL 与形状分析](#55-换个维度按需分析cfl-reachability与形状分析shape-analysis) | 简化版 CFL-Reachability 按需逆向追源，跳过无关全程序节点 |
+| **实验 7** | `exp7_context_sensitivity.cpp` | [6.1 上下文不敏感污染](#61-为什么上下文不敏感会冤枉好人) | 对比 `0-CFA` 虚假路径污染与 `1-CFA` 调用点隔离 |
+| **实验 8** | `exp8_escape_sroa.cpp` | [6.3 逃逸分析与 SROA](#63-别名分析赋能的两大下游超级优化逃逸分析sroa与-modref) | 基于指向分析判定对象是否逃逸并决定栈上化 + SROA 标量替换 |
 
 ---
 
