@@ -14,7 +14,7 @@ tags:
   - LLVM
   - C++
   - 教程
-description: 面向初学者的静态单赋值形式（SSA）与 Phi（φ）节点插入系统教程。从传统命令式 IR 变量覆写的痛点出发，逐一解释静态单赋值、Def-Use 链、Phi 节点、Bril IR、支配关系（Dom/SDom/IDom）、支配边界/支配前沿（DF）、迭代支配前沿（IDF）、Worklist 算法、支配树变量重命名、Pruned SSA（活跃变量裁剪）、Out-of-SSA Phi 消除，以及 LLVM PHINode 与 MLIR Block Argument / scf.for iter_args 的等价映射；全文对每个首次出现的专业术语给出通俗解释，配备大量 Graphviz 与 Mermaid 可视化图表，并附带编译实测通过的 C++17 源码与自查题。
+description: 面向初学者的静态单赋值形式（SSA）与 Phi（φ）节点插入系统教程。从传统命令式 IR 变量覆写的痛点出发，逐一解释静态单赋值、Def-Use 链、Phi 节点、Bril IR、支配关系（Dom/SDom/IDom）、支配边界/支配前沿（DF）、迭代支配前沿（IDF）、Worklist 算法、支配树变量重命名、Pruned SSA（活跃变量裁剪）、Out-of-SSA Phi 消除，以及 LLVM PHINode 与 MLIR Block Argument / scf.for iter_args 的等价映射；全文对每个首次出现的专业术语给出通俗解释，配备 18 张 Graphviz 与 Mermaid 可视化图表，在各核心章节内嵌独立可编译运行的 C++17 示例源码，并在文末提供端到端自动 SSA 构造引擎实战与自查题。
 ---
 
 > **导读**：在前面两篇教程[《编译器数据流分析完全指南》](/posts/data-flow-analysis-reaching-definitions-to-worklist-complete-tutorial/)和[《编译器全局控制流分析与优化完全指南》](/posts/global-control-flow-analysis-dominance-loops-licm-complete-tutorial/)中，我们已经拿到了两把核心钥匙：
@@ -31,7 +31,7 @@ description: 面向初学者的静态单赋值形式（SSA）与 Phi（φ）节�
 > 4. **为什么插完一轮 $\phi$ 还不够，必须算迭代支配前沿（IDF）？** 为什么变量重命名必须沿着**支配树**用栈来做，而不能直接按 CFG 顺序编号？
 > 5. **工业界怎么落地与退出 SSA？** 如何用活跃变量分析裁剪无用的死 $\phi$（**Pruned SSA**）？真实 CPU 没有 $\phi$ 指令，退出 SSA 时怎么消除它？在 **MLIR** 里没有 `phi` 指令，它又是如何用 **Block Argument** 和 `scf.for iter_args` 完美表达等价语义的？
 >
-> 全文在**每个专业术语首次出现时**都会给出零门槛的通俗解释，并配备 **18 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码），文末附带**完整编译运行实测通过的 C++17 源码**与自查题。
+> 全文在**每个专业术语首次出现时**都会给出零门槛的通俗解释，并配备 **18 张 Graphviz 与 Mermaid 可视化图表**（支持缩放、拖拽、全屏与查看源码）；**每个核心概念章节均配备短小精悍、可独立编译运行的 C++17 实验源码**，文末第八章提供完整的端到端自动 SSA 构造与消除引擎及自查题。
 
 ---
 
@@ -75,7 +75,7 @@ flowchart TD
     S2 --> S3["四、完整 SSA 构造双引擎<br/>IDF 迭代插 φ (Worklist) + 支配树栈重命名 + Pruned SSA"]
     S3 --> S4["五、走出 SSA (Out-of-SSA)<br/>前驱插 copy 消除 φ / Critical Edge 注意事项"]
     S4 --> S5["六、工业 IR 实战打通<br/>LLVM PHINode vs MLIR Block Argument & scf.for iter_args"]
-    S5 --> S6["七、完整 C++17 源码实战<br/>4 个基础演示 + 端到端自动 SSA 转换器"]
+    S5 --> S6["八、端到端 C++17 工程实战<br/>自动 Dom/DF/IDF/重命名/Out-of-SSA 引擎"]
 
     style S0 fill:#eff6ff,stroke:#2563eb
     style S1 fill:#f0fdf4,stroke:#16a34a
@@ -183,6 +183,60 @@ digraph NonSSAvsSSA {
 }
 ```
 
+#### 动手跑一遍：基本 SSA 转换演示（`ssa_basics.cpp`）
+
+```cpp
+#include <iostream>
+
+// 演示 SSA 基本概念：通过版本号消除变量重用歧义
+void demonstrateBasicSSA() {
+    std::cout << "=== 基本 SSA 转换演示 ===\n";
+
+    std::cout << "\n[原始程序（变量可重复赋值）]\n";
+    std::cout << "  a = 1\n";
+    std::cout << "  b = a + 2\n";
+    std::cout << "  a = 5\n";
+    std::cout << "  c = a + b\n";
+    std::cout << "  print c\n";
+
+    std::cout << "\n[SSA 形式（每个变量只静态赋值一次）]\n";
+    std::cout << "  a1 = 1\n";
+    std::cout << "  b1 = a1 + 2\n";
+    std::cout << "  a2 = 5\n";
+    std::cout << "  c1 = a2 + b1\n";
+    std::cout << "  print c1\n";
+}
+
+int main() {
+    demonstrateBasicSSA();
+    return 0;
+}
+```
+
+编译运行：
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra ssa_basics.cpp -o ssa_basics && ./ssa_basics
+```
+
+输出：
+```text
+=== 基本 SSA 转换演示 ===
+
+[原始程序（变量可重复赋值）]
+  a = 1
+  b = a + 2
+  a = 5
+  c = a + b
+  print c
+
+[SSA 形式（每个变量只静态赋值一次）]
+  a1 = 1
+  b1 = a1 + 2
+  a2 = 5
+  c1 = a2 + b1
+  print c1
+```
+
 ---
 
 ## 二、控制流一分叉怎么办？从第一性原理理解 Phi（$\phi$）节点
@@ -274,6 +328,85 @@ result = phi(val1 from block1, val2 from block2, ...)
 - **块首执行**：一个基本块里的所有 $\phi$ 节点必须在概念上**同时执行于基本块的最开头**。
 - **按前驱边选值**：根据运行时控制流实际来自哪个**前驱基本块（Predecessor Block）**，选择对应的操作数。从 `left` 跳进 `merge` 就选 `a2`；从 `right` 跳进 `merge` 就选 `a3`。
 - **对外统一口径**：`merge` 块之后所有用到 `a` 的地方，统统只认 `a4`，再也不用关心上游有几条分叉了！
+
+#### 动手跑一遍：Phi 节点概念演示（`phi_node_demo.cpp`）
+
+```cpp
+#include <iostream>
+
+void demonstratePhiNode() {
+    std::cout << "=== Phi 节点演示 ===\n";
+
+    std::cout << "\n[原始程序（带控制流分叉与汇合）]\n";
+    std::cout << "  entry:\n"
+              << "    a = 1\n"
+              << "    if (cond) goto left else goto right\n"
+              << "  left:\n"
+              << "    a = 2\n"
+              << "    goto merge\n"
+              << "  right:\n"
+              << "    a = 3\n"
+              << "    goto merge\n"
+              << "  merge:\n"
+              << "    print a  // 此处 a 取决于执行路径\n";
+
+    std::cout << "\n[SSA 形式（在 merge 开头插入 Phi 节点）]\n";
+    std::cout << "  entry:\n"
+              << "    a1 = 1\n"
+              << "    if (cond) goto left else goto right\n"
+              << "  left:\n"
+              << "    a2 = 2\n"
+              << "    goto merge\n"
+              << "  right:\n"
+              << "    a3 = 3\n"
+              << "    goto merge\n"
+              << "  merge:\n"
+              << "    a4 = phi(left: a2, right: a3)  // 根据来源前驱块选择值\n"
+              << "    print a4\n";
+}
+
+int main() {
+    demonstratePhiNode();
+    return 0;
+}
+```
+
+编译运行：
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra phi_node_demo.cpp -o phi_node_demo && ./phi_node_demo
+```
+
+输出：
+```text
+=== Phi 节点演示 ===
+
+[原始程序（带控制流分叉与汇合）]
+  entry:
+    a = 1
+    if (cond) goto left else goto right
+  left:
+    a = 2
+    goto merge
+  right:
+    a = 3
+    goto merge
+  merge:
+    print a  // 此处 a 取决于执行路径
+
+[SSA 形式（在 merge 开头插入 Phi 节点）]
+  entry:
+    a1 = 1
+    if (cond) goto left else goto right
+  left:
+    a2 = 2
+    goto merge
+  right:
+    a3 = 3
+    goto merge
+  merge:
+    a4 = phi(left: a2, right: a3)  // 根据来源前驱块选择值
+    print a4
+```
 
 ---
 
@@ -994,6 +1127,83 @@ void rename(Block* block) {
 | 离开 `C` 回 `A` | `[x0]` | `x = φ(B: x1, C: x2)` | 弹出 `x2`，恢复 `A` 的视野 |
 | 进入 `D` | `[x0, x3]` | `x3 = φ(B: x1, C: x2)` | 为 `D` 的 $\phi$ 结果生成 `x3` 并压栈，`D` 后续指令全用 `x3` |
 
+#### 动手跑一遍：栈式 SSA 变量重命名器（`ssa_rename.cpp`）
+
+```cpp
+#include <iostream>
+#include <map>
+#include <stack>
+#include <string>
+
+class SSARenamer {
+private:
+    std::map<std::string, std::stack<std::string>> nameStack;
+    std::map<std::string, int> counter;
+
+public:
+    std::string getNewName(const std::string& var) {
+        int id = ++counter[var];
+        std::string newName = var + std::to_string(id);
+        nameStack[var].push(newName);
+        return newName;
+    }
+
+    std::string getCurrentName(const std::string& var) const {
+        auto it = nameStack.find(var);
+        if (it == nameStack.end() || it->second.empty()) {
+            return var + "_undef";
+        }
+        return it->second.top();
+    }
+
+    void popName(const std::string& var) {
+        if (!nameStack[var].empty()) {
+            nameStack[var].pop();
+        }
+    }
+};
+
+void demonstrateRenaming() {
+    std::cout << "=== SSA 变量重命名演示 ===\n";
+    SSARenamer renamer;
+
+    // 严格遵守：先读取 Use（栈顶版本），再生成 Def（新版本压栈）
+    std::string a1 = renamer.getNewName("a");
+    std::cout << "  a = 1      ->  " << a1 << " = 1\n";
+
+    std::string use_a1 = renamer.getCurrentName("a");
+    std::string b1 = renamer.getNewName("b");
+    std::cout << "  b = a + 2  ->  " << b1 << " = " << use_a1 << " + 2\n";
+
+    std::string a2 = renamer.getNewName("a");
+    std::cout << "  a = 5      ->  " << a2 << " = 5\n";
+
+    std::string use_a2 = renamer.getCurrentName("a");
+    std::string use_b1 = renamer.getCurrentName("b");
+    std::string c1 = renamer.getNewName("c");
+    std::cout << "  c = a + b  ->  " << c1 << " = " << use_a2 << " + " << use_b1 << "\n";
+}
+
+int main() {
+    demonstrateRenaming();
+    return 0;
+}
+```
+
+编译运行：
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra ssa_rename.cpp -o ssa_rename && ./ssa_rename
+```
+
+输出：
+```text
+=== SSA 变量重命名演示 ===
+  a = 1      ->  a1 = 1
+  b = a + 2  ->  b1 = a1 + 2
+  a = 5      ->  a2 = 5
+  c = a + b  ->  c1 = a2 + b1
+```
+
 ---
 
 ### 4.4 工程进阶：用活跃变量分析裁剪死 Phi（Pruned SSA）
@@ -1124,6 +1334,77 @@ digraph PhiElimination {
     a_r -> a_m;
   }
 }
+```
+
+#### 动手跑一遍：Out-of-SSA Phi 节点消除演示（`phi_elimination.cpp`）
+
+```cpp
+#include <iostream>
+
+void demonstratePhiElimination() {
+    std::cout << "=== Phi 节点消除演示 ===\n";
+
+    std::cout << "\n[消除前（SSA 形式）]\n";
+    std::cout << "  left:\n"
+              << "    a2 = 2\n"
+              << "    goto merge\n"
+              << "  right:\n"
+              << "    a3 = 3\n"
+              << "    goto merge\n"
+              << "  merge:\n"
+              << "    a4 = phi(left: a2, right: a3)\n"
+              << "    print a4\n";
+
+    std::cout << "\n[消除后（在前驱块末尾插入 copy 指令）]\n";
+    std::cout << "  left:\n"
+              << "    a2 = 2\n"
+              << "    a4 = a2  // copy\n"
+              << "    goto merge\n"
+              << "  right:\n"
+              << "    a3 = 3\n"
+              << "    a4 = a3  // copy\n"
+              << "    goto merge\n"
+              << "  merge:\n"
+              << "    print a4\n";
+}
+
+int main() {
+    demonstratePhiElimination();
+    return 0;
+}
+```
+
+编译运行：
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra phi_elimination.cpp -o phi_elimination && ./phi_elimination
+```
+
+输出：
+```text
+=== Phi 节点消除演示 ===
+
+[消除前（SSA 形式）]
+  left:
+    a2 = 2
+    goto merge
+  right:
+    a3 = 3
+    goto merge
+  merge:
+    a4 = phi(left: a2, right: a3)
+    print a4
+
+[消除后（在前驱块末尾插入 copy 指令）]
+  left:
+    a2 = 2
+    a4 = a2  // copy
+    goto merge
+  right:
+    a3 = 3
+    a4 = a3  // copy
+    goto merge
+  merge:
+    print a4
 ```
 
 ### 5.3 工程实战中的两个进阶细节：Copy 合并与关键边（Critical Edge）
@@ -1356,11 +1637,13 @@ digraph SCFForPhi {
 
 ---
 
-## 八、C++17 实战：从零实现完整 SSA 转换器（基础 4 演示 + 端到端 IDF/重命名/Phi 消除引擎）
+## 八、C++17 实战：端到端自动 SSA 构造与消除引擎
 
-下面我们用一份**完整可编译运行的 C++17 程序**，把全篇所有代码串联起来——不仅保留最直观的四个概念演示（基础 SSA 转换、Phi 节点语义、栈式重命名器、Out-of-SSA Phi 消除），还在 **Demo 5** 中亲手实现了一个**真正的全自动 SSA 构造与消除引擎**（支持任意 CFG 自动计算 `Dom`、`idom`、`DF`、Worklist 求 `IDF` 插入 $\phi$、支配树栈重命名、Pruned 检查思路以及前驱 `copy` 消除 $\phi$），并在本文提到的**经典嵌套分支**和 **`while` 循环**上实测通过！
+前面四个概念性演示（`ssa_basics.cpp`、`phi_node_demo.cpp`、`ssa_rename.cpp`、`phi_elimination.cpp`）已经分别放在第 1.2、2.2、4.3 与 5.2 节，可以各自独立编译运行。
 
-将代码保存为 `ssa_complete_lab.cpp`：
+下面我们实现一个**真正可对任意 CFG 自动运行**的迷你编译器引擎（`mini_ssa_engine.cpp`），把全篇所有算法串成一条闭环流水线：**RPO 遍历 $\to$ `Dom` / `idom` / 支配树 $\to$ 支配前沿 `DF` $\to$ 活跃变量分析 `LiveIn`（Pruned SSA）$\to$ `IDF` Worklist 插 $\phi$ $\to$ 支配树栈重命名 $\to$ Out-of-SSA 插入 `copy` 消除 $\phi$**，并在**嵌套分支**与 **`while` 循环**上实测验证。
+
+将代码保存为 `mini_ssa_engine.cpp`：
 
 ```cpp
 #include <algorithm>
@@ -1373,104 +1656,6 @@ digraph SCFForPhi {
 #include <string>
 #include <vector>
 
-// ============================================================
-// Demo 1: 基本 SSA 转换概念演示
-// ============================================================
-void demonstrateBasicSSA() {
-    std::cout << "=== Demo 1: 基本 SSA 转换演示 ===\n";
-    std::cout << "[原始程序 (变量可重复赋值)]\n"
-              << "  a = 1\n  b = a + 2\n  a = 5\n  c = a + b\n  print c\n";
-    std::cout << "[SSA 形式 (每个变量只静态赋值一次)]\n"
-              << "  a1 = 1\n  b1 = a1 + 2\n  a2 = 5\n  c1 = a2 + b1\n  print c1\n\n";
-}
-
-// ============================================================
-// Demo 2: Phi 节点概念演示
-// ============================================================
-void demonstratePhiNode() {
-    std::cout << "=== Demo 2: Phi 节点演示 ===\n";
-    std::cout << "[带分支的原始程序]\n"
-              << "  entry: a = 1; if (cond) goto left else goto right\n"
-              << "  left : a = 2; goto merge\n"
-              << "  right: a = 3; goto merge\n"
-              << "  merge: print a\n";
-    std::cout << "[引入 Phi 节点后的 SSA 形式]\n"
-              << "  entry: a1 = 1; if (cond) goto left else goto right\n"
-              << "  left : a2 = 2; goto merge\n"
-              << "  right: a3 = 3; goto merge\n"
-              << "  merge: a4 = phi(left: a2, right: a3); print a4\n\n";
-}
-
-// ============================================================
-// Demo 3: 栈式 SSA 变量重命名器演示
-// ============================================================
-class SSARenamer {
-private:
-    std::map<std::string, std::stack<std::string>> nameStack;
-    std::map<std::string, int> counter;
-
-public:
-    std::string getNewName(const std::string& var) {
-        int id = ++counter[var];
-        std::string newName = var + std::to_string(id);
-        nameStack[var].push(newName);
-        return newName;
-    }
-
-    std::string getCurrentName(const std::string& var) const {
-        auto it = nameStack.find(var);
-        if (it == nameStack.end() || it->second.empty()) {
-            return var + "_undef";
-        }
-        return it->second.top();
-    }
-
-    void popName(const std::string& var) {
-        if (!nameStack[var].empty()) {
-            nameStack[var].pop();
-        }
-    }
-};
-
-void demonstrateRenaming() {
-    std::cout << "=== Demo 3: 栈式变量重命名演示 ===\n";
-    SSARenamer renamer;
-
-    // 严格遵守: 先处理 Use，再处理 Def
-    std::string a1 = renamer.getNewName("a");
-    std::cout << "  a = 1      ->  " << a1 << " = 1\n";
-
-    std::string use_a = renamer.getCurrentName("a");
-    std::string b1 = renamer.getNewName("b");
-    std::cout << "  b = a + 2  ->  " << b1 << " = " << use_a << " + 2\n";
-
-    std::string a2 = renamer.getNewName("a");
-    std::cout << "  a = 5      ->  " << a2 << " = 5\n";
-
-    std::string use_a2 = renamer.getCurrentName("a");
-    std::string use_b1 = renamer.getCurrentName("b");
-    std::string c1 = renamer.getNewName("c");
-    std::cout << "  c = a + b  ->  " << c1 << " = " << use_a2 << " + " << use_b1 << "\n\n";
-}
-
-// ============================================================
-// Demo 4: Out-of-SSA (Phi 消除) 概念演示
-// ============================================================
-void demonstratePhiElimination() {
-    std::cout << "=== Demo 4: Phi 节点消除概念演示 ===\n";
-    std::cout << "[消除 Phi 前]\n"
-              << "  left : a2 = 2; goto merge\n"
-              << "  right: a3 = 3; goto merge\n"
-              << "  merge: a4 = phi(left: a2, right: a3); print a4\n";
-    std::cout << "[前驱插入 copy 后]\n"
-              << "  left : a2 = 2; a4 = a2; goto merge\n"
-              << "  right: a3 = 3; a4 = a3; goto merge\n"
-              << "  merge: print a4\n\n";
-}
-
-// ============================================================
-// Demo 5: 端到端全自动 SSA 构造 (Dom -> DF -> IDF -> Rename) 与 Out-of-SSA 引擎
-// ============================================================
 struct Inst {
     std::string op;                 // "assign", "add", "lt", "ret", "copy", "phi"
     std::string dest;               // 定义的目标变量 (为空表示无定义，如 ret)
@@ -1534,8 +1719,7 @@ public:
     void analyzeDominance() {
         int n = static_cast<int>(blocks.size());
         std::vector<int> rpo = computeRPO();
-        std::set<int> all;
-        for (int u : rpo) all.insert(u);
+        std::set<int> all(rpo.begin(), rpo.end());
 
         dom.assign(n, all);
         dom[entry] = {entry};
@@ -1568,22 +1752,19 @@ public:
             }
         }
 
-        // 计算 idom
+        // 计算 idom 与支配树
         idom.assign(n, -1);
         domChildren.assign(n, {});
         for (int u : rpo) {
             if (u == entry) continue;
             for (int d : dom[u]) {
-                if (d == u) continue;
-                if (dom[d].size() + 1 == dom[u].size()) {
+                if (d != u && dom[d].size() + 1 == dom[u].size()) {
                     idom[u] = d;
                     domChildren[d].push_back(u);
                     break;
                 }
             }
         }
-
-        // 排序 domChildren 保持按块添加顺序遍历，输出更直观
         for (auto& children : domChildren) {
             std::sort(children.begin(), children.end());
         }
@@ -1602,7 +1783,7 @@ public:
         }
     }
 
-    // 2.5 活跃变量分析 (后向数据流): 计算每个块入口的 LiveIn 集合以实现 Pruned SSA
+    // 2.5 活跃变量分析 (后向数据流): 计算每个块入口的 LiveIn 以支持 Pruned SSA
     std::vector<std::set<std::string>> computeLiveIn() const {
         int n = static_cast<int>(blocks.size());
         std::vector<std::set<std::string>> useSet(n), defSet(n);
@@ -1659,31 +1840,21 @@ public:
             std::queue<int> worklist;
             std::set<int> inWorklist = defs;
             std::set<int> inserted;
-
             for (int b : defs) worklist.push(b);
 
             while (!worklist.empty()) {
                 int b = worklist.front();
                 worklist.pop();
-
                 for (int f : df[b]) {
-                    // Pruned SSA: 仅当变量在汇合块入口仍活跃时才插 Phi，避免死 Phi
                     if (pruned && !liveIn[f].count(var)) continue;
-
                     if (!inserted.count(f)) {
-                        Inst phi;
-                        phi.op = "phi";
-                        phi.dest = var;
-                        phi.origDest = var;
+                        Inst phi{"phi", var, var, {}, {}};
                         for (int p : blocks[f].preds) {
                             phi.phiIncomings.push_back({p, var});
                         }
                         blocks[f].phis.push_back(std::move(phi));
                         inserted.insert(f);
-
-                        if (inWorklist.insert(f).second) {
-                            worklist.push(f);
-                        }
+                        if (inWorklist.insert(f).second) worklist.push(f);
                     }
                 }
             }
@@ -1692,50 +1863,42 @@ public:
 
     // 4. 沿支配树 DFS 栈重命名变量
     void renameVariables() {
-        SSARenamer renamer;
+        std::map<std::string, std::stack<std::string>> stacks;
+        std::map<std::string, int> counter;
+        auto newVer = [&](const std::string& v) {
+            std::string name = v + std::to_string(++counter[v]);
+            stacks[v].push(name);
+            return name;
+        };
+        auto curVer = [&](const std::string& v) {
+            auto it = stacks.find(v);
+            return (it == stacks.end() || it->second.empty()) ? v + "_undef" : it->second.top();
+        };
+
         auto dfs = [&](auto&& self, int b) -> void {
             std::vector<std::string> pushed;
-
-            // (1) Phi 节点结果生成新版本号并压栈
             for (auto& phi : blocks[b].phis) {
-                phi.dest = renamer.getNewName(phi.origDest);
+                phi.dest = newVer(phi.origDest);
                 pushed.push_back(phi.origDest);
             }
-
-            // (2) 普通指令：先替换 Use，再生成 Def
             for (auto& inst : blocks[b].insts) {
                 for (auto& arg : inst.args) {
-                    // 常量数字保持原样，变量替换为当前栈顶版本
-                    if (!std::isdigit(static_cast<unsigned char>(arg[0]))) {
-                        arg = renamer.getCurrentName(arg);
-                    }
+                    if (!std::isdigit(static_cast<unsigned char>(arg[0]))) arg = curVer(arg);
                 }
                 if (!inst.origDest.empty()) {
-                    inst.dest = renamer.getNewName(inst.origDest);
+                    inst.dest = newVer(inst.origDest);
                     pushed.push_back(inst.origDest);
                 }
             }
-
-            // (3) 填写后继块 Phi 中来自当前块 b 的输入版本
             for (int s : blocks[b].succs) {
                 for (auto& phi : blocks[s].phis) {
                     for (auto& inc : phi.phiIncomings) {
-                        if (inc.first == b) {
-                            inc.second = renamer.getCurrentName(phi.origDest);
-                        }
+                        if (inc.first == b) inc.second = curVer(phi.origDest);
                     }
                 }
             }
-
-            // (4) 递归支配树子节点
-            for (int child : domChildren[b]) {
-                self(self, child);
-            }
-
-            // (5) 退出当前支配子树时弹栈
-            for (auto it = pushed.rbegin(); it != pushed.rend(); ++it) {
-                renamer.popName(*it);
-            }
+            for (int child : domChildren[b]) self(self, child);
+            for (auto it = pushed.rbegin(); it != pushed.rend(); ++it) stacks[*it].pop();
         };
         dfs(dfs, entry);
     }
@@ -1770,9 +1933,8 @@ public:
                 if (inst.op == "ret") {
                     std::cout << "  return " << inst.args[0] << "\n";
                 } else if (inst.op == "assign" || inst.op == "copy") {
-                    std::cout << "  " << inst.dest << " = " << inst.args[0];
-                    if (inst.op == "copy") std::cout << "  // copy (from phi)";
-                    std::cout << "\n";
+                    std::cout << "  " << inst.dest << " = " << inst.args[0]
+                              << (inst.op == "copy" ? "  // copy (from phi)" : "") << "\n";
                 } else {
                     std::cout << "  " << inst.dest << " = " << inst.op << "("
                               << inst.args[0] << ", " << inst.args[1] << ")\n";
@@ -1786,8 +1948,7 @@ public:
         std::cout << "--- 支配信息与支配前沿 (DF) ---\n";
         for (const auto& blk : blocks) {
             std::cout << "  " << blk.name << ": idom="
-                      << (idom[blk.id] == -1 ? "None" : blocks[idom[blk.id]].name)
-                      << ", DF={";
+                      << (idom[blk.id] == -1 ? "None" : blocks[idom[blk.id]].name) << ", DF={";
             bool first = true;
             for (int f : df[blk.id]) {
                 if (!first) std::cout << ", ";
@@ -1801,15 +1962,10 @@ public:
 };
 
 void runNestedIfSSALab() {
-    std::cout << "=== Demo 5A: 嵌套分支的迭代支配前沿 (IDF) 自动构造 SSA ===\n";
+    std::cout << "=== Lab A: 嵌套分支的迭代支配前沿 (IDF) 自动构造 SSA ===\n";
     MiniSSACompiler c;
-    int A = c.addBlock("A");
-    int B = c.addBlock("B");
-    int F = c.addBlock("F");
-    int C = c.addBlock("C");
-    int D = c.addBlock("D");
-    int J = c.addBlock("J");
-    int K = c.addBlock("K");
+    int A = c.addBlock("A"), B = c.addBlock("B"), F = c.addBlock("F");
+    int C = c.addBlock("C"), D = c.addBlock("D"), J = c.addBlock("J"), K = c.addBlock("K");
 
     c.addEdge(A, B); c.addEdge(A, F);
     c.addEdge(B, C); c.addEdge(B, D);
@@ -1831,12 +1987,10 @@ void runNestedIfSSALab() {
 }
 
 void runLoopSSALab() {
-    std::cout << "=== Demo 5B: 循环结构的自动 SSA 构造 (DF(H)={H} 验证) ===\n";
+    std::cout << "=== Lab B: 循环结构的自动 SSA 构造 (DF(H)={H} 与 Pruned SSA 验证) ===\n";
     MiniSSACompiler c;
-    int Entry = c.addBlock("Entry");
-    int Header = c.addBlock("Header");
-    int Body = c.addBlock("Body");
-    int Exit = c.addBlock("Exit");
+    int Entry = c.addBlock("Entry"), Header = c.addBlock("Header");
+    int Body = c.addBlock("Body"), Exit = c.addBlock("Exit");
 
     c.addEdge(Entry, Header);
     c.addEdge(Header, Body);
@@ -1845,7 +1999,7 @@ void runLoopSSALab() {
 
     c.addInst(Entry, "assign", "i", {"0"});
     c.addInst(Header, "lt", "cond", {"i", "10"});
-    c.addInst(Body, "add", "i", {"i", "1"}); // i = i + 1 (测试先 Use 后 Def!)
+    c.addInst(Body, "add", "i", {"i", "1"}); // i = i + 1 (验证先 Use 后 Def!)
     c.addInst(Exit, "ret", "", {"i"});
 
     c.analyzeDominance();
@@ -1856,10 +2010,6 @@ void runLoopSSALab() {
 }
 
 int main() {
-    demonstrateBasicSSA();
-    demonstratePhiNode();
-    demonstrateRenaming();
-    demonstratePhiElimination();
     runNestedIfSSALab();
     runLoopSSALab();
     return 0;
@@ -1868,52 +2018,10 @@ int main() {
 
 ### 编译命令与实测输出
 
-使用 `g++ -std=c++17 -O2 -Wall -Wextra ssa_complete_lab.cpp -o ssa_complete_lab && ./ssa_complete_lab` 编译运行，实测零警告通过，输出如下：
+使用 `g++ -std=c++17 -O2 -Wall -Wextra mini_ssa_engine.cpp -o mini_ssa_engine && ./mini_ssa_engine` 编译运行，实测零警告通过，输出如下：
 
 ```text
-=== Demo 1: 基本 SSA 转换演示 ===
-[原始程序 (变量可重复赋值)]
-  a = 1
-  b = a + 2
-  a = 5
-  c = a + b
-  print c
-[SSA 形式 (每个变量只静态赋值一次)]
-  a1 = 1
-  b1 = a1 + 2
-  a2 = 5
-  c1 = a2 + b1
-  print c1
-
-=== Demo 2: Phi 节点演示 ===
-[带分支的原始程序]
-  entry: a = 1; if (cond) goto left else goto right
-  left : a = 2; goto merge
-  right: a = 3; goto merge
-  merge: print a
-[引入 Phi 节点后的 SSA 形式]
-  entry: a1 = 1; if (cond) goto left else goto right
-  left : a2 = 2; goto merge
-  right: a3 = 3; goto merge
-  merge: a4 = phi(left: a2, right: a3); print a4
-
-=== Demo 3: 栈式变量重命名演示 ===
-  a = 1      ->  a1 = 1
-  b = a + 2  ->  b1 = a1 + 2
-  a = 5      ->  a2 = 5
-  c = a + b  ->  c1 = a2 + b1
-
-=== Demo 4: Phi 节点消除概念演示 ===
-[消除 Phi 前]
-  left : a2 = 2; goto merge
-  right: a3 = 3; goto merge
-  merge: a4 = phi(left: a2, right: a3); print a4
-[前驱插入 copy 后]
-  left : a2 = 2; a4 = a2; goto merge
-  right: a3 = 3; a4 = a3; goto merge
-  merge: print a4
-
-=== Demo 5A: 嵌套分支的迭代支配前沿 (IDF) 自动构造 SSA ===
+=== Lab A: 嵌套分支的迭代支配前沿 (IDF) 自动构造 SSA ===
 --- 支配信息与支配前沿 (DF) ---
   A: idom=None, DF={}
   B: idom=A, DF={K}
@@ -1955,7 +2063,7 @@ J:
 K:
   return x5
 
-=== Demo 5B: 循环结构的自动 SSA 构造 (DF(H)={H} 验证) ===
+=== Lab B: 循环结构的自动 SSA 构造 (DF(H)={H} 与 Pruned SSA 验证) ===
 --- 支配信息与支配前沿 (DF) ---
   Entry: idom=None, DF={}
   Header: idom=Entry, DF={Header}
@@ -1974,9 +2082,9 @@ Exit:
   return i2
 ```
 
-仔细核对 Demo 5A 和 Demo 5B 的真实输出：
-- 在嵌套分支 `Demo 5A` 中，程序完全自动地推导出 `DF(C)=DF(D)={J}`、`DF(J)={K}`，并通过 Worklist 迭代依次在 `J` 插出 `x4 = phi(C: x2, D: x3)`，又在 `K` 插出 `x5 = phi(J: x4, F: x1)`，甚至连 `F` 路径的 `x1` 都毫发无损地保留下来！
-- 在循环 `Demo 5B` 中，`Header` 自动算出了 `DF(Header)={Header}`，自动插出 `i2 = phi(Entry: i1, Body: i3)`，且 `Body` 中的 `i = i + 1` 被正确翻译成 **`i3 = add(i2, 1)`**（绝无自引用错误）。
+仔细核对 Lab A 与 Lab B 的真实输出：
+- 在嵌套分支 `Lab A` 中，程序完全自动地推导出 `DF(C)=DF(D)={J}`、`DF(J)={K}`，并通过 Worklist 迭代依次在 `J` 插出 `x4 = phi(C: x2, D: x3)`，又在 `K` 插出 `x5 = phi(J: x4, F: x1)`，甚至连 `F` 路径的 `x1` 都毫发无损地保留下来！
+- 在循环 `Lab B` 中，`Header` 自动算出了 `DF(Header)={Header}`，自动插出 `i2 = phi(Entry: i1, Body: i3)`，同时 `Pruned SSA` 通过 `LiveIn` 过滤掉了在 `Header` 入口未活跃的死变量 `cond`，且 `Body` 中的 `i = i + 1` 被正确翻译成 **`i3 = add(i2, 1)`**（绝无自引用错误）。
 
 ---
 
