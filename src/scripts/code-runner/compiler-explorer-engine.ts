@@ -77,6 +77,55 @@ function stripAnsi(str: string): string {
 }
 
 /**
+ * Combines a request timeout with an optional caller AbortSignal.
+ */
+function createLinkedAbortController(
+  timeoutMs: number,
+  callerSignal?: AbortSignal
+): {
+  controller: AbortController;
+  isCallerAborted: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let callerAborted = Boolean(callerSignal?.aborted);
+
+  const onCallerAbort = () => {
+    callerAborted = true;
+    controller.abort();
+  };
+
+  if (callerAborted) {
+    controller.abort();
+  } else if (callerSignal) {
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  return {
+    controller,
+    isCallerAborted: () => callerAborted,
+    cleanup: () => {
+      clearTimeout(timeoutId);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
+/**
+ * Extracts readable error text from a non-OK Compiler Explorer response.
+ */
+async function readApiErrorDetail(response: Response): Promise<string> {
+  try {
+    const errorJson = await response.json();
+    return errorJson.message || JSON.stringify(errorJson);
+  } catch {
+    return await response.text();
+  }
+}
+
+/**
  * Extracts and formats output lines from Compiler Explorer response.
  */
 function formatLines(lines?: CEOutputLine[]): string {
@@ -143,9 +192,11 @@ export async function runCppCode(
     bypassCache: 0,
   };
 
-  const controller = new AbortController();
   const timeoutMs = 25000;
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const { controller, isCallerAborted, cleanup } = createLinkedAbortController(
+    timeoutMs,
+    options.signal
+  );
 
   try {
     const response = await fetch(
@@ -161,16 +212,10 @@ export async function runCppCode(
       }
     );
 
-    clearTimeout(timeoutId);
+    cleanup();
 
     if (!response.ok) {
-      let errDetail = "";
-      try {
-        const errorJson = await response.json();
-        errDetail = errorJson.message || JSON.stringify(errorJson);
-      } catch {
-        errDetail = await response.text();
-      }
+      const errDetail = await readApiErrorDetail(response);
 
       const errorMsg = `[Compiler Explorer API 错误] HTTP ${response.status}: ${errDetail || response.statusText}\n`;
       handleStderr(errorMsg);
@@ -300,8 +345,21 @@ export async function runCppCode(
       exitCode: data.code ?? 0,
     };
   } catch (err: any) {
-    clearTimeout(timeoutId);
+    cleanup();
     const durationMs = Math.round(performance.now() - startTime);
+
+    if (isCallerAborted()) {
+      return {
+        success: false,
+        stdout: stdoutAccumulator,
+        stderr: stderrAccumulator,
+        durationMs,
+        engineName,
+        aborted: true,
+        exitCode: 0,
+      };
+    }
+
     let errorMsg = "";
 
     if (err.name === "AbortError") {
@@ -383,9 +441,11 @@ export async function compileCppToAssembly(
     bypassCache: 0,
   };
 
-  const controller = new AbortController();
   const timeoutMs = 25000;
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const { controller, isCallerAborted, cleanup } = createLinkedAbortController(
+    timeoutMs,
+    options.signal
+  );
 
   try {
     const response = await fetch(
@@ -401,16 +461,10 @@ export async function compileCppToAssembly(
       }
     );
 
-    clearTimeout(timeoutId);
+    cleanup();
 
     if (!response.ok) {
-      let errDetail = "";
-      try {
-        const errorJson = await response.json();
-        errDetail = errorJson.message || JSON.stringify(errorJson);
-      } catch {
-        errDetail = await response.text();
-      }
+      const errDetail = await readApiErrorDetail(response);
 
       const errorMsg = `[Compiler Explorer API 错误] HTTP ${response.status}: ${errDetail || response.statusText}\n`;
       handleStderr(errorMsg);
@@ -500,8 +554,21 @@ export async function compileCppToAssembly(
       asmLines,
     };
   } catch (err: any) {
-    clearTimeout(timeoutId);
+    cleanup();
     const durationMs = Math.round(performance.now() - startTime);
+
+    if (isCallerAborted()) {
+      return {
+        success: false,
+        stdout: stdoutAccumulator,
+        stderr: stderrAccumulator,
+        durationMs,
+        engineName,
+        aborted: true,
+        exitCode: 0,
+      };
+    }
+
     let errorMsg = "";
 
     if (err.name === "AbortError") {

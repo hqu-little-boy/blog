@@ -84,19 +84,25 @@ article h4 {
 }
 
 .source-scroll,
-.asm-scroll {
+.asm-scroll,
+.source-editor-textarea,
+.code-block-editor {
   scrollbar-width: thin;
   scrollbar-color: rgba(148, 163, 184, 0.25) transparent;
 }
 
 .source-scroll::-webkit-scrollbar,
-.asm-scroll::-webkit-scrollbar {
+.asm-scroll::-webkit-scrollbar,
+.source-editor-textarea::-webkit-scrollbar,
+.code-block-editor::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 .source-scroll::-webkit-scrollbar-thumb,
-.asm-scroll::-webkit-scrollbar-thumb {
+.asm-scroll::-webkit-scrollbar-thumb,
+.source-editor-textarea::-webkit-scrollbar-thumb,
+.code-block-editor::-webkit-scrollbar-thumb {
   background: rgba(148, 163, 184, 0.25);
   border-radius: 9999px;
 }

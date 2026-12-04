@@ -21,6 +21,7 @@ export interface ExecutionResult {
   engineName: string;
   exitCode?: number;
   error?: string;
+  aborted?: boolean;
   asm?: string;
   asmLines?: AsmLineItem[];
 }
@@ -31,4 +32,5 @@ export interface EngineRunOptions {
   onStatusChange?: (status: RunnerStatus, message: string) => void;
   compilerId?: string;
   userArguments?: string;
+  signal?: AbortSignal;
 }

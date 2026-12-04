@@ -4,11 +4,13 @@ import {
   createAsmInspector,
   type AsmInspectorController,
 } from "./asm-inspector";
+import { escapeHtml } from "./asm-highlighter";
 import type { SupportedLanguage, RunnerStatus } from "./types";
 
 const PLAY_ICON = `<svg class="size-3.5 inline-block me-1 text-emerald-500 dark:text-emerald-400" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
 const SPINNER_ICON = `<svg class="size-3.5 inline-block me-1 animate-spin text-amber-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>`;
 const ASM_ICON = `<svg class="size-3.5 inline-block me-1 text-sky-500 dark:text-sky-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>`;
+const EDIT_ICON = `<svg class="size-3.5 inline-block me-1" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 
 /**
  * Determine supported language from codeblock metadata or class.
@@ -52,6 +54,15 @@ function detectLanguage(codeBlock: HTMLElement): SupportedLanguage | null {
 function getCodeText(codeBlock: HTMLElement): string {
   const codeEl = codeBlock.querySelector("code");
   return codeEl?.textContent || codeBlock.textContent || "";
+}
+
+/**
+ * Auto-adjust textarea height to fit content within reasonable bounds.
+ */
+function resizeEditorTextarea(textarea: HTMLTextAreaElement) {
+  textarea.style.height = "auto";
+  const nextHeight = Math.max(100, Math.min(520, textarea.scrollHeight + 4));
+  textarea.style.height = `${nextHeight}px`;
 }
 
 /**
@@ -104,6 +115,15 @@ export function setupInteractiveCodeBlocks() {
     actionsContainer.className = `code-runner-actions absolute end-20 ${topClass} flex items-center gap-1.5 z-10`;
 
     const isCppOrC = lang === "cpp" || lang === "c";
+
+    const editActionBtn = document.createElement("button");
+    editActionBtn.type = "button";
+    editActionBtn.className =
+      "edit-code-action-btn rounded-full border border-border/80 bg-surface/95 dark:bg-surface px-2.5 py-0.5 text-xs font-medium text-muted-foreground shadow-xs hover:border-accent/40 hover:bg-accent/15 hover:text-accent transition-all duration-200 hidden md:inline-flex items-center select-none cursor-pointer";
+    editActionBtn.title = "直接编辑代码块试验修改效果";
+    editActionBtn.innerHTML = `${EDIT_ICON}<span>编辑</span>`;
+    actionsContainer.appendChild(editActionBtn);
+
     let asmInspector: AsmInspectorController | null = null;
     let asmBtn: HTMLButtonElement | null = null;
 
@@ -127,12 +147,167 @@ export function setupInteractiveCodeBlocks() {
 
     codeBlock.appendChild(actionsContainer);
 
-    // Lazy console and inspector initialization
+    // Single source of truth for this code block's source & editing state
+    const codeEl = codeBlock.querySelector("code");
+    const originalCode = getCodeText(codeBlock);
+    const originalCodeHtml = codeEl ? codeEl.innerHTML : "";
+    let currentCode = originalCode;
+
     let consoleContainer: HTMLElement | null = null;
+    let btnConsoleEdit: HTMLButtonElement | null = null;
+    let editorTextarea: HTMLTextAreaElement | null = null;
     let isEditing = false;
     let isRunning = false;
-    let originalCode: string | null = null;
-    let codeEl: HTMLElement | null = null;
+
+    const renderCodeElContent = (code: string) => {
+      if (!codeEl) return;
+      if (code === originalCode && originalCodeHtml) {
+        codeEl.innerHTML = originalCodeHtml;
+        return;
+      }
+      const lines = code.split(/\r?\n/);
+      codeEl.innerHTML = lines
+        .map(line => `<span class="line">${escapeHtml(line)}</span>`)
+        .join("\n");
+    };
+
+    const updateEditButtonsUI = () => {
+      const isModified = currentCode !== originalCode;
+      if (isEditing) {
+        editActionBtn.innerHTML = `💾 <span>完成</span>`;
+        editActionBtn.classList.add(
+          "border-accent/60",
+          "text-accent",
+          "bg-accent/10"
+        );
+        if (btnConsoleEdit) {
+          btnConsoleEdit.innerHTML = "💾 完成编辑";
+          btnConsoleEdit.classList.add("text-accent", "font-medium");
+        }
+      } else {
+        editActionBtn.innerHTML = isModified
+          ? `${EDIT_ICON}<span>编辑</span><span class="ms-1 size-1.5 rounded-full bg-amber-500 inline-block" title="代码已修改"></span>`
+          : `${EDIT_ICON}<span>编辑</span>`;
+        editActionBtn.classList.remove(
+          "border-accent/60",
+          "text-accent",
+          "bg-accent/10"
+        );
+        if (btnConsoleEdit) {
+          btnConsoleEdit.innerHTML = isModified
+            ? "✏️ 编辑代码 (已修改)"
+            : "✏️ 编辑代码";
+          btnConsoleEdit.classList.remove("text-accent", "font-medium");
+        }
+      }
+    };
+
+    const syncCode = (
+      newCode: string,
+      source: "block-editor" | "asm-inspector" | "reset"
+    ) => {
+      currentCode = newCode;
+      renderCodeElContent(newCode);
+
+      if (source !== "block-editor" && editorTextarea) {
+        if (editorTextarea.value !== newCode) {
+          editorTextarea.value = newCode;
+          if (isEditing) resizeEditorTextarea(editorTextarea);
+        }
+      }
+
+      if (source !== "asm-inspector" && asmInspector?.isOpen()) {
+        asmInspector.syncExternalSource(newCode, {
+          recompile: source === "block-editor" || source === "reset",
+        });
+      }
+
+      updateEditButtonsUI();
+    };
+
+    const ensureEditorTextarea = (): HTMLTextAreaElement => {
+      if (editorTextarea) return editorTextarea;
+
+      editorTextarea = document.createElement("textarea");
+      editorTextarea.className =
+        "code-block-editor hidden w-full min-w-0 flex-1 bg-transparent font-mono text-[inherit] leading-[inherit] text-inherit resize-none outline-none ring-2 ring-accent/50 rounded-lg p-1.5 -m-1.5 selection:bg-accent/25 overflow-auto";
+      editorTextarea.spellcheck = false;
+      editorTextarea.autocomplete = "off";
+      editorTextarea.setAttribute("autocapitalize", "off");
+      editorTextarea.setAttribute("wrap", "off");
+      editorTextarea.style.tabSize = "4";
+      editorTextarea.setAttribute(
+        "aria-label",
+        `${lang.toUpperCase()} 代码编辑器`
+      );
+
+      editorTextarea.addEventListener("input", () => {
+        if (!editorTextarea) return;
+        resizeEditorTextarea(editorTextarea);
+        syncCode(editorTextarea.value, "block-editor");
+      });
+
+      editorTextarea.addEventListener("keydown", e => {
+        if (!editorTextarea) return;
+        if (e.key === "Tab") {
+          e.preventDefault();
+          const start = editorTextarea.selectionStart;
+          const end = editorTextarea.selectionEnd;
+          const val = editorTextarea.value;
+          const indent = "    ";
+          editorTextarea.value = val.slice(0, start) + indent + val.slice(end);
+          editorTextarea.selectionStart = editorTextarea.selectionEnd =
+            start + indent.length;
+          editorTextarea.dispatchEvent(new Event("input", { bubbles: true }));
+        } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          handleRun();
+        } else if (e.altKey && e.key === "Enter" && isCppOrC) {
+          e.preventDefault();
+          openOrRefreshAsm();
+        }
+      });
+
+      if (codeEl && codeEl.parentNode === codeBlock) {
+        codeBlock.insertBefore(editorTextarea, codeEl.nextSibling);
+      } else {
+        codeBlock.appendChild(editorTextarea);
+      }
+
+      return editorTextarea;
+    };
+
+    const setBlockEditMode = (editing: boolean) => {
+      if (!codeEl) return;
+      isEditing = editing;
+      const textarea = ensureEditorTextarea();
+
+      if (editing) {
+        textarea.value = currentCode;
+        codeEl.classList.add("hidden");
+        textarea.classList.remove("hidden");
+        resizeEditorTextarea(textarea);
+        textarea.focus();
+      } else {
+        textarea.classList.add("hidden");
+        codeEl.classList.remove("hidden");
+        renderCodeElContent(currentCode);
+      }
+
+      updateEditButtonsUI();
+    };
+
+    const resetToOriginalCode = () => {
+      syncCode(originalCode, "reset");
+      if (isEditing) {
+        setBlockEditMode(false);
+      }
+      if (consoleContainer) {
+        const statusEl =
+          consoleContainer.querySelector<HTMLElement>(".status-text");
+        if (statusEl) statusEl.innerText = "代码已还原";
+      }
+    };
 
     function ensureConsole() {
       if (consoleContainer) {
@@ -167,7 +342,7 @@ export function setupInteractiveCodeBlocks() {
             </span>
           </div>
           <div class="flex items-center gap-1.5 text-xs">
-            <button type="button" class="btn-edit-code rounded-lg px-2 py-0.5 text-muted-foreground hover:text-accent hover:bg-muted/60 transition-colors cursor-pointer" title="直接在上方修改代码试验不同参数">
+            <button type="button" class="btn-edit-code rounded-lg px-2 py-0.5 text-muted-foreground hover:text-accent hover:bg-muted/60 transition-colors cursor-pointer" title="直接在上方修改代码试验不同参数 (Ctrl+Enter 运行)">
               ✏️ 编辑代码
             </button>
             <button type="button" class="btn-reset-code rounded-lg px-2 py-0.5 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer" title="还原代码为原文">
@@ -200,7 +375,7 @@ export function setupInteractiveCodeBlocks() {
       const terminalOutput = consoleContainer.querySelector(
         ".terminal-output"
       ) as HTMLElement;
-      const btnEdit = consoleContainer.querySelector(
+      btnConsoleEdit = consoleContainer.querySelector(
         ".btn-edit-code"
       ) as HTMLButtonElement;
       const btnReset = consoleContainer.querySelector(
@@ -213,9 +388,6 @@ export function setupInteractiveCodeBlocks() {
         ".btn-close-console"
       ) as HTMLButtonElement;
 
-      codeEl = codeBlock.querySelector("code");
-      originalCode = getCodeText(codeBlock);
-
       // Clear output
       btnClear?.addEventListener("click", () => {
         if (terminalOutput) terminalOutput.innerHTML = "";
@@ -227,51 +399,14 @@ export function setupInteractiveCodeBlocks() {
       });
 
       // Toggle editable code
-      btnEdit?.addEventListener("click", () => {
-        if (!codeEl) return;
-        isEditing = !isEditing;
-        if (isEditing) {
-          codeEl.setAttribute("contenteditable", "true");
-          codeEl.classList.add(
-            "outline-none",
-            "ring-2",
-            "ring-accent/40",
-            "rounded-md"
-          );
-          codeEl.focus();
-          btnEdit.innerHTML = "💾 完成编辑";
-          btnEdit.classList.add("text-accent", "font-medium");
-        } else {
-          codeEl.removeAttribute("contenteditable");
-          codeEl.classList.remove(
-            "outline-none",
-            "ring-2",
-            "ring-accent/40",
-            "rounded-md"
-          );
-          btnEdit.innerHTML = "✏️ 编辑代码";
-          btnEdit.classList.remove("text-accent", "font-medium");
-        }
+      btnConsoleEdit?.addEventListener("click", () => {
+        setBlockEditMode(!isEditing);
       });
 
       // Reset code to initial
-      btnReset?.addEventListener("click", () => {
-        if (!codeEl || originalCode === null) return;
-        codeEl.innerText = originalCode;
-        if (isEditing) {
-          isEditing = false;
-          codeEl.removeAttribute("contenteditable");
-          codeEl.classList.remove(
-            "outline-none",
-            "ring-2",
-            "ring-accent/40",
-            "rounded-md"
-          );
-          btnEdit.innerHTML = "✏️ 编辑代码";
-          btnEdit.classList.remove("text-accent", "font-medium");
-        }
-        if (statusText) statusText.innerText = "代码已还原";
-      });
+      btnReset?.addEventListener("click", resetToOriginalCode);
+
+      updateEditButtonsUI();
 
       return {
         consoleContainer,
@@ -345,18 +480,19 @@ export function setupInteractiveCodeBlocks() {
 
       consoleUI.terminalOutput.innerHTML = `<span class="text-muted-foreground/70">$ [${lang.toUpperCase()}] 启动执行...</span>\n`;
 
-      const currentCode = getCodeText(codeBlock);
+      const latestCode =
+        isEditing && editorTextarea ? editorTextarea.value : currentCode;
 
       try {
         if (lang === "python") {
-          await runPythonCode(currentCode, {
+          await runPythonCode(latestCode, {
             onStdout: appendStdout,
             onStderr: appendStderr,
             onStatusChange,
           });
         } else {
           const targetLang: "c" | "cpp" = lang === "c" ? "c" : "cpp";
-          await runCppCode(currentCode, targetLang, {
+          await runCppCode(latestCode, targetLang, {
             onStdout: appendStdout,
             onStderr: appendStderr,
             onStatusChange,
@@ -372,17 +508,29 @@ export function setupInteractiveCodeBlocks() {
       }
     };
 
-    // Assembly inspector handler
-    const handleAsm = async () => {
+    const ensureAsmInspector = (): AsmInspectorController => {
       if (!asmInspector) {
-        asmInspector = createAsmInspector(hostWrapper, () =>
-          getCodeText(codeBlock)
-        );
+        asmInspector = createAsmInspector(hostWrapper, {
+          originalCode,
+          getLatestCode: () =>
+            isEditing && editorTextarea ? editorTextarea.value : currentCode,
+          onSourceChange: newCode => {
+            syncCode(newCode, "asm-inspector");
+          },
+          onResetSource: () => {
+            syncCode(originalCode, "asm-inspector");
+          },
+        });
       }
-      if (asmInspector.isOpen()) {
-        asmInspector.close();
-        return;
-      }
+      return asmInspector;
+    };
+
+    // Assembly inspector open/refresh helper (used by Alt+Enter shortcut)
+    const openOrRefreshAsm = async () => {
+      const inspector = ensureAsmInspector();
+      const latestCode =
+        isEditing && editorTextarea ? editorTextarea.value : currentCode;
+      const targetLang: "c" | "cpp" = lang === "c" ? "c" : "cpp";
 
       if (asmBtn) {
         asmBtn.innerHTML = `${SPINNER_ICON}<span>加载汇编...</span>`;
@@ -390,15 +538,23 @@ export function setupInteractiveCodeBlocks() {
       }
 
       try {
-        const currentCode = getCodeText(codeBlock);
-        const targetLang: "c" | "cpp" = lang === "c" ? "c" : "cpp";
-        await asmInspector.open(currentCode, targetLang);
+        await inspector.open(latestCode, targetLang);
       } finally {
         if (asmBtn) {
           asmBtn.innerHTML = `${ASM_ICON}<span class="hidden sm:inline">展示汇编 (RISC-V 64)</span><span class="sm:hidden">汇编</span>`;
           asmBtn.disabled = false;
         }
       }
+    };
+
+    // Assembly inspector button toggle handler
+    const handleAsm = async () => {
+      const inspector = ensureAsmInspector();
+      if (inspector.isOpen()) {
+        inspector.close();
+        return;
+      }
+      await openOrRefreshAsm();
     };
 
     if (lang === "python") {
@@ -411,6 +567,9 @@ export function setupInteractiveCodeBlocks() {
       );
     }
 
+    editActionBtn.addEventListener("click", () => {
+      setBlockEditMode(!isEditing);
+    });
     runBtn.addEventListener("click", handleRun);
     asmBtn?.addEventListener("click", handleAsm);
   }
