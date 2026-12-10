@@ -139,6 +139,38 @@ digraph architecture_space_hierarchy {
 }
 ```
 
+<div class="not-prose my-6 rounded-2xl border border-border/70 bg-surface/60 dark:bg-surface/30 p-4 sm:p-6 shadow-xs overflow-x-auto">
+  <svg viewBox="0 0 720 230" class="w-full h-auto block" role="img" aria-label="同心圆角与去边框流动空间直观对比示例">
+    <defs>
+      <filter id="svg1-soft-shadow" x="-10%" y="-10%" width="125%" height="135%">
+        <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0f172a" flood-opacity="0.08"/>
+        <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.07"/>
+      </filter>
+    </defs>
+    <!-- 左侧反例 -->
+    <rect x="12" y="10" width="332" height="210" rx="16" fill="#fef2f2" stroke="#fca5a5" stroke-width="1" stroke-dasharray="4 3"/>
+    <text x="28" y="34" font-family="sans-serif" font-size="12" font-weight="700" fill="#b91c1c">反例：等圆角 R=16 嵌套 + 盒中套盒硬线</text>
+    <rect x="34" y="48" width="288" height="154" rx="16" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+    <rect x="46" y="60" width="264" height="72" rx="16" fill="#fee2e2" stroke="#ef4444" stroke-width="1.2"/>
+    <text x="178" y="92" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#991b1b">内外同为 R=16px（转角弧线不平行）</text>
+    <text x="178" y="110" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#b91c1c">四角间隙明显变宽，视觉产生挤压感</text>
+    <line x1="46" y1="146" x2="310" y2="146" stroke="#cbd5e1" stroke-width="1.2"/>
+    <rect x="46" y="156" width="264" height="34" rx="16" fill="#f8fafc" stroke="#94a3b8" stroke-width="1"/>
+    <text x="178" y="177" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#475569">多余分隔线 + 内框把页面切得支离破碎</text>
+    <!-- 右侧正例 -->
+    <rect x="376" y="10" width="332" height="210" rx="16" fill="#f0fdf4" stroke="#86efac" stroke-width="1" stroke-dasharray="4 3"/>
+    <text x="392" y="34" font-family="sans-serif" font-size="12" font-weight="700" fill="#15803d">正例：同心圆角 R_out=20 / R_in=8 + 流动留白</text>
+    <rect x="398" y="48" width="288" height="154" rx="20" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" filter="url(#svg1-soft-shadow)"/>
+    <rect x="410" y="60" width="264" height="72" rx="8" fill="#dbeafe"/>
+    <text x="542" y="92" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#1e40af">R_outer (20px) = R_inner (8px) + pad (12px)</text>
+    <text x="542" y="110" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#2563eb">内外弧线同心平行，收口匀称流畅</text>
+    <text x="412" y="154" font-family="sans-serif" font-size="13" font-weight="700" fill="#0f172a">无边框空间层次</text>
+    <text x="412" y="172" font-family="sans-serif" font-size="11" fill="#64748b">去掉内部隔墙线，靠 8px/12px 模数留白呼吸</text>
+    <rect x="594" y="156" width="80" height="30" rx="8" fill="#2563eb"/>
+    <text x="634" y="175" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#ffffff">R = 8px</text>
+  </svg>
+</div>
+
 ---
 
 ## 二、《建筑美术》的观察与表现：光影、透视与自然色调
@@ -235,6 +267,53 @@ digraph art_color_and_elevation {
 }
 ```
 
+<div class="not-prose my-6 rounded-2xl border border-border/70 bg-surface/60 dark:bg-surface/30 p-4 sm:p-6 shadow-xs overflow-x-auto">
+  <svg viewBox="0 0 720 250" class="w-full h-auto block" role="img" aria-label="建筑美术写生环境色中性灰与双光源阴影对比示例">
+    <defs>
+      <filter id="svg2-harsh-shadow" x="-15%" y="-15%" width="140%" height="145%">
+        <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.32"/>
+      </filter>
+      <filter id="svg2-natural-shadow" x="-15%" y="-15%" width="140%" height="150%">
+        <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0f172a" flood-opacity="0.10"/>
+        <feDropShadow dx="0" dy="12" stdDeviation="12" flood-color="#0f172a" flood-opacity="0.09"/>
+      </filter>
+    </defs>
+    <!-- 左侧：死黑死灰对比 -->
+    <rect x="12" y="10" width="332" height="230" rx="16" fill="#ffffff" stroke="#cccccc" stroke-width="1"/>
+    <text x="28" y="34" font-family="sans-serif" font-size="12" font-weight="700" fill="#000000">反例：纯白 #FFF + 死灰 #808080 + 纯黑硬影</text>
+    <rect x="34" y="50" width="288" height="124" rx="12" fill="#ffffff" stroke="#cccccc" stroke-width="1" filter="url(#svg2-harsh-shadow)"/>
+    <text x="52" y="80" font-family="sans-serif" font-size="14" font-weight="700" fill="#000000">生硬刺眼的卡片标题</text>
+    <text x="52" y="102" font-family="sans-serif" font-size="11" fill="#808080">无色相死灰 #808080 放在彩边旁显脏浊</text>
+    <rect x="52" y="124" width="112" height="32" rx="8" fill="#0000ff"/>
+    <text x="108" y="144" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#ffffff">高纯刺眼纯蓝</text>
+    <rect x="34" y="196" width="66" height="26" rx="4" fill="#ffffff" stroke="#cccccc"/>
+    <rect x="108" y="196" width="66" height="26" rx="4" fill="#cccccc"/>
+    <rect x="182" y="196" width="66" height="26" rx="4" fill="#808080"/>
+    <rect x="256" y="196" width="66" height="26" rx="4" fill="#000000"/>
+    <text x="67" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#333333">#FFFFFF</text>
+    <text x="141" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#333333">#CCCCCC</text>
+    <text x="215" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#ffffff">#808080</text>
+    <text x="289" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#ffffff">#000000</text>
+    <!-- 右侧：含环境色的自然组 -->
+    <rect x="376" y="10" width="332" height="230" rx="16" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="392" y="34" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">正例：注入 225° 冷蓝环境色 + 双光源阴影</text>
+    <rect x="398" y="50" width="288" height="124" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" filter="url(#svg2-natural-shadow)"/>
+    <line x1="410" y1="51" x2="674" y2="51" stroke="#ffffff" stroke-width="1.5"/>
+    <text x="416" y="80" font-family="sans-serif" font-size="14" font-weight="700" fill="#0f172a">温润通透的自然标题 (#0F172A)</text>
+    <text x="416" y="102" font-family="sans-serif" font-size="11" fill="#64748b">含 225° 环境蓝倾向的灰阶，与主色呼吸与共</text>
+    <rect x="416" y="124" width="112" height="32" rx="8" fill="#0284c7"/>
+    <text x="472" y="144" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#ffffff">克制天空蓝 CTA</text>
+    <rect x="398" y="196" width="66" height="26" rx="4" fill="#f8fafc" stroke="#cbd5e1"/>
+    <rect x="472" y="196" width="66" height="26" rx="4" fill="#cbd5e1"/>
+    <rect x="546" y="196" width="66" height="26" rx="4" fill="#64748b"/>
+    <rect x="620" y="196" width="66" height="26" rx="4" fill="#0f172a"/>
+    <text x="431" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#334155">#F8FAFC</text>
+    <text x="505" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#1e293b">#CBD5E1</text>
+    <text x="579" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#ffffff">#64748B</text>
+    <text x="653" y="213" text-anchor="middle" font-family="monospace" font-size="9" fill="#ffffff">#0F172A</text>
+  </svg>
+</div>
+
 ---
 
 ## 三、清华美院的设计哲学与《创意思维与视觉构成》：从形式美到“事理学”
@@ -297,6 +376,47 @@ flowchart LR
    构成课上反复强调：**几何尺子量出来的“中点”，往往不是人眼感受到的“中心”**。
    - 一个向右指的三角形播放图标 `▶`，如果几何居中放在圆圈里，因为三角形重心偏左，肉眼看上去会显得“明显偏左”。必须向右微调 `1px–2px` 才能达到**光学居中**。
    - 同理，圆形和三角形图标的几何外框尺寸相等时，圆形在视觉上会显得比正方形小一圈，因此在图标系统中需要给圆形/三角形适度放大一点视觉溢出量（Overshoot）。
+
+<div class="not-prose my-6 rounded-2xl border border-border/70 bg-surface/60 dark:bg-surface/30 p-4 sm:p-6 shadow-xs overflow-x-auto">
+  <svg viewBox="0 0 720 205" class="w-full h-auto block" role="img" aria-label="光学居中修正与形式美特异法则及接近律实际 UI 示例">
+    <!-- 左半区：几何居中 vs 光学居中 -->
+    <rect x="12" y="10" width="320" height="185" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="28" y="34" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">视觉重心修正：几何居中 vs. 光学居中</text>
+    <!-- 几何居中按钮 -->
+    <circle cx="96" cy="98" r="34" fill="#cbd5e1"/>
+    <line x1="96" y1="56" x2="96" y2="140" stroke="#ef4444" stroke-width="1" stroke-dasharray="3 2"/>
+    <rect x="82" y="82" width="28" height="32" fill="none" stroke="#94a3b8" stroke-width="1" stroke-dasharray="2 2"/>
+    <polygon points="82,82 110,98 82,114" fill="#475569"/>
+    <text x="96" y="156" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#b91c1c">几何外框居中</text>
+    <text x="96" y="172" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#64748b">重心偏左，视觉显“歪”</text>
+    <!-- 光学居中按钮 -->
+    <circle cx="242" cy="98" r="34" fill="#2563eb"/>
+    <line x1="242" y1="56" x2="242" y2="140" stroke="#93c5fd" stroke-width="1" stroke-dasharray="3 2"/>
+    <polygon points="232,82 260,98 232,114" fill="#ffffff"/>
+    <text x="242" y="156" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#15803d">光学重心居中 (+4px)</text>
+    <text x="242" y="172" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#64748b">向右微调，视觉端正稳固</text>
+    <!-- 右半区：特异法则与接近律 -->
+    <rect x="352" y="10" width="356" height="185" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="368" y="34" font-family="sans-serif" font-size="12" font-weight="700" fill="#0f172a">特异法则（唯一焦点）+ 接近律（以距代线）</text>
+    <rect x="372" y="54" width="316" height="122" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="388" y="76" font-family="sans-serif" font-size="11" font-weight="600" fill="#0f172a">文章标题</text>
+    <rect x="388" y="83" width="180" height="22" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="396" y="98" font-family="sans-serif" font-size="10" fill="#475569">输入标题...（标签与框间距仅 6px）</text>
+    <text x="580" y="96" font-family="sans-serif" font-size="9" fill="#2563eb">← 组内距 6px</text>
+    <!-- 组间距 20px -->
+    <line x1="388" y1="108" x2="388" y2="128" stroke="#16a34a" stroke-width="1.5"/>
+    <text x="396" y="122" font-family="sans-serif" font-size="9" fill="#15803d">组间距 20px（无需加横线即自动分组）</text>
+    <!-- 操作按钮组：3 弱 + 1 特异 -->
+    <rect x="388" y="132" width="52" height="28" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="414" y="150" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#64748b">取消</text>
+    <rect x="448" y="132" width="52" height="28" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="474" y="150" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#64748b">存草稿</text>
+    <rect x="508" y="132" width="52" height="28" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="534" y="150" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#64748b">预览</text>
+    <rect x="580" y="132" width="90" height="28" rx="7" fill="#2563eb"/>
+    <text x="625" y="150" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="600" fill="#ffffff">发布文章 (特异)</text>
+  </svg>
+</div>
 
 ### 4. 色彩构成与现代感知色彩空间（OKLCH）
 
@@ -551,6 +671,61 @@ Apple 的 HIG 横跨 iOS、macOS 与 visionOS，其最核心的三条哲学基�
 | **Adobe Spectrum** | 隐退在中立暗室里的精密画架 | **零色相偏置中性灰**（防环境色干扰画布调色） | 精细多密度变体（Desktop 紧凑 vs. Touch 宽松） | **《建筑美术》色彩同时对比隔离 + 人体工程学** |
 | **Ant Design** | 东方“自然与确定性”的有序工作台 | **亮暖微退、暗冷微补**的色相偏移调色算法 | 中文方块字优化行高 + 稳固清晰的 B 端边界预期 | **清华美院“事理学” + 水彩冷暖调色法则** |
 | **Geist / Linear / Nothing** | 建筑图纸 / 微光仪器 / 机械点阵 | 极致黑白灰、微弱径向光晕或红黑白三原色对比 | 1px 细线网格、点阵几何基本形与键盘流微交互 | **《视觉构成》点线面纯粹形式美 + 少即是多** |
+
+<div class="not-prose my-6 rounded-2xl border border-border/70 bg-surface/60 dark:bg-surface/30 p-4 sm:p-6 shadow-xs overflow-x-auto">
+  <svg viewBox="0 0 720 215" class="w-full h-auto block" role="img" aria-label="四大设计语言典型组件外观与材质轮廓直观对比">
+    <defs>
+      <linearGradient id="svg4-hig-bg" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#dbeafe"/>
+        <stop offset="50%" stop-color="#fae8ff"/>
+        <stop offset="100%" stop-color="#fef3c7"/>
+      </linearGradient>
+      <linearGradient id="svg4-fluent-rim" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+        <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0.8"/>
+      </linearGradient>
+    </defs>
+    <!-- 1. Material 3 -->
+    <rect x="10" y="12" width="164" height="190" rx="22" fill="#eef2ff" stroke="#e0e7ff" stroke-width="1"/>
+    <text x="24" y="36" font-family="sans-serif" font-size="11" font-weight="700" fill="#312e81">Material 3 (M3)</text>
+    <text x="24" y="52" font-family="sans-serif" font-size="9.5" fill="#4338ca">HCT 环境染底 + 胶囊</text>
+    <rect x="24" y="66" width="136" height="60" rx="16" fill="#e0e7ff"/>
+    <text x="36" y="90" font-family="sans-serif" font-size="10.5" font-weight="600" fill="#1e1b4b">Surface High</text>
+    <text x="36" y="108" font-family="sans-serif" font-size="9.5" fill="#4338ca">同色相明度阶差</text>
+    <rect x="24" y="146" width="74" height="32" rx="16" fill="#4f46e5"/>
+    <text x="61" y="166" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="600" fill="#ffffff">Pill</text>
+    <rect x="116" y="138" width="44" height="44" rx="14" fill="#c7d2fe"/>
+    <text x="138" y="165" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="700" fill="#312e81">+</text>
+    <!-- 2. Apple HIG -->
+    <rect x="188" y="12" width="164" height="190" rx="24" fill="url(#svg4-hig-bg)"/>
+    <rect x="200" y="24" width="140" height="166" rx="18" fill="#ffffff" fill-opacity="0.72" stroke="#ffffff" stroke-opacity="0.9" stroke-width="1.2"/>
+    <text x="214" y="46" font-family="sans-serif" font-size="11" font-weight="700" fill="#0f172a">Apple HIG</text>
+    <text x="214" y="62" font-family="sans-serif" font-size="9.5" fill="#475569">光学玻璃 + Squircle</text>
+    <text x="214" y="94" font-family="sans-serif" font-size="11" font-weight="600" fill="#0f172a">Vibrancy 混色</text>
+    <text x="214" y="110" font-family="sans-serif" font-size="9.5" fill="#475569">零硬分隔线 · 留白</text>
+    <rect x="214" y="146" width="112" height="30" rx="15" fill="#007aff"/>
+    <text x="270" y="165" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="600" fill="#ffffff">Continue</text>
+    <!-- 3. Microsoft Fluent 2 -->
+    <rect x="366" y="12" width="164" height="190" rx="8" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1"/>
+    <text x="380" y="36" font-family="sans-serif" font-size="11" font-weight="700" fill="#111827">Fluent 2</text>
+    <text x="380" y="52" font-family="sans-serif" font-size="9.5" fill="#4b5563">Mica 肌理 + 顶部光边</text>
+    <rect x="380" y="66" width="136" height="68" rx="6" fill="#ffffff" stroke="url(#svg4-fluent-rim)" stroke-width="1.2"/>
+    <rect x="380" y="76" width="3" height="20" rx="1.5" fill="#0067c0"/>
+    <text x="392" y="90" font-family="sans-serif" font-size="10.5" font-weight="600" fill="#111827">聚焦指示条</text>
+    <text x="392" y="108" font-family="sans-serif" font-size="9.5" fill="#6b7280">Reveal 掠射描边</text>
+    <rect x="380" y="148" width="136" height="30" rx="5" fill="#0067c0"/>
+    <text x="448" y="167" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="600" fill="#ffffff">Apply Action</text>
+    <!-- 4. IBM Carbon -->
+    <rect x="544" y="12" width="164" height="190" rx="0" fill="#f4f4f4" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="558" y="36" font-family="sans-serif" font-size="11" font-weight="700" fill="#161616">IBM Carbon</text>
+    <text x="558" y="52" font-family="sans-serif" font-size="9.5" fill="#525252">2x Grid + 0px 锐角</text>
+    <rect x="558" y="66" width="136" height="68" rx="0" fill="#ffffff" stroke="#e0e0e0" stroke-width="1"/>
+    <text x="570" y="88" font-family="sans-serif" font-size="9.5" fill="#525252">THROUGHPUT</text>
+    <text x="570" y="114" font-family="monospace" font-size="18" font-weight="700" fill="#161616">99.98%</text>
+    <rect x="558" y="148" width="136" height="32" rx="0" fill="#0f62fe"/>
+    <text x="570" y="168" font-family="sans-serif" font-size="10" font-weight="600" fill="#ffffff">Deploy →</text>
+  </svg>
+</div>
 
 ---
 
