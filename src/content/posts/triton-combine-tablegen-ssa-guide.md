@@ -1,6 +1,7 @@
 ---
 author: hqu-little-boy
 pubDatetime: 2026-12-12T15:21:00Z
+modDatetime: 2026-12-12T15:47:00Z
 title: Triton 源码精读：从 TableGen 和 SSA 读懂 Combine.cpp 的六类优化
 featured: false
 draft: false
@@ -105,7 +106,20 @@ flowchart TD
 
 现在仍有两条操作。收益在于少了一次指针运算；若两个偏移都是常量，整数加法还可以在编译时算完。
 
-### 从零读 TableGen
+### 2.1 先分清眼前是哪一种语言
+
+打开 `Combine.td`，最难的地方是同一行里混着三个层次的语法。先把下面四行并排看，它们描述的是同一类操作，却在回答不同的问题：
+
+| 看到的写法 | 在哪里出现 | 读成什么 |
+| --- | --- | --- |
+| `def TT_AddPtrOp : TT_Op<"addptr", ...>` | `TritonOps.td` | 定义一种操作，它有哪些输入、结果和约束？ |
+| `(TT_AddPtrOp $ptr, $idx0)` | `Combine.td` 的源模式 | 我想找这种操作的一次出现，给两个输入起什么名字？ |
+| `%inner = tt.addptr %p, %a` | 用户程序的 IR | 这一次计算具体用了哪两个值？ |
+| `inner.getOffset()` | 编译器的 C++ | 我已经拿到这条操作，如何取出偏移？ |
+
+遇到陌生符号，可以先问它属于哪一列。比如在 C++ 里搜索一个叫 `TT_AddPtrOp` 的类很可能走错方向：它是 TableGen 的记录名，生成的 C++ 类名是 `mlir::triton::AddPtrOp`，IR 中打印的是 `tt.addptr`。
+
+### 2.2 从 class、def 到一条具体记录
 
 **TableGen** 是 LLVM 用来描述结构化记录并生成代码的语言，源文件后缀是 `.td`。先看一个与编译无关的例子：
 
@@ -119,7 +133,30 @@ def Small : Tile<16, 32>;
 
 `class` 定义记录的结构，`def` 定义具体记录，冒号表示继承，尖括号传参数，分号结束定义。`Small.Rows` 是 16。这里没有在 GPU 上创建任何对象。
 
-MLIR 用这套语言实现了 **DRR**（Declarative Rewrite Rules，声明式重写规则）。`Pat` 是 [PatternBase.td](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/IR/PatternBase.td) 定义的类，不是关键字。下面是 Triton 规则，调整了换行：
+如果有 `llvm-tblgen`，把例子存成 `tile.td`，运行 `llvm-tblgen -print-records tile.td`。在输出的 `Defs` 部分能看到如下内容（略去注释）：
+
+```text
+def Small {
+  int Rows = 16;
+  int Cols = 32;
+}
+```
+
+`rows`、`cols` 是构造记录时使用的形参，`Rows`、`Cols` 是最终留在记录上的字段。调用 `-print-records` 就像看一张已经填好的表。换一个代码生成器读取这张表，就可以生成别的东西。**记录描述数据，读取记录的程序决定怎么用它。**
+
+再来看 Triton 文件开头的三行：
+
+```text
+include "mlir/Dialect/Arith/IR/ArithOps.td"
+include "triton/Dialect/Triton/IR/TritonOps.td"
+include "mlir/IR/PatternBase.td"
+```
+
+它们分别带来算术操作的定义、Triton 操作的定义，以及 MLIR 的 **DRR**（Declarative Rewrite Rules，声明式重写规则）基础设施。TableGen 自身认识 `class`、`def`、`dag`、`list`，但并不知道什么是指针加法，也不知道要把哪个结果替换成哪个结果。看不懂某个名字时，先沿这三条 `include` 找到定义。
+
+### 2.3 第一遍只划分参数，不读括号内部
+
+下面是 Triton 的规则，调整了换行。试着先用手遮住每对括号里的内容，只找最外层的逗号：
 
 ```text
 defvar DefOverflow = ConstantEnumCase<Arith_IntegerOverflowAttr, "none">;
@@ -132,7 +169,62 @@ def CombineAddPtrPattern : Pat<
 >;
 ```
 
-**第一个参数：找什么？** 圆括号表示 `dag`（有向无环图）表达式，操作名在前，参数跟在后面。把 `(Add (Mul $a, $b), $c)` 读成 `Add(Mul(a,b),c)`。嵌套表示内层结果流进外层输入，不要求两行代码相邻，也不是说一个操作的代码块里装着另一个操作。
+```text
+def CombineAddPtrPattern : Pat<
+    ( ... ),     // 一个 dag
+    ( ... ),     // 一个 dag
+    [ ( ... ) ], // 一个列表，含一个 dag
+    [ ( ... ) ]  // 另一个列表，含一个 dag
+>;
+```
+
+怎么知道这四个位置各是什么意思？不要猜，直接去 [PatternBase.td](https://github.com/llvm/llvm-project/blob/b010a18d2b648cab83c83967ff26b8fde11acdc6/mlir/include/mlir/IR/PatternBase.td) 看 `Pat` 的形参。下面以本机 MLIR 23 的定义为例：
+
+```text
+class Pat<dag pattern, dag result, list<dag> preds = [],
+  list<dag> supplemental_results = [],
+  dag benefitAdded = (addBenefit 0)> :
+  Pattern<pattern, [result], preds, supplemental_results, benefitAdded>;
+```
+
+把它当成刚才的 `Tile`，逐个代入：
+
+| 形参类型和名字 | 这里传入的值 | 生成器怎样使用 |
+| --- | --- | --- |
+| `dag pattern` | 外层 `TT_AddPtrOp:$src` | 从哪个根开始，沿哪些边匹配 |
+| `dag result` | 外层 `TT_AddPtrOp:$dest` | 用什么结果替换根 |
+| `list<dag> preds` | 含 `Constraint` 的列表 | 额外检查，任一不满足就放弃 |
+| `list<dag> supplemental_results` | 含 `CopyDiscardableAttrs` 的列表 | 新结果造好后，替换旧根前做什么 |
+| `dag benefitAdded` | 没有写，取默认 `(addBenefit 0)` | 调整规则收益值 |
+
+最后一行 `Pattern<pattern, [result], ...>` 解释了为什么同时存在 `Pat` 和 `Pattern`：基类接收结果模式的列表，`Pat` 替我们把一个结果模式包成列表。**一个结果模式不等于只创建一条操作。** 本例第二个参数里嵌套着整数加法，总共要创建两条操作。
+
+收益值（Benefit）是驱动器给竞争规则排序的权重，不是节省的时钟周期。这里源模式有两个操作，默认收益为 2，再加 0 仍是 2。稍后我们会在生成的构造函数里看到这个 2。
+
+### 2.4 第二遍读源模式：谁使用了谁的结果？
+
+TableGen 的 `dag` 是描述有向无环图的值类型。圆括号里的第一个名字叫操作符，**它和第一个参数之间没有逗号**，其余参数用逗号分开。先用假想的 `Add` 和 `Mul` 练习：
+
+| 前缀写法 | 改写成函数调用的样子 | 乘法结果用在哪里 |
+| --- | --- | --- |
+| `(Add $a, $b)` | `Add(a,b)` | 没有乘法 |
+| `(Add (Mul $a, $b), $c)` | `Add(Mul(a,b),c)` | 加法的第 0 个输入 |
+| `(Add $a, (Mul $b, $c))` | `Add(a,Mul(b,c))` | 加法的第 1 个输入 |
+
+这种翻译只是读法，TableGen 没有真的调用 `Add()`。类似地，把源模式缩进到每行一个输入：
+
+```text
+(TT_AddPtrOp:$src                 // 根：外层 addptr
+    (TT_AddPtrOp $ptr, $idx0),    // 根的第 0 个输入：另一条 addptr 的结果
+    $idx1)                        // 根的第 1 个输入：这次偏移
+```
+
+这里有两个不同的阅读方向：
+
+1. **从内向外读计算。** 先算 `inner = addptr(ptr, idx0)`，再算 `src = addptr(inner, idx1)`。
+2. **从外向内读匹配。** 驱动器先给出外层 `op0`。取它的第 0 个输入，反查定义者 `op1`。若不存在定义者，或定义者不是 `tt.addptr`，立即失败。
+
+括号嵌套描述的是 SSA 数据依赖，不要求两条操作相邻，也不表示 `op1` 在 `op0` 的代码块里。甚至 `op0` 这个编号都是按匹配视角命名的：它是**后**算出来的外层操作。
 
 ```dot
 digraph Rewrite {
@@ -163,11 +255,106 @@ digraph Rewrite {
 | `$src` | `%out` | 旧根的结果，不是 `%inner` |
 | `$dest` | `%new` | 重写中新建的结果 |
 
-**第二个参数：造什么？** 同样的括号在结果位置意味着创建操作。先创建 `arith.addi`，再把结果交给 `tt.addptr`。`defvar` 定义的 `DefOverflow` 是一个固定枚举**属性**（Attribute，即附在操作上的静态信息），不是第三个待相加的数。
+### 2.5 这两个输入为什么一个是指针，一个是偏移？
+
+只看 `$ptr` 的名字没法证明它一定是指针。把它换成 `$banana` 并一致地修改引用，匹配含义并不会变。真正规定参数位置的是 **ODS**（Operation Definition Specification，操作定义规范）。它也是用 TableGen 写的。打开 [TritonOps.td 第 196 行](https://github.com/triton-lang/triton/blob/73126ea7149a/include/triton/Dialect/Triton/IR/TritonOps.td#L196-L209)，把暂时无关的特征列表折叠起来：
+
+```text
+def TT_AddPtrOp : TT_Op<"addptr", /* 省略特征列表 */ ...> {
+    let arguments = (ins TT_PtrLike:$ptr, TT_IntLike:$offset);
+    let results = (outs TT_PtrLike:$result);
+    let assemblyFormat = "$ptr `,` $offset attr-dict `:` type($result) `,` type($offset)";
+    let hasFolder = 1;
+}
+```
+
+`let` 为继承的字段设置值。`ins`、`outs` 是描述输入、输出列表的 DAG 操作符。`TT_PtrLike` 和 `TT_IntLike` 限制可接受的类型，分别对应指针类和整数类；`:$ptr`、`:$offset` 是给这两个位置起的**接口名**。因此同一个类可以提供 `getPtr()` 和 `getOffset()`。
+
+`assemblyFormat` 是打印、解析文本 IR 的格式说明。反引号围住字面标点，`attr-dict` 放尚未单独打印的属性，`type(...)` 打印类型。把这一行和实际 IR 对齐：
+
+```text
+格式：$ptr  `,`  $offset  attr-dict  `:`  type($result)  `,`  type($offset)
+实例：%p     ,   %a                   :   !tt.ptr<f32>    ,   i32
+```
+
+空的属性字典不显示。`hasFolder = 1` 表示这个操作提供折叠接口，并没有说“任何两个 addptr 都能折叠”。本节讨论的组合规则在另一个文件里，触发条件也不同。
+
+注意三个作用域：ODS 的 `$offset` 属于操作定义；DRR 的 `$idx0` 与 `$idx1` 属于这一条重写规则；IR 的 `%a` 与 `%b` 属于正在编译的程序。**同一个 ODS 输入位置，可以在规则的不同节点上绑定到不同的值。**
+
+```dot
+digraph Bindings {
+  node [shape=box, style=rounded];
+  schema [label="ODS：TT_AddPtrOp 的输入组 1\noffset / getOffset()"];
+  inner [label="内层 op1\n规则名 $idx0"];
+  outer [label="外层 op0\n规则名 $idx1"];
+  a [label="本次匹配的 %a", shape=ellipse];
+  b [label="本次匹配的 %b", shape=ellipse];
+  schema -> inner [label="用在内层"];
+  schema -> outer [label="用在外层"];
+  inner -> a; outer -> b;
+}
+```
+
+那 `TT_AddPtrOp:$src` 中的冒号呢？它命名的是这个节点，不会让 `tt.addptr` 多出一个输入。内层没有写 `:$inner`，因为规则不需要再次按名引用它。匹配器仍然得找到这条操作，才能拿到 `$ptr` 和 `$idx0`。
+
+### 2.6 第三遍读结果模式：为何两个操作数后面还有一项？
+
+```text
+(TT_AddPtrOp:$dest
+    $ptr,
+    (Arith_AddIOp $idx0, $idx1, DefOverflow))
+```
+
+同样的括号在结果位置意味着创建操作。这里 `$ptr` 是**复用**刚才捕获的值，不是重新分配指针。`$dest` 则在创建新操作时才绑定。按依赖顺序，先造 `arith.addi`，再把它的结果交给 `tt.addptr`。
+
+问题在于：加法只加两个数，为什么 `Arith_AddIOp` 后有三个参数？查 [ArithOps.td](https://github.com/llvm/llvm-project/blob/b010a18d2b648cab83c83967ff26b8fde11acdc6/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td) 时别只读 `def Arith_AddIOp` 那几行；沿冒号找到 `Arith_IntBinaryOpWithOverflowFlags`，可以看到类似下面的输入定义：
+
+```text
+Arguments<(ins
+    Arith_SignlessIntegerOrIndexLike:$lhs,
+    Arith_SignlessIntegerOrIndexLike:$rhs,
+    DefaultValuedAttr<Arith_IntegerOverflowAttr,
+      "::mlir::arith::IntegerOverflowFlags::none">:$overflowFlags)>
+```
+
+前两项是 SSA 操作数。第三项是有默认值的枚举**属性**（Attribute，即附在操作上的静态信息），用来描述整数溢出的语义。规则前面的 `defvar` 给一段可复用的 TableGen 表达式起名：
+
+```text
+defvar DefOverflow = ConstantEnumCase<Arith_IntegerOverflowAttr, "none">;
+```
+
+`ConstantEnumCase` 让生成器构造枚举的固定取值。`DefOverflow` 不带 `$`，因为它不从待匹配的 IR 中捕获。它既不是第三个加数，也不是让程序在运行时计算一个 `overflow` 布尔值。看三种文本形式：
+
+```mlir
+%r0 = arith.addi %a, %b : i32
+%r1 = arith.addi %a, %b overflow<nsw> : i32
+%r2 = arith.addi %a, %b overflow<nuw> : i32
+```
+
+三行都有两个输入。第一行就是本规则要创建的默认形式。
 
 `none` 表示不附加无回绕承诺。普通 `arith.addi` 只保留给定位宽的低位；`nsw` 和 `nuw` 分别承诺不会发生有符号和无符号回绕，违反承诺的结果是 `poison`（会传播的无效值），并不会自动加宽或报运行时错误。**不加承诺也不等于合并就安全**，第三个参数正要检查这一点。
 
-**第三个参数：何时允许？** `[]` 是列表，里面只有一个约束。把匿名的 `Constraint` 单独命名，读起来更清楚：
+### 2.7 第四遍读约束：三个连续的右括号分别关掉什么？
+
+把最难读的一行展开。下面只是排版变化，没有改动符号：
+
+```text
+[                                            // ① 列表开始
+  (                                          // ② 一个约束 DAG
+    Constraint<                              // ③ 临时构造一条约束记录
+      CPred<                                 // ④ 构造一个 C++ 谓词记录
+        "isAddPtrOffsetCombinable($0, $1)"   // ⑤ 字符串内容
+      >                                      // 结束 CPred
+    >                                        // 结束 Constraint
+    $idx0, $idx1                             // 传给该 DAG 操作符的两个实参
+  )
+]
+```
+
+`Constraint<...>` 在这个位置产生一条匿名记录，整个记录充当 DAG 的操作符。`$idx0` **不在** `Constraint<...>` 的尖括号里，它是外层圆括号中的实参。这和 `(TT_AddPtrOp $ptr, $idx0)` 是同一种语法。字符串里面的圆括号则属于未来的 C++ 函数调用，TableGen 不会在这一步调用它。
+
+如果仍觉得嵌套难读，先把匿名记录提取出来，给它起一个名字：
 
 ```text
 def CanCombine : Constraint<CPred<"isAddPtrOffsetCombinable($0, $1)">>;
@@ -177,9 +364,54 @@ def CanCombine : Constraint<CPred<"isAddPtrOffsetCombinable($0, $1)">>;
 
 `CPred` 包装一个 C++ 谓词，即返回真假的表达式。`$0`、`$1` 按**这个约束的实参顺序**替换，分别对应 `$idx0`、`$idx1`，不是根操作的第 0、1 个输入。根的第 0 个输入其实是 `%inner`！
 
-**第四个参数：另外做什么？** 用 `NativeCodeCallVoid` 嵌入不返回结果的 C++ 代码，把旧根上指定的属性迁移到新根。为什么不能从内层复制，第四节会算一遍。`Pat` 还有可省略的额外收益参数，用于调整规则优先级。
+再用一组不对称的数字做追踪。假设 `%a` 是 100，`%b` 是 200。在这次匹配中：
 
-### 字符串里的 C++ 到底从哪里来？
+| 层次 | 位置 0 | 位置 1 |
+| --- | --- | --- |
+| 根操作 `tt.addptr` 的操作数 | `%inner` | `%b` |
+| 约束 DAG 的实参 | `$idx0` | `$idx1` |
+| 谓词字符串里的占位符 | `$0` | `$1` |
+| 生成代码传给函数的 SSA 值 | `%a` | `%b` |
+| 若常量提取成功，得到的整数 | 100 | 200 |
+
+前四行里没有哪一步把字符串拼成 `isAddPtrOffsetCombinable(100, 200)`。生成器工作时还没见过用户程序。它只生成**将来如何取得两个 Value** 的 C++ 表达式，等编译用户程序时才可能读出 100 和 200。
+
+### 2.8 第五遍读附加动作：为什么 $0 又变了？
+
+```text
+[(CopyDiscardableAttrs $src, $dest)]
+```
+
+返回文件头，这次找的是 `def CopyDiscardableAttrs`。下面是实际定义，保留字符串中的转义：
+
+```text
+def CopyDiscardableAttrs: NativeCodeCallVoid<
+  "$1.getOwner()->setDiscardableAttrs(triton::filterDiscardableAttrs($0.getOwner(), "
+  "{\"tt.divisibility\", \"tt.contiguity\", \"tt.constancy\", \"tt.pointee_type\"}))">;
+```
+
+两段相邻的字符串拼成一段 C++ 文本，`\"` 让双引号成为文本内容，最终 C++ 看到的是 `"tt.divisibility"`。这次调用的第 0 个实参是 `$src`，第 1 个实参是 `$dest`。**每个调用单独编号**，前一个 `CPred` 的 `$0` 不会沿用到这里。
+
+```cpp
+// 先把两个占位符用有意义的名字代替
+Operation *oldRoot = srcResult.getOwner();
+Operation *newRoot = destResult.getOwner();
+auto attrs = triton::filterDiscardableAttrs(oldRoot, {
+    "tt.divisibility", "tt.contiguity", "tt.constancy", "tt.pointee_type"});
+newRoot->setDiscardableAttrs(attrs);
+```
+
+先读最内层：`getOwner()` 从操作结果 `OpResult` 找到产生它的操作。`filterDiscardableAttrs` 按允许名单筛选**旧根已经有的**属性，并不会凭空为新根推导四个保证。最外层的 `setDiscardableAttrs` 将筛选结果写到新根上。为什么不从内层复制，第四节会算一遍。
+
+| 扩展点 | 生成代码需要什么 | 本例中的用途 |
+| --- | --- | --- |
+| `CPred` | 可以作为真假条件的表达式 | 决定能否安全合并偏移 |
+| `NativeCodeCall` | 原生 C++ 表达式，通常要消费其返回结果 | 例如为新操作计算一个属性 |
+| `NativeCodeCallVoid` | 不需要拿返回值替换 SSA 结果的动作 | 给已创建的操作设置属性 |
+
+若把属性复制放在匹配阶段，`$dest` 还不存在；若等删除旧根后再执行，`$src` 所属的操作已经失效。第四个参数的位置表达了一个实实在在的生命周期要求。
+
+### 2.9 字符串里的 C++ 到底从哪里来？
 
 [同目录的 CMakeLists.txt](https://github.com/triton-lang/triton/blob/73126ea7149a/lib/Dialect/Triton/Transforms/CMakeLists.txt) 指定了输入、生成器和构建目标：
 
@@ -206,7 +438,204 @@ flowchart TD
 
 如果把字符串里的函数名拼错，TableGen 仍可能成功生成文件，随后 C++ 编译器报“未声明的标识符”。如果有声明却没链接实现，通常会在链接时出错。GPU 不会运行 TableGen，也不会调用这个谓词。
 
-把规则还原成 C++ 伪代码，注意**实际检查顺序是 1 → 3 → 2 → 4**：
+可以把预处理后的文件想象成下面的样子。**编译单元**就是把一个 `.cpp` 的头文件等展开以后，一起交给 C++ 编译器处理的内容。
+
+```cpp
+// 从 DiscardableAttributes.h 看到 filterDiscardableAttrs 的声明
+namespace mlir::triton {
+namespace {
+  bool isAddPtrOffsetCombinable(Value first, Value second) {
+    // 开发者手写的函数体，见第三节
+  }
+  // 从这里开始原本是 #include "TritonCombine.inc"
+  struct CombineAddPtrPattern : public ::mlir::RewritePattern {
+    // 生成的 matchAndRewrite 可以直接调用上面的函数
+  };
+} // 匿名命名空间
+} // namespace mlir::triton
+```
+
+只要调用点能看到正确声明，C++ 并不要求函数体必须写在前面。这里恰好把本地辅助函数的定义放在 `.inc` 之前。`add_public_tablegen_target` 创建生成目标，`TritonTransforms` 对该目标的构建依赖确保在编译 `.cpp` 前已有 `.inc`。**构建顺序**解决文件何时存在，**C++ 名字查找**解决文件展开后能否找到函数，别混为一谈。
+
+### 2.10 动手生成两份输出：先看记录，再看 C++
+
+本节用 Triton `73126ea7149a` 的 `.td` 和 Ubuntu LLVM **23.1.8** 实际运行了下面两个生成器。Triton 自身指定的 LLVM 提交见 [llvm-info.json](https://github.com/triton-lang/triton/blob/73126ea7149a/cmake/llvm-info.json)；这里是独立的代码生成实验，不是用发行版 LLVM 构建了整套 Triton。不同版本的局部变量名、生成接口和诊断文案可能变化。
+
+从 Triton 源码根目录运行。`-I` 提供搜索 `include` 文件的根目录，`-o` 指定输出。两次输入完全相同，只是请求的输出不同：
+
+```bash
+LLVM=/usr/lib/llvm-23   # 换成本机 LLVM 安装目录
+TD=lib/Dialect/Triton/Transforms/Combine.td
+OUT=$(mktemp -d)
+"$LLVM/bin/mlir-tblgen" --version
+"$LLVM/bin/mlir-tblgen" -I include -I "$LLVM/include" \
+  -print-records "$TD" -o "$OUT/records.txt"
+"$LLVM/bin/mlir-tblgen" -I include -I "$LLVM/include" \
+  -gen-rewriters "$TD" -o "$OUT/TritonCombine.inc"
+rg -A 6 '^def CombineAddPtrPattern ' "$OUT/records.txt"
+rg -n 'Match|Rewrite|idx0|idx1|replaceOp' "$OUT/TritonCombine.inc"
+```
+
+第一份输出很适合检查自己对 `Pat` 形参的理解。下面的 `anonymous_942` 和 `anonymous_947` 是这次生成的编号，不应依赖其具体数字：
+
+```text
+def CombineAddPtrPattern {  // Pattern Pat
+  dag sourcePattern = (TT_AddPtrOp:$src (TT_AddPtrOp ?:$ptr, ?:$idx0), ?:$idx1);
+  list<dag> resultPatterns = [(TT_AddPtrOp:$dest ?:$ptr, (Arith_AddIOp ?:$idx0, ?:$idx1, anonymous_942))];
+  list<dag> constraints = [(anonymous_947 ?:$idx0, ?:$idx1)];
+  list<dag> supplementalPatterns = [(CopyDiscardableAttrs ?:$src, ?:$dest)];
+  dag benefitDelta = (addBenefit 0);
+}
+```
+
+此处 `?:$idx0` 里的 `?` 是 TableGen 的未指定值标记，后面仍保留了参数名。它不是说运行时的整数一定未知。`resultPatterns` 已经是列表，`benefitDelta` 已经填好默认值。如果你困惑“为什么原来只有四个参数，生成器却能读到第五项”，答案就在这里。
+
+### 2.11 打开真正的 TritonCombine.inc，按执行顺序跟一次
+
+接下来用同一个例子跟踪第二份输出。下面按生成文件行号节选，部分长行换行、略去诊断和未使用变量标记。不要先从头读模板类型，先在编辑器里搜 `// Match`、`// Rewrite`、`replaceOp` 三个路标。
+
+#### 第 13–23 行：驱动器给了我们什么？
+
+```cpp
+struct CombineAddPtrPattern : public ::mlir::RewritePattern {
+  CombineAddPtrPattern(::mlir::MLIRContext *context)
+      : ::mlir::RewritePattern("tt.addptr", 2, context,
+                               {"arith.addi", "tt.addptr"}) {}
+  ::llvm::LogicalResult matchAndRewrite(::mlir::Operation *op0,
+      ::mlir::PatternRewriter &rewriter) const override {
+    ::mlir::Operation::operand_range idx1(op0->getOperands());
+    ::mlir::Operation::operand_range idx0(op0->getOperands());
+    ::mlir::Operation::operand_range ptr(op0->getOperands());
+    ::mlir::triton::AddPtrOp src;
+    ::llvm::SmallVector<::mlir::Operation *, 4> tblgen_ops;
+```
+
+这里能验证三个猜想：根确实是 `tt.addptr`；刚才算出的收益 2 出现在构造函数里；花括号列出可能生成的两种操作。真正传进 `matchAndRewrite` 的只有一个候选 `op0` 和重写工具，没有人预先把内层操作作为第二个参数传进来。
+
+还有两个容易误读的地方：
+
+- `idx0`、`idx1`、`ptr` 的实际 C++ 类型是 `operand_range`，即一段操作数的视图，不是三个整数，也不是三个裸 `Value`。初始化时它们暂时都指向根的全部输入，**后续赋值才完成绑定**。
+- `src` 的存储类型是 `AddPtrOp`，不是一个名为 `src` 的 `Value` 变量。前面把 `$src` 读成 `%out` 便于推理；真正生成代码时，生成器保存操作包装对象，在需要结果的位置再取出结果。
+
+#### 第 25–46 行：一对嵌套括号怎样变成一次反向查询？
+
+```cpp
+tblgen_ops.push_back(op0);
+auto castedOp0 = ::llvm::dyn_cast<::mlir::triton::AddPtrOp>(op0);
+src = castedOp0;
+{
+  auto *op1 = (*castedOp0.getODSOperands(0).begin()).getDefiningOp();
+  // 此处省略：若 op1 为空，报告没有定义该输入的操作并返回
+  auto castedOp1 = ::llvm::dyn_cast<::mlir::triton::AddPtrOp>(op1);
+  // 此处省略：若类型不是 AddPtrOp，报告类型不匹配并返回
+  ptr = castedOp1.getODSOperands(0);
+  idx0 = castedOp1.getODSOperands(1);
+  tblgen_ops.push_back(op1);
+}
+idx1 = castedOp0.getODSOperands(1);
+```
+
+最难读的那一行可以一刀一刀切开：
+
+```cpp
+auto group = castedOp0.getODSOperands(0); // 第 0 组输入，本例只有 %inner
+auto it = group.begin();                  // 指向组首的迭代器
+mlir::Value outerPtr = *it;               // 解引用，取出 %inner
+mlir::Operation *op1 = outerPtr.getDefiningOp(); // 找到产生 %inner 的操作
+```
+
+为什么不直接返回 `Value`？ODS 支持可选输入和可变数量输入，一个逻辑位置可能对应零个、一个或多个实际操作数，所以通用生成器使用“组”。本例 ODS 明确规定每组恰有一个值，才可以直接解引用组首。不要对任意可选组照抄这个写法。
+
+沿着调试器走，应该出现这张表：
+
+| 停在哪条语句之后 | 现在能确定什么 |
+| --- | --- |
+| `src = castedOp0` | `src` 包装产生 `%out` 的外层操作 |
+| `op1 = ...getDefiningOp()` | `op1` 指向产生 `%inner` 的操作，此时还未验证类型 |
+| `castedOp1` 检查通过 | 内层确实是 `tt.addptr`，可以按其 ODS 取输入 |
+| `ptr = ...` | `ptr` 是只含 `%p` 的范围 |
+| `idx0 = ...` | `idx0` 是只含 `%a` 的范围 |
+| `idx1 = ...` | `idx1` 是只含 `%b` 的范围 |
+
+#### 第 47–51 行：字符串终于成了函数调用
+
+```cpp
+if (!((isAddPtrOffsetCombinable((*idx0.begin()), (*idx1.begin()))))) {
+  return rewriter.notifyMatchFailure(op0, [&](::mlir::Diagnostic &diag) {
+    diag << "entities 'idx0, idx1' failed to satisfy constraint: ''";
+  });
+}
+```
+
+现在能精确回答文章开头的问题：`$0` 替换成 `(*idx0.begin())`，`$1` 替换成 `(*idx1.begin())`。两个表达式各自从范围中取出一个 SSA 值。字符串中的函数名原样留下，真正检查整数位宽的是手写 C++。`notifyMatchFailure` 让驱动器有机会记录未匹配原因，不是说用户写的 IR 一定非法。
+
+```mermaid
+flowchart TD
+  A[候选根 op0 是 addptr] --> B{第 0 个输入有定义操作吗}
+  B -->|没有| X[结构失败：可能是块参数]
+  B -->|有| C{定义操作也是 addptr 吗}
+  C -->|不是| Y[结构失败：生产者类型不同]
+  C -->|是| D[绑定 ptr、idx0、idx1]
+  D --> E{偏移可以安全合并吗}
+  E -->|否| Z[约束失败：例如 i32 加法溢出]
+  E -->|是| F[进入 Rewrite 创建新操作]
+```
+
+#### 第 53–76 行：为什么先造加法，后造指针？
+
+代码先用 `getFusedLoc` 合并两条旧操作的源位置，便于后面诊断“这条新操作来自哪里”。然后进入两个独立的花括号作用域，里面都叫 `tblgen_values`，但它们是两个不同的临时列表。`SmallVector<T, 4>` 是小规模时能就地保存元素的动态数组，4 不是输入数量上限。
+
+```cpp
+// 第一段：Arith_AddIOp $idx0, $idx1, DefOverflow
+::llvm::SmallVector<::mlir::Value, 4> tblgen_values;
+::mlir::arith::AddIOp::Properties tblgen_props;
+tblgen_values.push_back((*idx0.begin()));
+tblgen_values.push_back((*idx1.begin()));
+// 此处略去长类型转换：将 IntegerOverflowFlags::none 写入
+// tblgen_props.overflowFlags
+tblgen_AddIOp_0 = ::mlir::arith::AddIOp::create(
+    rewriter, odsLoc, tblgen_values, tblgen_props);
+```
+
+只有两个 `push_back`。第三个 DAG 参数进了 `Properties`（操作固有字段的存储结构），没有进入 SSA 操作数列表。这就是 2.6 节从 ODS 推断的结论。
+
+```cpp
+// 第二段：TT_AddPtrOp:$dest $ptr, (Arith_AddIOp ...)
+::llvm::SmallVector<::mlir::Value, 4> tblgen_values;
+::mlir::triton::AddPtrOp::Properties tblgen_props;
+tblgen_values.push_back((*ptr.begin()));
+tblgen_values.push_back((*tblgen_AddIOp_0.getODSResults(0).begin()));
+::llvm::SmallVector<::mlir::Type, 4> tblgen_types;
+for (auto v: castedOp0.getODSResults(0)) {
+  tblgen_types.push_back(v.getType());
+}
+dest = ::mlir::triton::AddPtrOp::create(
+    rewriter, odsLoc, tblgen_types, tblgen_values, tblgen_props);
+```
+
+在源模式中，括号嵌套生成了 `getDefiningOp()`；在结果模式中，同样的嵌套生成了 `getODSResults(0)` 再 `push_back`。前者查已有的边，后者接一条新边。`tblgen_types` 取自旧根的结果类型，而不是 `arith.addi` 的整数类型。
+
+#### 第 78–84 行：属性复制时，$src 到底是什么？
+
+```cpp
+for (auto v: ::llvm::SmallVector<::mlir::Value, 4>{ dest.getODSResults(0) }) {
+  tblgen_repl_values.push_back(v);
+}
+(*dest.getODSResults(0).begin()).getOwner()->setDiscardableAttrs(
+    triton::filterDiscardableAttrs(
+        (*src.getODSResults(0).begin()).getOwner(),
+        {"tt.divisibility", "tt.contiguity", "tt.constancy", "tt.pointee_type"}));
+rewriter.replaceOp(op0, tblgen_repl_values);
+return ::mlir::success();
+```
+
+这里出现一个看似绕远的往返：`src` 已经包装了操作，为什么先取结果，再 `getOwner()` 回去？因为 DRR 在这个原生调用的参数位置展开的是**结果表达式**，而 `filterDiscardableAttrs` 需要的却是**操作指针**。前半段由生成器补上，后半段 `.getOwner()` 是 Triton 作者写进 `.td` 的。把两种来源在心里分开，就不难读了。
+
+最后还有一个 `populateWithGenerated` 辅助函数，可以批量注册生成的规则。文件里有这个函数，不等于 Pass 一定调用了它。本文版本的 `runOnOperation()` 使用的是显式的 `patterns.add<CombineAddPtrPattern>(context)`。
+
+### 2.12 收起生成器细节，自己写一遍
+
+把范围、临时数组、源位置和诊断隐藏后，下面是便于记忆的 C++ 伪代码。**实际执行顺序是第 1 个参数 → 第 3 个 → 第 2 个 → 第 4 个 → 替换根**：
 
 ```cpp
 auto inner = root.getPtr().getDefiningOp<AddPtrOp>();
@@ -224,6 +653,100 @@ return success();
 ```
 
 `rewriter` 是记录 IR 改动并通知驱动器的工具。这里只替换外层根。如果另一个 `tt.load` 还在用 `%inner`，内层必须留下。这与后文直接修改原有读取操作的限制不同。
+
+### 2.13 两个最小实验：哪些错误由谁发现？
+
+复制 `Combine.td` 到刚才的临时目录，每次只改一处。用副本做实验，不要改生成的 `.inc`，下一次构建会覆盖它。
+
+```bash
+cp "$TD" "$OUT/Probe.td"
+# 用编辑器改 Probe.td 后，每次重新运行下面两行
+"$LLVM/bin/mlir-tblgen" -I include -I "$LLVM/include" \
+  -gen-rewriters "$OUT/Probe.td" -o "$OUT/Probe.inc" && \
+  rg 'isAddPtrOffsetCombinable' "$OUT/Probe.inc"
+```
+
+**实验 A：只把约束末尾的 `$idx0, $idx1` 换成 `$idx1, $idx0`。** 不改源模式，也不改字符串。两次生成结果中，函数调用分别是：
+
+```cpp
+isAddPtrOffsetCombinable((*idx0.begin()), (*idx1.begin()))
+isAddPtrOffsetCombinable((*idx1.begin()), (*idx0.begin()))
+```
+
+这次检查碰巧是对称的，交换参数未必会改变最终 IR。只比较优化结果很容易误以为没有变化，对比 `.inc` 就能看见位置替换确实发生了。
+
+**实验 B：恢复原文件，只把约束的第二个实参写成 `$typo`。** 这次生成器直接报错：
+
+```text
+error: referencing unbound symbol 'typo'
+```
+
+`$typo` 从未被源模式捕获，生成器没法替它写出取值表达式。对比前面提到的 C++ 函数名拼错：一个是生成器认识的符号，一个只是字符串里的文本。两者都叫“名字写错了”，排查入口完全不同。
+
+| 现象 | 先看什么 |
+| --- | --- |
+| 找不到 `TritonOps.td` | `-I` 应指向包含 `triton/` 的目录，而不是直接指向 `IR/` |
+| `Variable not defined` | 检查 `.td` 中 `def` 后的记录名、是否漏 `include` |
+| `referencing unbound symbol` | 检查源模式绑定和后续引用的拼写 |
+| `.inc` 已生成，编译 C++ 时找不到函数 | 检查 `.inc` 展开位置、头文件声明、命名空间 |
+| 程序能编译，但规则始终不触发 | 检查是否注册、根操作类型、实际生产者、约束失败点 |
+
+### 2.14 换一道题：不创建任何操作的 DRR 怎么读？
+
+只读一条规则，很容易把 `TT_AddPtrOp` 的偶然写法当成通用语法。下面换一条只需要 MLIR 自带算术方言的练习。`arith.select %c, %x, %y` 在条件为真时选择 `%x`，否则选择 `%y`。现在假定条件是正常的布尔值，且两侧都是同一个 `%x`。试着先预测这条模式会生成几个操作：
+
+```text
+include "mlir/IR/PatternBase.td"
+include "mlir/Dialect/Arith/IR/ArithOps.td"
+
+def FoldSelectSame : Pat<
+  (SelectOp $cond, $x, $x),
+  (replaceWithValue $x)
+>;
+```
+
+存成 `same.td` 后运行 `"$LLVM/bin/mlir-tblgen" -I "$LLVM/include" -gen-rewriters same.td`。这里有三个新细节：
+
+1. 在本次 MLIR 23 安装中，`arith.select` 的记录名就是 `SelectOp`。按 `Arith_AddIOp` 的形式猜成 `Arith_SelectOp` 会报 `Variable not defined`。遇到这种错误，去 `ArithOps.td` 搜 `"select"`，看 `def` 后究竟写了什么。
+2. 同一源模式中两个操作数位置都写 `$x`，不是“第二个覆盖第一个”。生成器给第二个捕获起了内部名字 `x0`，并额外生成一次相等检查。
+3. `replaceWithValue` 是 DRR 的特殊指令，表示直接复用既有 SSA 值。结果位置有一个 DAG，并不表示一定要创建新操作。
+
+这是实际生成代码中的关键几行：
+
+```cpp
+x = castedOp0.getODSOperands(1);
+x0 = castedOp0.getODSOperands(2);
+if (!(*x.begin() == *x0.begin())){
+  return rewriter.notifyMatchFailure(op0, [&](::mlir::Diagnostic &diag) {
+    diag << "Operands 'x' and 'x0' must be equal";
+  });
+}
+```
+
+```mlir
+%a = arith.constant 7 : i32
+%b = arith.constant 7 : i32
+%s0 = arith.select %c, %a, %a : i32
+%s1 = arith.select %c, %a, %b : i32
+```
+
+在这份还没有消除重复常量的 IR 上，`%s0` 满足身份检查，`%s1` 不满足。两个常量的数值相同，定义却不同。如果其他 Pass 先让它们共享同一个定义，匹配结果又会变化。这个实验只验证生成机制；要把练习作为正式优化，还需考虑条件为 `poison` 时的语义以及方言已提供的折叠规则。
+
+### 2.15 拿到下一份 .td 的阅读清单
+
+| 遇到的写法 | 在纸上做什么 |
+| --- | --- |
+| `def Foo : Bar<...>` | 找到 `class Bar`，把实参与形参逐项对齐 |
+| `let arguments = (ins ...)` | 按顺序标出每一组是操作数还是静态属性 |
+| `let results = (outs ...)` | 标出结果数量与类型，不假定每个节点只有一个结果 |
+| `(AOp:$r (BOp $x), $y)` | 先画 `B → A`，再从 A 的第 0 个输入逆向追踪 |
+| 同名 `$x` 多次出现 | 区分源模式的重复绑定、结果模式的复用和字符串内的位置替换 |
+| `[(Constraint<CPred<...>> ...)]` | 暂时给匿名记录起名，再用实参表替换 `$0`、`$1` |
+| `NativeCodeCallVoid` | 找出调用时哪些节点已经创建、哪些还不能删除 |
+| `Pat` 与 `Pattern` | 看结果模式是一个 DAG 还是列表，别按新操作数量猜 |
+| `#include "...inc"` | 反查 CMake 的生成选项，确认自己在看操作定义还是重写规则 |
+
+现在还剩一个问题：生成文件已经把 `%a`、`%b` 交给手写谓词了，可它们是 `Value`，并不是可以直接相加的 C++ 整数。接下来跟进函数体，看它怎样一步步取得位模式。
 
 ## 三、读懂 GetConstantIntValue：从一个值追到它的整数位模式
 
@@ -252,7 +775,7 @@ std::optional<llvm::APInt> GetConstantIntValue(Value val) {
 
 `std::optional<T>` 表示有一个 `T` 或没有结果。`std::nullopt` 代表未知，和已知整数 0 不同。`llvm::APInt` 是可指定位宽的整数容器；`APInt(32, 42)` 保存 32 位的 42，有符号还是无符号取决于之后用什么运算解释这些位。
 
-### 两个 if 看起来一样，判断的东西却不同
+### 3.1 两个 if 看起来一样，判断的东西却不同
 
 ```mlir
 %c = arith.constant 42 : i32
@@ -290,7 +813,73 @@ digraph Handles {
 
 阅读 [OpDefinition.h](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/IR/OpDefinition.h) 时可以找 `OpState`、`operator bool` 和 `classof`。只想问类型用 `isa<T>`；已确信类型才用 `cast<T>`；可能不匹配用 `dyn_cast<T>`；输入本身也可能为空则用允许空值的 `dyn_cast_or_null<T>`。
 
-### 两种 splat：一条计算与一份常量数据
+### 3.2 从 SplatOp 的定义一路追到 getSrc()
+
+如果你习惯了 C++ 的继承关系，可能会想：“是不是先有 `class Operation`，再由 `class SplatOp : public Operation` 继承它？”实际更接近下面这个极简模型。这里不实现真正的转换，只演示一个包装对象需要保存什么：
+
+```cpp
+struct SplatView {
+  Operation *op;
+  explicit operator bool() const { return op != nullptr; }
+  Value getSrc() const { return op->getOperand(0); }
+};
+```
+
+真实的 `SplatOp` 通过 `Op<SplatOp, ...>` 继承 `OpState` 提供的通用能力。`OpState` 持有底层操作指针并提供布尔转换。`explicit` 不妨碍 `if` 这样的布尔上下文使用它。用这个模型，可以回答三个不同的问题：
+
+| 问题 | 谁回答 | 不成立会怎样 |
+| --- | --- | --- |
+| 这个 SSA 值有操作定义者吗？ | `Value::getDefiningOp()` | 对块参数返回空指针 |
+| 这个定义者就是 `tt.splat` 吗？ | `dyn_cast<SplatOp>` 使用的类型检查 | 类型不符，得到空包装对象 |
+| `tt.splat` 输入是编译期常量吗？ | 继续匹配 `getSrc()` 的结果 | 动态输入无法取得整数 |
+
+第二问不是比较结果类型。`arith.constant dense<42>` 和 `tt.splat %c42` 都能产生 `tensor<4xi32>`，但只有后者可以包装成 `SplatOp`。本机 `OpDefinition.h` 中 `classof` 对已注册操作的判断是：
+
+```cpp
+if (auto info = op->getRegisteredInfo())
+  return TypeID::get<ConcreteType>() == info->getTypeID();
+```
+
+`ConcreteType` 在这里就是 `SplatOp`。`TypeID` 是识别注册的 C++ 类型的标识，不是 `%v.getType()` 所表示的张量类型。前者回答“这是什么操作”，后者回答“它产出了什么类型的值”。
+
+再沿着第二节学到的 ODS 线索，去 [TritonOps.td 第 496 行](https://github.com/triton-lang/triton/blob/73126ea7149a/include/triton/Dialect/Triton/IR/TritonOps.td#L496-L508) 看 `TT_SplatOp`：
+
+```text
+let arguments = (ins TT_Type:$src);
+let results = (outs TT_Tensor:$result);
+```
+
+第 0 个输入叫 `src`，所以会生成 `getSrc()`。还是用上一节的 `LLVM` 和 `OUT` 变量，这次把后端从 `-gen-rewriters` 换成 `-gen-op-decls`（生成操作类声明及内联访问器）：
+
+```bash
+"$LLVM/bin/mlir-tblgen" -I include -I "$LLVM/include" \
+  -gen-op-decls include/triton/Dialect/Triton/IR/TritonOps.td \
+  -o "$OUT/TritonOps.h.inc"
+rg -A 100 '^class SplatOp : public' "$OUT/TritonOps.h.inc"
+```
+
+本机生成的访问器如下：
+
+```cpp
+::mlir::TypedValue<::mlir::Type> getSrc() {
+  return ::llvm::cast<::mlir::TypedValue<::mlir::Type>>(
+      *getODSOperands(0).begin());
+}
+```
+
+去掉外层类型包装，最里面又是 `*getODSOperands(0).begin()`。同样的取值逻辑，在重写生成器里直接展开，在操作类生成器里则有了易读的名字。现在可以解释为什么第二节见到的是 `getODSOperands`，第三节手写代码中却是 `getSrc()`。
+
+最后，把下面三行放在一起，判断哪一行会修改 IR：
+
+```cpp
+Value val = splatOp.getResult();  // ①
+val = splatOp.getSrc();           // ②
+splatOp.getSrcMutable().set(v);   // ③ 假定 v 的类型和定义位置都合法
+```
+
+①、② 只改变 C++ 局部变量引用哪个 SSA 值。③ 拿到的是操作内部真实的输入槽 `OpOperand`，写入后，下一次读取 `splatOp.getSrc()` 就会得到 `v`。在重写规则里，实际修改还应该通过 `rewriter.modifyOpInPlace` 等途径通知驱动器。原来的取常量函数只做了②。
+
+### 3.3 两种 splat：一条计算与一份常量数据
 
 ```mlir
 %v1 = arith.constant dense<42> : tensor<4xi32>
@@ -328,7 +917,60 @@ flowchart TD
 
 最后一行区分了**常量识别**与**常量折叠**：前者问“是不是已经写成常量”，后者把 `20 + 22` 算成 `42`。同一条规则在规范化前后可能得到不同答案。
 
-### 为什么相加要使用 sadd_ov？
+### 3.4 跟进 Matchers.h：为什么传地址，匹配器为什么也要 fold？
+
+`matchPattern(defOp, m_Constant(&constAttr))` 一行里同时有构造和调用。先把它拆开：
+
+```cpp
+DenseElementsAttr constAttr;                // ① 空属性句柄
+const auto matcher = m_Constant(&constAttr); // ② 记住输出变量地址
+bool ok = matchPattern(defOp, matcher);      // ③ 对当前操作尝试匹配
+if (ok && constAttr.isSplat()) {             // ④ 成功后才能读属性
+  // ...
+}
+```
+
+`m_Constant` 根据 `&constAttr` 的类型，知道要构造的是 `constant_op_binder<DenseElementsAttr>`。这里的 binder 是“匹配成功后把数据写到指定位置”的对象。看 MLIR 23 中的 `match` 主体，省略断言和调试代码：
+
+```cpp
+if (!op->hasTrait<OpTrait::ConstantLike>())
+  return false;
+SmallVector<OpFoldResult, 1> foldedOp;
+op->fold(/*operands=*/{}, foldedOp);
+if (auto attr = llvm::dyn_cast<AttrT>(cast<Attribute>(foldedOp.front()))) {
+  if (bind_value)
+    *bind_value = attr;
+  return true;
+}
+return false;
+```
+
+`AttrT` 代入本例就是 `DenseElementsAttr`，`bind_value` 就是第二步保存的地址。现在分别代入两条值都为 42 的操作：
+
+| 检查 | `arith.constant 42 : i32` | `arith.constant dense<42> : tensor<4xi32>` |
+| --- | --- | --- |
+| 有 `ConstantLike` 特征吗？ | 有 | 有 |
+| `fold` 交出什么？ | 标量 `IntegerAttr` | 稠密张量属性 |
+| 能包装为 `DenseElementsAttr` 吗？ | 不能，返回 `false` | 能，写入 `constAttr` |
+| 会调用 `constAttr.isSplat()` 吗？ | 不会，`&&` 短路 | 会，得到 `true` |
+| 从哪里拿到整数？ | 末尾 `m_ConstantInt` | 当前分支直接提取 |
+
+为什么说它“不递归折叠加法”，内部却调用了 `fold`？关键在第一行。先通过 `ConstantLike` 门槛，才请求这条常量操作交出它表示的属性。普通 `arith.addi` 即使两个输入碰巧都是常量，也不会因此变成 `ConstantLike` 操作。匹配器不会反查这两个输入、求和并用常量重写加法。
+
+再跟到 `constant_int_value_binder::match(Attribute)`，本机版本还有下面的逻辑：
+
+```cpp
+attr_value_binder<IntegerAttr> matcher(bind_value);
+if (matcher.match(attr))
+  return true;
+if (auto splatAttr = dyn_cast<SplatElementsAttr>(attr))
+  return matcher.match(splatAttr.getSplatValue<Attribute>());
+return false;
+```
+
+也就是说，这个版本的 `m_ConstantInt` 对整型稠密 splat 确实存在一条备用路径。这里有一个很好的代码审查练习：如果想删掉显式的稠密常量分支，需要用目标版本的依赖测试标量、稠密 splat、非均匀张量等输入。而 `tt.splat %c` 是另一类情况，不能因为匹配器认识 `SplatElementsAttr` 就顺手删掉对 `SplatOp` 的处理。
+
+### 3.5 为什么相加要使用 sadd_ov？
 
 先检查两个偏移的类型完全相同，包括张量形状。`i32` 和 `i64` 不能直接交给同一个 `arith.addi`，规则也不插入扩展。然后看元素位宽：64 位直接通过，其他位宽要求两边均能取出常量，且以下检查通过：
 
@@ -385,6 +1027,45 @@ digraph Overflow {
 恒定性也能帮助推导连续性：`[x,x,x,x] + [0,1,2,3]` 一定得到 `[x,x+1,x+2,x+3]`，不需要知道 `x`。这正是第三节 `tt.splat %arg` 无法提取常量却仍有分析价值的原因。
 
 要注意单位。`tt.addptr` 的输入偏移按元素计，指针对齐按字节计。基址同为 `0x1000`，偏移 3 个 `f32` 到 `0x100C`，3 个 `f16` 到 `0x1006`，3 个 `i8` 到 `0x1003`。Triton 的指针类型本身已能表达元素类型；转到 LLVM 的不透明指针 `!llvm.ptr<1>` 后，`1` 是地址空间，不再说明元素类型。保留原类型有助于调试信息等用途，见 [Triton PR #9002](https://github.com/triton-lang/triton/pull/9002)。
+
+### 逐行算一次：恒定性怎么变成下一条操作的连续性？
+
+读 [AddSubOpAxisInfoVisitor](https://github.com/triton-lang/triton/blob/73126ea7149a/lib/Analysis/AxisInfo.cpp#L493-L558) 时，最容易跳过的是加法连续性的这两行。`lhs` 和 `rhs` 分别是左右输入的分析信息，`dim` 是当前考察的轴：
+
+```cpp
+return std::max(gcd(lhs.getConstancy(dim), rhs.getContiguity(dim)),
+                gcd(lhs.getContiguity(dim), rhs.getConstancy(dim)));
+```
+
+`gcd` 是最大公约数。先不看公式，设运行时有两个未知整数 `x` 和 `y`：
+
+```text
+左侧 A：   x    x    x    x  |  y    y    y    y
+右侧 B：   0    1    2    3  |  4    5    6    7
+相加 S：   x   x+1  x+2  x+3 | y+4  y+5  y+6  y+7
+```
+
+左侧每 4 个相等，右侧 8 个连续。前四个和后四个结果各自连续。跨过中线时，`y+4` 与 `x+3` 的差是 `y-x+1`，除非能证明 `x==y`，否则没法保证这一步也是 1。
+
+| 推导方向 | 代入值 | 可以保证的连续组长 |
+| --- | --- | --- |
+| 左边恒定，右边递增 | `gcd(4, 8)` | 4 |
+| 左边递增，右边恒定 | `gcd(1, 1)` | 1 |
+| 取两个可证明结论中较强的一个 | `max(4, 1)` | 4 |
+
+对这里从轴起点对齐、组长为 2 的幂的分组，取最大公约数就能得到两边都适用的分组粒度。加法可以交换，所以两种方向都试。换成减法就要重新思考：`x - [0,1,2,3]` 是递减，不能把它误判为步长正 1。实际源码对减法另有分支。
+
+再看 `tt.addptr` 对整除性的处理。假设基址只知道为 16 字节对齐，偏移为 `4*k` 个 `f32`，其中 `k` 未知。偏移换算成字节是 `16*k`，和基址相加仍保证 16 字节对齐。如果偏移仅保证为 `2*k` 个元素，字节偏移只能保证为 8 的倍数，取 `k=1` 就能否定 16 字节对齐。**整除性合并前必须先把两边换成同一个单位。** 这是对齐推理示例，完整实现还要处理连续分组、常量和保守上界等情形。
+
+### 提示在源码中是怎样被读回来的？
+
+在 [AxisInfoAnalysis::visitOperation](https://github.com/triton-lang/triton/blob/73126ea7149a/lib/Analysis/AxisInfo.cpp#L1280-L1318) 中，可以找到 `getDiscardableAttr("tt.contiguity")`、`getDiscardableAttr("tt.divisibility")` 和 `getDiscardableAttr("tt.constancy")`。把这一段的角色分开：
+
+1. 操作对应的分析代码读入操作数已有的保证，计算结果的候选信息。上面的 `gcd` 公式就是一例，这类计算叫**传递函数**。
+2. `AxisInfo::initDimVectorFromHint` 读取显式给出的属性，更新对应的轴信息。这里能重新看到第二节 `CopyDiscardableAttrs` 迁移的三个名字。
+3. 分析框架把结果记录到 SSA 值的分析状态中。下游操作再以这些状态为输入。若上游保证变化，相关用户可能需要重新计算，直到结果稳定。
+
+这里有个容易做错的实验：删掉对齐提示，发现汇编没变，就认为复制属性没有用。若新地址表达式本身能证明同样的对齐，删掉提示当然可能不变。要测出区别，应选一个**调用方能够保证、但单靠当前表达式推不出来**的动态偏移，并固定布局和掩码条件。
 
 ### 少了一条提示，会少读几个元素？
 
@@ -462,6 +1143,54 @@ digraph Select {
 | 假 | `%old` | `%fallback` | `%fallback` |
 
 在这条路径上，`%old` 从未成为最终结果。[第 70–113 行](https://github.com/triton-lang/triton/blob/73126ea7149a/lib/Dialect/Triton/Transforms/Combine.cpp#L70-L113)从 `arith.select` 的真值反查 `LoadOp`，再从掩码反查 `SplatOp`。若真值中间多了一次加法、掩码是普通逐元素比较、条件只是类型相同而不是同一个 SSA 值，都不满足这条规则。比如读取条件为假、选择条件为真，原结果恰好是 `%old`，不能丢掉它。
+
+### 用刚才的 TableGen 阅读法，反过来拆手写 Pattern
+
+把第二节的四个问题带回来：根是谁，沿哪些边走，哪些值必须相同，什么时候才能改？第一步先看构造函数，别一上来就读条件判断：
+
+```cpp
+RewritePattern(arith::SelectOp::getOperationName(), 3, context,
+               {LoadOp::getOperationName()})
+```
+
+对照生成文件中的 `RewritePattern("tt.addptr", 2, ...)`，可知根是 `arith.select`，收益为 3。这里的 3 不是输入个数，更不表示它要在 AddPtr 之前跑。两条规则根都不同。最后的操作名列表也不能告诉你到底有没有创建新读取，必须继续读重写体。
+
+```cpp
+Value trueValue = selectOp.getTrueValue();    // %loaded
+Value falseValue = selectOp.getFalseValue();  // %fallback
+Value condSelect = selectOp.getCondition();    // %cond
+
+auto loadOp = trueValue.getDefiningOp<LoadOp>();
+if (!loadOp) return failure();
+Value mask = loadOp.getMask();
+if (!mask) return failure();
+auto splatOp = mask.getDefiningOp<SplatOp>();
+if (!splatOp) return failure();
+auto splatCond = splatOp.getSrc();
+if (splatCond != condSelect) return failure();
+```
+
+这时可以看到第三种布尔判断：`if (!mask)` 中的 `mask` 是 `Value` 句柄。它问“有没有传入可选的掩码操作数”，**不是在问运行时的掩码是不是全假**。即使传入的是 `dense<false>`，也有一个合法的掩码值；它会继续走到下一步，再因为定义者是常量而不是显式 `SplatOp` 被拒绝。
+
+最后的 `splatCond != condSelect` 正是第二节练习中两次 `$x` 生成的身份检查。分别取两条路径上的值，再验证它们是同一个 SSA 定义。可以把它在纸上写成下面的结构草图，省略读取操作的其他字段，**不是完整可编译的 DRR**：
+
+```text
+Select(
+    $cond,
+    Load($ptrs, Splat($cond), $old),
+    $fallback)
+```
+
+重复的 `$cond` 为什么重要？把两个条件分开，设旧填充值是 0，新的填充值是 10，内存里是 7。若强行取消 Select，只保留原读取条件，会发生什么？
+
+| 读取条件 | 选择条件 | 原读取 | 原 Select | 强行改写后 |
+| --- | --- | --- | --- | --- |
+| 真 | 真 | 7 | 7 | 7 |
+| 真 | 假 | 7 | 10 | 7，错 |
+| 假 | 真 | 0 | 0 | 10，错 |
+| 假 | 假 | 0 | 10 | 10 |
+
+同一个 SSA 值让中间两行不可能出现。换成两条独立的比较操作，即使人能证明它们等价，这条规则也没有做这样的证明。至此才完成结构匹配，还没有获得修改生产者的许可。
 
 ### 两个保护条件分别挡住什么错误？
 
