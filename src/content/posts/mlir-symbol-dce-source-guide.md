@@ -209,6 +209,75 @@ $$
 
 图中彼此都能到达的一组最大节点集合叫**强连通分量**（SCC）。内联器把被调用函数的计算搬到调用处，处理递归时需要安排变换顺序，可以利用 SCC。这里一条路径只要进入环一次，遍历就能覆盖整个环。无人进入时，一个节点也不会标记。无需先把环识别出来。
 
+### 三种删除策略各自会停在哪里
+
+把 `chain.mlir` 和 `cycle.mlir` 拼在一起，再加一条没有入口的私有链。下面箭头从调用者指向被调函数，只有 main 公开。
+
+```dot
+digraph strategies {
+  rankdir=LR
+  node [shape=box]
+  main -> foo -> bar
+  deadA -> deadB -> deadC
+  X -> Y -> X
+  unused [style=dashed]
+}
+```
+
+先假设我们给每个定义维护精确的引用次数，甚至免费得到这些计数。把公开入口从删除候选里排除，看看还缺什么。
+
+| 算法 | 第一轮 | 继续执行 | 最终误留 |
+| --- | --- | --- | --- |
+| 只删初始计数为零的私有符号 | 删除 deadA、unused | 停止 | deadB、deadC、X、Y |
+| 删除时把目标计数减一，归零就继续删 | 删除 deadA、unused | deadB 归零，再让 deadC 归零 | X、Y |
+| 从根走出边 | 标记 main | 发现 foo、bar，统一清除其他定义 | 无 |
+
+第二行已经解决了链式依赖问题。环上每个点至少有一条来自环内的入边，没有第一个归零的点。此时就算把初始计数算得再精确也没有帮助。两个问题的量词不同，“存在一个引用者”和“存在一条起点必须存活的引用路径”之间，差着对引用者自身的证明。
+
+现在把 `main → X` 添上。遇到 X 时就能证明它存活，根本不用检查还有多少人引用了 X。接下来 Y 也存活，回到 X 时停止。顺着这个例子能看出算法为什么只需要记录“是否第一次发现”。
+
+### 从函数签名还原控制流
+
+下面是把两段源码拼到一起的教学伪代码。`mark` 只在集合插入成功时追加任务，`scan` 指一次 `computeLiveness`。`directMembers` 读取一张表的直接成员，`childrenWithRegions` 只取一层带区域的孩子。先通读一遍，再按后文的实验回来看每个分支。
+
+```text
+run(table):
+    要求 table 建立符号表
+    初始化 hidden、共享集合 live、共享缓存 tables
+    如果 scan(table, hidden) 失败，终止 Pass
+    对分析范围内的每张表：
+        删除直接成员中有符号接口且不在 live 中的操作
+
+scan(table, hidden):
+    pending = 新的局部栈
+    mark(def):
+        若 live 首次插入 def，则把 def 压入 pending
+
+    对 directMembers(table) 中每个 op：
+        若 op 没有符号接口，直接压入 pending
+        否则若 op 不满足丢弃条件，mark(op)
+
+    当 pending 非空：
+        op = 弹出栈顶
+        若 op 建立符号表：
+            计算 childHidden
+            若 scan(op, childHidden) 失败，向调用者返回失败
+        否则：
+            把 childrenWithRegions(op) 逐个压入 pending
+
+        parent = op 的直接父操作
+        若 parent 没有符号表特征，继续下一轮
+        uses = getSymbolUses(op)
+        若无法得到 uses，报告分析失败
+        对每条 use：
+            从 parent 解析整条路径
+            若失败，跳过该 use
+            对路径上的每个定义 def，执行 mark(def)
+    返回成功
+```
+
+读代码时用手指分别跟住三个对象。`table` 在一次函数调用中保持不变，`op` 每次弹栈都会变，`parent` 取决于刚弹出的操作在原始 IR 中的位置。后文的跨表例子会让三者分别指向外层模块、内层函数和内层模块。
+
 ### 源码阅读路线
 
 | 位置 | 读代码时要回答的问题 |
@@ -314,6 +383,57 @@ bool symIsHidden = symbolTableIsHidden || !symbol || symbol.isPrivate();
 
 这里的“隐藏”相对于分析边界。即使外层范围已经全看过，公开函数仍可能有 IR 外的使用者。还有第二道判断。
 
+### 把三种父模块放进同一个实验
+
+只比较公开模块和私有模块容易错过一个细节，父模块本身也可能是 `nested`。保存下面的 `tables.mlir`。三个 `@k` 的可见性完全相同，每次只改变所在表的可见性。
+
+```mlir
+module {
+  module @p {
+    func.func nested @k() { return }
+  }
+  module @n attributes {sym_visibility = "nested"} {
+    func.func nested @k() { return }
+  }
+  module @s attributes {sym_visibility = "private"} {
+    func.func nested @k() { return }
+  }
+  "example.keep"() {tables = [@n, @s]} : () -> ()
+}
+```
+
+```bash
+mlir-opt-23 tables.mlir --allow-unregistered-dialect \
+  --pass-pipeline='builtin.module(builtin.module(symbol-dce))'
+mlir-opt-23 tables.mlir --allow-unregistered-dialect --symbol-dce
+```
+
+| 运行位置 | `@p` 内的 k | `@n` 内的 k | `@s` 内的 k |
+| --- | --- | --- | --- |
+| 分别从三张子表开始 | 留 | 留 | 删 |
+| 从同一张外表开始 | 删 | 删 | 删 |
+
+先解释特意添加的 `example.keep`。当第二条命令从外层开始时，若删掉这行，`@n` 和 `@s` 自己就可能先失去保留理由。最后看到 `@k` 消失，分不清是成员单独被清除，还是表整体消失。现在外层普通操作只引用表名，三个容器都留下来，唯一的变量就是成员是否存活。
+
+```dot
+digraph hidden {
+  node [shape=box]
+  outer [label="整个外表作为入口\nH = true"]
+  start [label="分别从子表开始\n检查各表自身是否私有"]
+  p [label="public @p"]
+  n [label="nested @n"]
+  s [label="private @s"]
+  outer -> {p n s} [label="继承真" color="#059669"]
+  start -> p [label="假" style=dashed]
+  start -> n [label="假" style=dashed]
+  start -> s [label="真" style=dashed]
+}
+```
+
+第一条命令在三个子表上分三次独立运行。`@n` 虽然自己也有可见性限制，但外层可见 IR 仍可能通过它进入内部，因此 `symbol.isPrivate()` 为假。第二条命令递归进入它时，外层已经承担了扫描外部使用者的责任，可以通过共享存活集合把扫描结果交给内部。
+
+还要区分两个时间点。父层的 Hidden 为真，表示**本次分析范围覆盖了需要考虑的上层**。就算上层还有使用者尚未出栈，这个值也可以是真。这是先完整标记再删除的另一个原因。
+
 ## 四、第二道判断，定义允许被丢弃吗
 
 ```cpp
@@ -347,6 +467,44 @@ flowchart TD
 试算两个容易出错的例子。第一，某私有定义覆盖接口返回假。即便零引用也会入根集合。第二，公开定义覆盖接口返回真，但 Hidden 为假。第一个括号已经失败，仍要保留。
 
 `canDiscardOnUseEmpty()` 回答的是语义许可。`symbolKnownUseEmpty()` 尝试证明给定范围内没有使用。假设一条私有链 `@deadA → @deadB → @deadC` 无人从外部进入，后两个确实各有一个使用。若据此把它们直接标活，就失去了整条删除的机会。
+
+### 动手改变四个条件
+
+下方模拟一个已进入、最终也会保留的符号表。默认从一个没有引用的 nested 函数开始。先切换 Hidden，再把接口改为“禁止丢弃”，最后加入一条来自存活对象的引用。每次只改一项，观察发生变化的是根发现还是最终清除。
+
+<div id="sdce-rule" style="border:1px solid currentColor;border-radius:12px;padding:1rem;line-height:2">
+<label>可见性 <select style="color:inherit;background:inherit"><option>nested</option><option>private</option><option>public</option></select></label><br>
+<label><input type="checkbox" checked> 本次分析的 Hidden 为真</label><br>
+<label>丢弃接口 <select style="color:inherit;background:inherit"><option>默认实现</option><option>允许丢弃</option><option>禁止丢弃</option></select></label><br>
+<label><input type="checkbox"> 有来自存活对象的引用</label>
+<output style="display:block;white-space:pre-line" aria-live="polite"></output>
+</div>
+<script data-astro-rerun>
+(() => {
+ const root=document.getElementById('sdce-rule');
+ const [vis,policy]=root.querySelectorAll('select');
+ const [hidden,ref]=root.querySelectorAll('input');
+ function update(){
+ const scope=hidden.checked || vis.value==='private';
+ const permit=policy.selectedIndex===0 ? vis.value!=='public' : policy.selectedIndex===1;
+ const eligible=scope && permit;
+ const result=!eligible?'作为初始根保留':ref.checked?'传播时发现，作为依赖保留':'直到清除仍未标记，删除';
+ root.querySelector('output').textContent=['Hidden 或 Private = '+scope,'接口许可 = '+permit,'isDiscardable = '+eligible,'初始根 = '+!eligible,result].join('\n');
+ }
+ root.addEventListener('change',update);update();
+})();
+</script>
+
+把一个定义的初始标记记为 $Root(s)$，从已保留对象到它的有效引用路径记为 $Reached(s)$。在本小节限定条件下，最后的判断可以写成
+
+$$
+Root(s)=\neg((H\lor Private(s))\land Permit(s))
+$$
+$$
+Live(s)=Root(s)\lor Reached(s)
+$$
+
+这也说明为什么把一个函数改成私有后，有时候完全看不到输出变化。它可能从第一项变成第二项，仍然存活。要让它消失，还得找出最后一条来自存活对象的路径在哪里。
 
 ## 五、computeLiveness 如何记住进度
 
@@ -437,6 +595,59 @@ digraph mark {
 
 有限 IR 中有 $V$ 个符号，集合只增不减，成功的首次插入最多 $V$ 次。普通操作沿有限的区域嵌套结构向下展开。引用环不会制造新的区域，因而不会造成无限递归。对固定的引用图，换成先进先出也能得到同样的可达集合。这里没有反复改写表达式的过程，无需给重写轮数设上限。
 
+### 单步运行两个环
+
+每次按“下一步”只弹出一个任务，首次标记时立即入栈。选中额外的入口边后再走一遍。留意 X 和 Y 何时改变命运，以及哪一步开始允许删除。
+
+<div id="sdce-mark" style="border:1px solid currentColor;border-radius:12px;padding:1rem;line-height:2">
+<label><input type="checkbox"> 额外添加 main → X</label>
+<output style="display:block;white-space:pre-line;min-height:10em" aria-live="polite"></output>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">重置</button>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">上一步</button>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">下一步</button>
+</div>
+<script data-astro-rerun>
+(() => {
+ const box=document.getElementById('sdce-mark');
+ const [reset,prev,next]=box.querySelectorAll('button');
+ const extra=box.querySelector('input');
+ let states=[],i=0;
+ function show(){
+ box.querySelector('output').textContent='第 '+(i+1)+' / '+states.length+' 步\n'+states[i];
+ prev.disabled=i===0;next.disabled=i===states.length-1;
+ }
+ function start(){
+ i=0;states=[];
+ const graph={main:extra.checked?['A','X']:['A'],A:['B'],B:['C'],C:['A'],X:['Y'],Y:['X']};
+ const seen=new Set(['main']),stack=['main'];
+ function record(msg){states.push([msg,'liveSymbols = '+[...seen].join('、'),'栈底 → 栈顶 = '+(stack.join('、')||'空'),'未标记 = '+(Object.keys(graph).filter(k=>!seen.has(k)).join('、')||'无')].join('\n'))}
+ record('初始化，公开根 main 已入栈。');
+ while(stack.length){
+ const u=stack.pop(),notes=[];
+ for(const v of graph[u]){
+ if(seen.has(v)){notes.push(v+' 已标记，跳过');continue}
+ seen.add(v);stack.push(v);notes.push(v+' 首次入栈');
+ }
+ record('处理 '+u+'，'+notes.join('，'));
+ }
+ record(extra.checked?'清除结束，没有可删除符号。':'清除结束，删除 X 和 Y。');
+ show();
+ }
+ reset.onclick=start;extra.onchange=start;prev.onclick=()=>{if(i>0)i--;show()};next.onclick=()=>{if(i+1<states.length)i++;show()};start();
+})();
+</script>
+
+勾选额外的边后，按 A、X 的顺序压栈，于是 X 先弹出。处理 Y 时，A 还在栈底等待，回到 X 的引用没有制造新任务。此刻如果只看 `worklist` 的内容，会误以为 X、Y 不再存活。判断已经发现过谁必须查 `liveSymbols`。
+
+### 为什么遍历顺序不会改变平面图的结果
+
+设 `main` 引用 A、B，A 引用 C，B 引用 D。按 A、B 入栈，弹出顺序是 main、B、D、A、C。把入栈顺序颠倒就得到 main、A、C、B、D。两种顺序都正确，可以分两步验证。
+
+1. **不会凭空多标记。** 最初只有根。每个新标记都由已标记对象沿一条真实引用得到，把这条边接到原有路径上，就得到根到新对象的路径。
+2. **不会漏掉可达点。** 若工作列表为空后仍存在一条从根到未标记定义的路径，沿路径找到第一个没标记的点。它的前驱已经标记，必然曾被安排处理。处理前驱时应当发现这条边，产生矛盾。
+
+这里证明的是固定图上的可达性。放回 MLIR，要让证明成立，还需保证根没有遗漏、引用提取完整、解析用对了表。若根本无法确定某个操作会不会另立作用域，第二步中的“应当发现这条边”便失去依据。这正是后面分析失败分支的来源。
+
 ## 六、为什么检查直接父操作，就能找到循环深处的调用
 
 这是整个文件中最容易把变量看错的地方。先读下面三行，猜一猜执行到这里时 `op` 指向谁。
@@ -496,6 +707,84 @@ digraph scan {
   cond -> {c d}
 }
 ```
+
+### 先缩小到只有一处调用
+
+保存为 `one.mlir`。把循环上界也写成参数，避免在阅读时猜测常量折叠会不会删掉循环。
+
+```mlir
+module {
+  func.func @main(%lb: index, %ub: index, %step: index) {
+    scf.for %i = %lb to %ub step %step {
+      func.call @helper() : () -> ()
+    }
+    return
+  }
+  func.func private @helper() { return }
+}
+```
+
+```dot
+digraph structure {
+ node [shape=box]
+ m [label="builtin.module  ·  符号表"]
+ f [label="func.func @main"]
+ h [label="func.func @helper"]
+ r [label="函数体 Region"]
+ b [label="入口 Block"]
+ l [label="scf.for"]
+ rb [label="循环体 Region / Block"]
+ c [label="func.call"]
+ y [label="scf.yield"]
+ ret [label="func.return"]
+ m -> f
+ m -> h
+ f -> r -> b
+ b -> {l ret}
+ l -> rb -> {c y}
+ c -> h [constraint=false style=dashed label="callee = @helper" color="#059669"]
+}
+```
+
+实线是包含关系，虚线是名字引用。`getParentOp()` 取外面最近的一层**操作**，会跨过中间的 Block 和 Region 对象。对 call 调用它得到 for，对 for 调用得到 main，对 main 调用才得到 module。若误把图上的虚线当成实线，甚至会以为调用的父操作是 helper。
+
+| 读到的对象 | 此处得到的信息 | 是否可以在这里结束整次扫描 |
+| --- | --- | --- |
+| main 自身 | `sym_name` 是定义的名字，不是一条对 main 的使用 | 否，还要看函数体 |
+| for | 新的循环变量和循环体，没建立新符号表 | 否，还要看循环体 |
+| call | `callee` 给出一条 `@helper` | 否，同级可能还有调用 |
+| yield 和 return | 本例两者都没有符号引用 | 所有待访问区域处理完才能返回 |
+
+这是覆盖范围的分解，具体遍历器可能先处理同级操作，再从内部的待访问区域列表取下一项。结论只依赖最终返回一条记录 `{user = callOp, symbolRef = @helper}`。到此仍没有得到函数定义的地址。
+
+### 单步观察一次向下收集
+
+按下面的“下一步”，沿一条包含路径查看扫描器。这个演示把同级的收尾操作合并在一起，突出引用加入结果集合的时刻。最后一步才切换到查表阶段。
+
+<div id="sdce-scan" style="border:1px solid currentColor;border-radius:12px;padding:1rem;line-height:2">
+<output style="display:block;white-space:pre-line;min-height:10em" aria-live="polite"></output>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">重置</button>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">上一步</button>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">下一步</button>
+</div>
+<script data-astro-rerun>
+(() => {
+ const box=document.getElementById('sdce-scan');
+ const [reset,back,forward]=box.querySelectorAll('button');
+ const rows=[
+ ['func.func @main','直接父操作是 module，记住查表起点。'],
+ ['main → scf.for','进入循环区域，作用域未改变。'],
+ ['main → for → func.call','发现 callee 属性，追加一条 SymbolUse。'],
+ ['scf.yield、func.return','收尾操作没有额外引用，返回记录集合。'],
+ ['lookupSymbolIn(module, @helper)','查到定义，首次标记 helper 并压栈。']];
+ let i=0;
+ function show(){
+ box.querySelector('output').textContent=[(i+1)+' / '+rows.length+'　'+rows[i][0],rows[i][1],'uses = '+(i<2?'[]':'[(call, @helper)]'),'新标记 = '+(i===4?'@helper':'无')].join('\n');
+ back.disabled=i===0;forward.disabled=i===rows.length-1;
+ }
+ reset.onclick=()=>{i=0;show()};back.onclick=()=>{if(i>0)i--;show()};forward.onclick=()=>{if(i+1<rows.length)i++;show()};show();
+})();
+</script>
 
 ### 第一次停在 getParentOp 时，op 是 @main
 
@@ -584,6 +873,40 @@ digraph scopes {
 
 内表可能隔着任意层普通容器。如果在 `q` 处因为父操作不是表就直接返回，`t` 根本没有机会接受独立分析。同时，外层引用收集器又必须在 `t` 的区域前停下。两条路都没覆盖内表，清除时便可能误删 `@helper`。[官方回归测试](https://github.com/llvm/llvm-project/blob/main/mlir/test/Transforms/test-symbol-dce.mlir) 的 `test.nested_nosymboltable_region` 正好可以拿来检查这个边界。
 
+### 在普通区域里埋一张真的符号表
+
+下面的 `island.mlir` 沿用官方测试方言。`test.one_region_op` 提供普通区域，`test.finish` 结束它。实验依赖注册了测试方言的工具，本机 `mlir-opt-23` 可以直接运行。
+
+```mlir
+module {
+  "test.one_region_op"() ({
+    module {
+      func.func nested @keep() { return }
+      func.func nested @drop() { return }
+      func.func @entry() {
+        func.call @keep() : () -> ()
+        return
+      }
+    }
+    "test.finish"() : () -> ()
+  }) : () -> ()
+}
+```
+
+```bash
+mlir-opt-23 island.mlir --symbol-dce
+```
+
+| 哪次处理 | 工作列表在做什么 | 收集器能看到什么 |
+| --- | --- | --- |
+| 外表初始化 | 普通容器入栈 | 还没开始查询 |
+| 弹出普通容器 | 内层匿名 module 入栈 | 遇到内表，在区域前停止 |
+| 弹出匿名 module | 递归进入内表，建立局部栈 | 返回后发现直接父操作是普通容器，跳过本轮外层查询 |
+| 递归期间处理 entry | 解析 keep，在内层栈中继续处理它 | 内表中的 `func.call @keep` |
+| 清除 | 只删除 drop | 无须重新收集 |
+
+试把内层 `module {` 换成 `module @inner {`。在本机版本里会收到 `symbol's parent must have the SymbolTable trait`。加上名字后，它还需要作为一个符号登记在直接父操作的表中，而普通容器并没有提供这张表。匿名模块可以只承担建立内部作用域的职责。这个实验也说明了为什么通用遍历要能穿过普通区域，不能假设所有表都直接嵌在另一张表里。
+
 ## 七、进入 SymbolTable.cpp，看清一次扫描的边界
 
 ### 收集器如何识别方言里的引用
@@ -607,6 +930,110 @@ digraph scopes {
 ```
 
 “检查表操作自身的属性”和“进入表的区域”是两件事。前者可以属于外层作用域，后者需要内层的表。`computeLiveness` 在工作列表中遇到表，会先递归计算其内部存活性，返回后仍走到直接父操作检查处，这样表自身携带的外层引用也有机会被处理。
+
+### 直接调用 MLIR 的 C++ API，把扫描入口和使用者一起打印
+
+只看 `mlir-opt` 的最终输出，无法区分编译器究竟从哪个位置发现一条调用。下面写一个独立的观察程序 `probe.cpp`。它用系统的 MLIR 开发库解析实验文件。`MLIRContext` 管理可用的方言和共享的类型、属性等对象，`parseSourceFile` 把文本解析成操作树。`mod` 持有这棵树，循环内拿到的操作指针都指向它管理的对象。
+
+这里故意对顶层每个直接成员都执行一次查询，便于和真正 Pass 的按需行为对照。它不会删除任何定义。
+
+```cpp
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Parser/Parser.h"
+#include "llvm/Support/raw_ostream.h"
+using namespace mlir;
+
+int main(int argc, char **argv) {
+  if (argc != 2) return 1;
+  MLIRContext ctx;
+  ctx.loadDialect<arith::ArithDialect, func::FuncDialect, scf::SCFDialect>();
+  ctx.allowUnregisteredDialects();
+  auto mod = parseSourceFile<ModuleOp>(argv[1], &ctx);
+  if (!mod) return 1;
+  SymbolTableCollection tables;
+  for (Operation &op : mod->getBody()->getOperations()) {
+    auto uses = SymbolTable::getSymbolUses(&op);
+    llvm::outs() << op.getName();
+    if (auto sym = dyn_cast<SymbolOpInterface>(&op))
+      llvm::outs() << " @" << sym.getName();
+    if (!uses) {
+      llvm::outs() << " unknown\n";
+      continue;
+    }
+    llvm::outs() << " uses=" << std::distance(uses->begin(), uses->end()) << "\n";
+    for (auto use : *uses) {
+      SmallVector<Operation *, 4> path;
+      llvm::outs() << "  " << use.getUser()->getName()
+                   << " " << use.getSymbolRef();
+      if (failed(tables.lookupSymbolIn(op.getParentOp(),
+                                       use.getSymbolRef(), path))) {
+        llvm::outs() << " unresolved\n";
+        continue;
+      }
+      for (auto *def : path)
+        llvm::outs() << " -> " << SymbolTable::getSymbolName(def).getValue();
+      llvm::outs() << "\n";
+    }
+  }
+}
+```
+
+在有 LLVM 23 和 MLIR 23 开发头文件、共享库的环境里执行。`llvm-config-23` 返回本机包含目录、编译选项和库目录，`-rpath` 使生成的程序运行时也能找到对应的共享库。
+
+```bash
+lib=$(llvm-config-23 --libdir)
+c++ probe.cpp $(llvm-config-23 --cxxflags) -std=c++17 \
+  -L"$lib" -Wl,-rpath,"$lib" -lMLIR -lLLVM -o probe
+./probe one.mlir
+./probe scan.mlir
+```
+
+第一次运行的结果如下。
+
+```text
+func.func @main uses=1
+  func.call @helper -> helper
+func.func @helper uses=0
+```
+
+最后一行最有价值。明明上一行才发现对 helper 的使用，为什么紧接着打印了零？我们问的是“把 helper 自己作为扫描入口，它向外发出多少条引用”。它内部只有 return，所以答案为零。若要求某个目标在指定范围里的使用记录，则要调用带有目标参数的重载，例如 `SymbolTable::getSymbolUses(helperOp, moduleOp)`。这两种问题方向相反。
+
+第二次运行打印出四处调用。
+
+```text
+func.func @main uses=4
+  func.call @A -> A
+  func.call @B -> B
+  func.call @C -> C
+  func.call @D -> D
+func.func @A uses=0
+func.func @B uses=0
+func.func @C uses=0
+func.func @D uses=0
+func.func @unused uses=0
+```
+
+这段 C++ 的外层循环根本没有遍历到 `scf.for`，更没把 `scf.if` 里的调用单独传给 `getSymbolUses`。四行缩进输出却都来自同一次查询。现在可以直接从实测记录还原工作栈。
+
+```text
+弹出 main                         []
+检查有区域的直接孩子               [for]
+读取第一条使用并解析               [for, A]
+读取第二条使用并解析               [for, A, B]
+读取第三条使用并解析               [for, A, B, C]
+读取第四条使用并解析               [for, A, B, C, D]
+依次处理 D、C、B、A               [for]
+弹出 for，先把 if 入栈             [if]
+for 的直接父亲是 main，跳过收集     [if]
+弹出 if，没有带区域的孩子           []
+if 的直接父亲是 for，跳过收集       []
+```
+
+仔细看最后四行。若把 `getParentOp` 换成“向上找最近的表”并对每个任务都收集，main 会看到 A、B、C、D，for 会再看到 B、C、D，if 还会再看到 C、D。四处调用将产生九次引用处理。集合虽会挡住重复入栈，却挡不住前面的属性遍历和名称解析。
 
 ### 同名函数实验
 
@@ -644,6 +1071,45 @@ digraph shadow {
 ```
 
 内层 `@main` 的直接父操作是 `@inner`，因此查的是内表。若删掉内层定义，再去运行工具，直接调用的验证会报错。不能把这里的名字查找想成 C++ 逐级向外寻找同名变量。
+
+### 用源码和实测裁决一处容易误读的注释
+
+[单参数 getSymbolUses 附近的注释](https://github.com/llvm/llvm-project/blob/main/mlir/lib/IR/SymbolTable.cpp#L753-L778) 对表操作自身的引用有一处容易引起误解的描述。沿实际调用链走，`getSymbolUsesImpl` 先建立一个 `std::vector<SymbolUse>`。每次回调执行 `push_back`，最终再把整个集合移入返回值。因此调用方开始循环时，本轮引用记录已经收集完了。
+
+```mermaid
+flowchart TD
+  A["getSymbolUses 以一个操作为入口"] --> B["getSymbolUsesImpl 创建记录数组"]
+  B --> C{"入口可能是未知符号表？"}
+  C -->|是| F["返回 nullopt"]
+  C -->|否| D["walkSymbolRefs 扫描入口本身"]
+  D --> E{"入口建立新表？"}
+  E -->|是| G["结束本次下钻，保留已经收集的记录"]
+  E -->|否| H["扫描区域和块，检查子操作"]
+  H -->|遇到未知边界| F
+  H -->|完成| G
+```
+
+在 `walkSymbolUses(Operation *from, ...)` 中，检查未知表之后，`walkSymbolRefs(from, callback)` 排在判断 `from` 是否建立符号表之前。下面的 `attr.mlir` 可以验证这个先后关系。
+
+```mlir
+module {
+  func.func private @a() { return }
+  func.func private @b() { return }
+  module @scope attributes {demo.ref = @a} {
+    func.func private @b() { return }
+    "example.use"() {target = @b} : () -> ()
+  }
+}
+```
+
+```bash
+./probe attr.mlir
+mlir-opt-23 attr.mlir --allow-unregistered-dialect --symbol-dce
+```
+
+观察程序打印 `builtin.module @scope uses=1`，下面只有 `builtin.module @a -> a`。若直接跳过表操作本身，这个数字会变成零。若继续穿透它的区域，数字会变成二。实际输出恰好介于两者之间。优化结果同时保留外表的 `@a` 和内表的 `@b`，删掉外表的 `@b`。
+
+这还能解释递归分支末尾为什么没有无条件的 `continue`。内部分析返回后，表操作自身还有可能携带依赖外表的属性。直接跳过就会把 `@a` 漏掉。
 
 ### 没找到引用、无法收集、无法解析
 
@@ -718,6 +1184,53 @@ module {
 ```
 
 `mlir-opt-23 library.mlir --symbol-dce` 只留下 `@main`。`@library` 自己没有从根可达，算法不会为了查找内部的公开函数而主动将它入栈。这里使用 LLVM 23 接受的 `attributes {sym_visibility = "private"}`。LLVM `main` 的测试中还能看到 `<sym_visibility = "private">`，本机 23.1.8 解析后者会在尖括号处报错。
+
+### 用三段路径验证中间定义和可见性
+
+保存为 `path.mlir`。外表故意放了一个同名的私有 `@matmul`。此外，`@device` 自己是私有定义，这次它没有公开根的保护。
+
+```mlir
+module {
+  func.func private @matmul() { return }
+  module @device attributes {sym_visibility = "private"} {
+    module @kernels attributes {sym_visibility = "nested"} {
+      func.func nested @matmul() { return }
+    }
+  }
+  "example.use"() {target = @device::@kernels::@matmul} : () -> ()
+}
+```
+
+```bash
+./probe path.mlir
+mlir-opt-23 path.mlir --allow-unregistered-dialect --symbol-dce
+```
+
+```text
+func.func @matmul uses=0
+builtin.module @device uses=0
+example.use uses=1
+  example.use @device::@kernels::@matmul -> device -> kernels -> matmul
+```
+
+`uses=1` 和后面三个箭头同时成立。第一段命中本表私有成员，接着两段分别在新的表中命中 nested 成员。运行优化后，外层的同名函数消失，三个被解析到的定义都留下来。若只返回叶子，私有 `device` 无其他引用支撑。若错误地把路径后缀再当作平坦引用，外层同名函数也会被留下。这个例子同时检验两个方向的错误。
+
+接着有意破坏路径的最后一段。
+
+```bash
+sed 's/func.func nested/func.func private/' path.mlir > broken.mlir
+./probe broken.mlir
+mlir-opt-23 broken.mlir --allow-unregistered-dialect --symbol-dce
+```
+
+| 步骤 | 路径缓冲 | 共享存活集合中新增项 |
+| --- | --- | --- |
+| 找到 device | device | 无 |
+| 找到 kernels | device、kernels | 无 |
+| 发现最后一段是 private | 只有前缀，lookup 返回失败 | 无 |
+| 调用方跳过这一条引用 | 下一次查询前清空 | 无 |
+
+输出只剩持有悬空名字的 `example.use`。这是用未注册操作观察失败路径的负例，不能把这样的输出当成合法的设备程序。若 launch 必须引用真实入口，方言的验证器就应检查解析是否成功、目标种类是否正确、签名是否相符。允许未注册操作绕过这些检查只是为了隔离实验变量。
 
 ## 九、完整手推一次跨表传播
 
@@ -817,6 +1330,70 @@ module {
 ```
 
 共删除三个符号。再做一次只改一行的实验，把 `kernel = @device::@matmul` 改为 `kernel = @device`。模块仍然保留，内部的 `matmul` 失去入口，`helper` 跟着消失。两次运行的差别正好是从第二段路径开始能到达的那部分定义。
+
+### 换一下操作顺序，观察两个工作列表如何交接
+
+对 `full.mlir` 运行 `./probe full.mlir`，观察程序会打印死环的两条引用，因为它无条件检查每个直接成员。真正的 SymbolDCE 在这份 IR 上不会弹出 deadA、deadB，它们的出边对存活性没有贡献。
+
+现在把 `example.launch` 移到 `module @device` 之前。初始外层栈变成 `[main, launch, device]`。这次先处理表，再处理通向内部的路径。
+
+```mermaid
+sequenceDiagram
+  participant O as 外层栈
+  participant I as 内层栈
+  participant L as 共享存活集合
+  O->>L: 标记 main、device
+  O->>I: 先弹出 device，进入内表
+  I->>I: 三个成员都是候选，局部栈为空
+  I-->>O: 返回，不执行删除
+  O->>O: 弹出 launch，解析路径
+  O->>L: device 已有，补上 matmul
+  O->>O: 从外层栈弹出 matmul，查内表
+  O->>L: 补上 helper
+  O->>L: 处理 main，补上 prepare
+```
+
+如果错误地在内层 `computeLiveness` 返回前就做局部清除，`matmul` 会在外层 launch 被处理之前消失。之前的顺序碰巧掩盖了这个错误。两种顺序应该得到一样的保留集合，可以用以下脚本复现。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+lines = Path("full.mlir").read_text().splitlines()
+launch = next(line for line in lines if '"example.launch"' in line)
+lines.remove(launch)
+pos = next(i for i, line in enumerate(lines) if 'module @device' in line)
+lines.insert(pos, launch)
+Path("reordered.mlir").write_text("\n".join(lines) + "\n")
+PY
+for input in full.mlir reordered.mlir; do
+  mlir-opt-23 "$input" --allow-unregistered-dialect --symbol-dce |
+    grep 'func.func' | sort
+done
+```
+
+比较的是剩余函数集合。两份输入中模块和 launch 的相对位置不同，直接比较整份文本会把这个无关差别也显示出来。
+
+### 缓存与标记分别消除了哪一种重复工作
+
+[SymbolTableCollection::getSymbolTable](https://github.com/llvm/llvm-project/blob/main/mlir/lib/IR/SymbolTable.cpp) 的关键逻辑如下。
+
+```cpp
+auto it = symbolTables.try_emplace(op, nullptr);
+if (it.second)
+  it.first->second = std::make_unique<SymbolTable>(op);
+return *it.first->second;
+```
+
+`try_emplace` 在键不存在时插入占位项。返回值中的 `it.second` 表明刚才是否插入，`it.first` 指向对应的键值对，`it.first->second` 才是保存符号表的那一栏。这里连续出现两个 second，含义完全不同。
+
+| 查询 | 索引变化 | 存活标记变化 |
+| --- | --- | --- |
+| 从外表查 device | 首次建立外表索引 | device 原本就是根 |
+| 从 device 查 matmul | 首次建立内表索引 | 新增 matmul |
+| 从 device 查 helper | 命中内表缓存 | 新增 helper |
+| 从外表查 prepare | 命中外表缓存 | 新增 prepare |
+
+把 launch 再复制一次，解析路径仍会发生，缓存能复用索引，集合又能阻止重复安排定义。缓存回答“在哪里”，集合回答“是否已经安排过”。即使某个定义因建表而进入名字索引，它仍可能直到最后都没有被标活。
 
 ## 十、清除阶段为什么可以直接 erase
 
@@ -989,6 +1566,82 @@ current=6 next=end erased
 
 最后区分两个安全问题。存活性分析证明能删 B。提前递增保证删完 B 还能接着走。任何一项都不能替另一项提供保证。
 
+### 再运行一次真正的 LLVM 适配器
+
+前面的 `std::list` 示例展示手工提前递增。再用 LLVM 的头文件写 `early-llvm.cpp`。这里换成 `std::map`，因为它支持按键擦除，普通范围循环中拿到元素引用就足够了。MLIR 操作有 `op.erase()`，同样不需要循环体持有链表迭代器。
+
+```cpp
+@@early-llvm.cpp@@
+```
+
+```bash
+c++ early-llvm.cpp $(llvm-config-23 --cxxflags --ldflags --libs support) -o early-llvm
+./early-llvm
+```
+
+输出仍为 `1 5`。每次先复制键，再决定是否删除，删除后不再触碰 `entry`。按键查找本身有成本，本实验只验证访问顺序。
+
+### 把范围、外层迭代器和底层位置拆开
+
+```dot
+digraph wrap {
+  node [shape=box]
+  block [label="Block 中已有的操作链表"]
+  begin [label="block.begin()"]
+  endpos [label="block.end()"]
+  a [label="包装起点的迭代器"]
+  b [label="包装终点的迭代器"]
+  range [label="iterator_range"]
+  block -> {begin endpos}
+  begin -> a
+  endpos -> b
+  a -> range
+  b -> range
+}
+```
+
+下面沿适配器的方法调用单步走一遍。这里的 `it` 指外层适配器，`I` 指它里面保存的原始迭代器。启用相应断言时，检查位表示“本轮解引用已经发生”。
+
+<div id="sdce-iter" style="border:1px solid currentColor;border-radius:12px;padding:1rem;line-height:2">
+<output style="display:block;white-space:pre-line;min-height:9em" aria-live="polite"></output>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">重置</button>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">上一步</button>
+<button type="button" style="border:1px solid;padding:0 .6em;border-radius:5px">下一步</button>
+</div>
+<script data-astro-rerun>
+(() => {
+ const box=document.getElementById('sdce-iter');
+ const [reset,back,forward]=box.querySelectorAll('button');
+ const rows=[
+ ['比较 it 与 end，准备访问 B','A → B → C → D','未绑定','B',false],
+ ['外层 operator* 返回 *I++','A → B → C → D','B','C',true],
+ ['循环体执行 op.erase()','A → C → D','失效','C',true],
+ ['外层 operator++ 结束本轮','A → C → D','不可用','C',false],
+ ['下一轮 operator* 返回 *I++','A → C → D','C','D',true],
+ ['保留 C，外层 operator++','A → C → D','本轮结束','D',false],
+ ['取得最后一个元素 D','A → C → D','D','end',true],
+ ['结束本轮，比较后退出','A → C → D','本轮结束','end',false]];
+ let i=0;
+ function show(){
+ const [action,list,op,pos,flag]=rows[i];
+ box.querySelector('output').textContent=[(i+1)+' / '+rows.length+'　'+action,list,'op = '+op+'　　I = '+pos,'IsEarlyIncremented = '+flag].join('\n');
+ back.disabled=i===0;forward.disabled=i===rows.length-1;
+ }
+ reset.onclick=()=>{i=0;show()};back.onclick=()=>{if(i>0)i--;show()};forward.onclick=()=>{if(i+1<rows.length)i++;show()};show();
+})();
+</script>
+
+在第 2 步和第 3 步之间，外层的 `*it` 已有移动底层位置的副作用。调试时如果想再看当前对象，应该查看已经绑定的 `op`。在调试器里额外求值一次 `*it`，检查构建可能触发断言，关闭检查的构建则可能直接改变被调试程序的访问顺序。
+
+| 写法 | 应用场合 | 要维持的条件 |
+| --- | --- | --- |
+| `for (auto &op : block)` | 只分析，不使当前位置失效 | 循环尾仍能从当前节点前进 |
+| `auto &op = *it++;` | 需要自己掌握迭代位置 | 循环头不能再递增一次 |
+| `for (auto &op : llvm::make_early_inc_range(block))` | 每轮取一个节点，可能删除它 | 下一位置和终点仍有效 |
+| `it = values.erase(it);` | 例如从 vector 中删当前项 | 用返回的新迭代器，并重新取得末尾 |
+
+若改成先把待删除指针存到一个数组，扫描后再删，也可以避开本轮遍历的迭代器失效。不过需要额外存储，还要处理父节点销毁时子节点指针随之失效的问题。提前递增的收益是清除这一步可以就地完成，不用再存一份待删除列表。
+
 ## 十二、符号引用图、调用图和活跃变量分析
 
 ### 取得函数值就足以让定义存活
@@ -1020,6 +1673,70 @@ digraph indirect {
 ```
 
 这也解释了源码为什么无须先建一张完整的图。处理某个存活任务时，收集引用并查表，就得到了这个节点向外的边。这叫**按需遍历**。不可达函数体中的调用通常不需要为标记而逐条解析，但最终清除仍有遍历和销毁的成本。
+
+### 用真正的全局对象验证调用图的边界
+
+保存为 `globals.mlir`。`memref` 表示一段有元素类型和形状的内存引用。`memref<4xf32>` 对应四个 32 位浮点元素。`memref.global` 声明有名字的全局对象，`memref.get_global` 按名字取得可以在函数体里传递的 SSA 值。
+
+```mlir
+module {
+  memref.global "private" @weights : memref<4xf32>
+  memref.global "private" @unused : memref<4xf32>
+  func.func @entry() -> memref<4xf32> {
+    %w = memref.get_global @weights : memref<4xf32>
+    return %w : memref<4xf32>
+  }
+}
+```
+
+```bash
+mlir-opt-23 globals.mlir --symbol-dce
+```
+
+只有 `@unused` 消失。函数之间没有调用边，`@weights` 仍然存活。从 `@entry` 往下看，`memref.get_global` 用符号引用找到全局对象，`return` 通过 SSA 使用取得的 `%w`。同一条依赖链在中间切换了表示方式。
+
+```dot
+digraph global {
+ node [shape=box]
+ subgraph cluster_body {
+ label="公开函数 @entry"
+ get [label="memref.get_global"]
+ ret [label="return"]
+ get -> ret [label="SSA 值 %w"]
+ }
+ w [label="memref.global @weights"]
+ u [label="memref.global @unused" style=dashed]
+ get -> w [label="符号引用" color="#059669"]
+}
+```
+
+把这个例子换成硬件配置表也有同样的分界。表的名字用来定位静态定义，取得的运行时句柄则可以作为 SSA 值在操作之间流动。只看调用图会遗漏第一层，只看符号引用也回答不了句柄的最后一次使用发生在哪里。
+
+### 如果预先构建完整图会怎样
+
+设私有的 `@deadA` 有一万个使用点，但没有从根到达它的路径。比较两种都能得到正确结论的实现。
+
+| 阶段 | 先构造完整邻接表 | 目前的按需实现 |
+| --- | --- | --- |
+| 准备 | 为每个定义保存出边列表 | 为作用域选择根，准备查找缓存 |
+| 遇到 deadA 的定义 | 解析函数体里的引用以建图 | 根发现时只检查它是否必须保留 |
+| 从根传播 | 读取保存的边 | 弹出任务后收集和解析引用 |
+| 后续还要做其他图算法 | 可复用已经建好的图，前提是 IR 未变 | 若需要另一种全图分析，可能要重新遍历 |
+
+这个比较还有一个可观察的结果。把 `unknown.mlir` 的未知容器搬进一个不可达的私有函数，单独运行 SymbolDCE。
+
+```mlir
+module {
+  func.func @main() { return }
+  func.func private @dead() {
+    "unknown.container"() ({
+    }) : () -> ()
+    return
+  }
+}
+```
+
+用 `--allow-unregistered-dialect --symbol-dce` 时，`dead` 没有成为任务，它的函数体没有进入这次引用收集，最终只剩 main。把 `private` 去掉，容器进入存活根的扫描范围，就会触发前面的未知表诊断。判断失败条件时还要问一句，算法究竟有没有向收集器提交这棵子树？
 
 ### computeLiveness 里的 Live 指什么
 
@@ -1084,6 +1801,22 @@ mlir-opt-23 branch.mlir --symbol-dce --canonicalize
 
 一个有一万条算术操作、只有一次调用的函数，引用图只多一条边，却可能要扫描一万条指令。缓存已经建立且哈希查询平均为常数时，长度为 $d$ 的路径仍约需 $O(d)$ 次工作。空间方面，除存活集合外，还有普通操作任务、递归调用栈、缓存索引、一次扫描返回的引用集合和路径缓冲。仅给符号计数无法描述整个 Pass 的峰值内存。
 
+### 把时间和空间分别记账
+
+$$
+T=T_{root}+T_{scan}+T_{lookup}+T_{mark}+T_{sweep}
+$$
+
+用 $P$ 表示实际尝试解析的路径集合，重复使用要重复计入。令 $d_p$ 为一路查到成功或失败之前实际检查的段数。在哈希查询平均为常数的假设下，查找项还可以拆成
+
+$$
+T_{lookup}\approx T_{build\ indexes}+O\left(\sum_{p\in P}d_p\right)
+$$
+
+例如两次引用 `@device::@kernels::@matmul`，路径缓冲可以清空复用，三张表可以复用索引，两次查询仍要走六段。第一次可以新增三个标记，第二次新增零个。若只把它们记成图上的一条边，就低估了扫描与查找。
+
+再看空间。单层、已知邻接关系、仅符号参与的模型中，标记集合和遍历栈可以用 $O(V)$ 空间。真实实现还要看单次查询产生多少条 `SymbolUse`。一个函数对同一目标调用十万次，即便只有两个符号，`getSymbolUsesImpl` 也可能先积累十万条记录，再交给调用方解析。`liveSymbols` 去重发生在这之后。按需产生边能避免常驻完整邻接表，仍然需要为当前这批引用准备空间。
+
 ## 十四、在 Triton 里单独运行一次 SymbolDCE
 
 Triton 用来编写设备计算内核。它的前端会生成 Triton IR（TTIR），其中 `tt.func` 和 `tt.call` 分别描述函数和调用。在本机 Triton 3.9.0 的 NVIDIA 后端，可以直接检查 `make_ttir` 的顺序。
@@ -1142,6 +1875,54 @@ print(mod)
 ```
 
 输出中只剩公开的 `@kernel`，内部仍有 `arith.mulf` 和 `tt.store`。再把 **kernel 内**的乘法换回上面的 `tt.call`，运行同一脚本，`@square` 就保留下来。两个函数起初有相同乘法，这个事实对删除与否没有影响。实验只改写 TTIR，不启动 GPU，也没有测量内核运行时间。
+
+### 从内联之前开始复现实验
+
+前面的文件人为保留了一个已经没有调用者的函数。现在把 `square.ttir` 备份，再用下面的内容覆盖它，让内联器也参与进来。
+
+```mlir
+module {
+  tt.func private @square(%x: f32) -> f32 {
+    %y = arith.mulf %x, %x : f32
+    tt.return %y : f32
+  }
+  tt.func public @kernel(%p: !tt.ptr<f32>, %x: f32) {
+    %y = tt.call @square(%x) : (f32) -> f32
+    tt.store %p, %y : !tt.ptr<f32>
+    tt.return
+  }
+}
+```
+
+这里恰好有两件不同的工作。第一，找到 `tt.call` 对应的函数，用实参替换形参，把乘法搬进内核，把调用返回的 `%y` 接到乘法结果上。第二，决定原定义是否还需要留下。若只完成第一件事，就得到了上一个实验手写的状态。
+
+将以下程序保存为 `compare.py`。每种顺序都从同一份输入重新解析，避免上一个实验已经把下一个实验想观察的调用删掉。
+
+```python
+from triton._C.libtriton import ir, passes
+
+for order in [("symbol_dce",), ("inliner",), ("inliner", "symbol_dce")]:
+    ctx = ir.context()
+    ir.load_dialects(ctx)
+    mod = ir.parse_mlir_module("square.ttir", ctx)
+    pm = ir.pass_manager(ctx)
+    for name in order:
+        getattr(passes.common, "add_" + name)(pm)
+    pm.run(mod, "compare")
+    print(order)
+    print(mod)
+```
+
+运行 `~/.venvs/triton/bin/python compare.py`。在本机 3.9.0 上，忽略源位置和临时变量名，结果如下。
+
+| 初始输入 | 执行顺序 | 调用 | 私有定义 | 内核里的乘法 |
+| --- | --- | --- | --- | --- |
+| 有调用 | 只跑 SymbolDCE | 留 | 留 | 无 |
+| 有调用 | 只跑 Inliner | 消失 | 消失 | 有 |
+| 有调用 | Inliner 再 SymbolDCE | 消失 | 消失 | 有 |
+| 手写的残留状态 | 只跑 SymbolDCE | 原先就没有 | 消失 | 有 |
+
+第二行回答“内联器自己会不会删函数”。这个例子里确实会。第三行只能说明这一个输入没有给后续清理留下额外工作。前面永假分支的实验已经展示另一种失去最后引用的路径，调用点还可能在规范化等后续变换中消失。再考虑全局对象和配置表，就能理解为什么一条通用编译流水线还值得安排单独的符号清理。
 
 ## 十五、迁移到 NPU，哪些硬件对象适合做符号
 
@@ -1204,5 +1985,57 @@ mlir-opt-23 full.mlir --allow-unregistered-dialect --symbol-dce \
 | 13 | `op.erase()` | 被删定义和提前保存的下一位置 |
 
 继续阅读时，建议先在 [SymbolTable.cpp](https://github.com/llvm/llvm-project/blob/main/mlir/lib/IR/SymbolTable.cpp) 里跟着 `@device::@matmul` 走一遍，再用 [SymbolInterfaces.td](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/IR/SymbolInterfaces.td) 和 [test-symbol-dce.mlir](https://github.com/llvm/llvm-project/blob/main/mlir/test/Transforms/test-symbol-dce.mlir) 对照可见性。想比较跨函数优化，再读 [CallGraph.cpp](https://github.com/llvm/llvm-project/blob/main/mlir/lib/Analysis/CallGraph.cpp) 和 [Inliner.cpp](https://github.com/llvm/llvm-project/blob/main/mlir/lib/Transforms/Utils/Inliner.cpp)。
+
+### 用官方测试检查自己的理解
+
+LLVM 测试文件把多个小程序用 `// -----` 分开。`--split-input-file` 分别处理每段，`--verify-diagnostics` 把实际诊断与 `expected-error` 等注释核对。`FileCheck` 读取程序输出，用源文件中的 `CHECK` 指令验收。`CHECK-LABEL` 划分检查范围，`CHECK-NOT` 约束相邻匹配位置之间不能出现的文本。`--check-prefix=NESTED` 则切换到专门检查子模块运行方式的那组指令。
+
+使用与工具链匹配的 LLVM 源码时，可以在 LLVM 仓库根目录执行下面两组命令。若使用较新的 main 测试配合 23.1.8，先按前文将模块可见性语法改成该版本接受的形式。测试方言也需要由工具构建提供。
+
+```bash
+set -o pipefail
+testfile=mlir/test/Transforms/test-symbol-dce.mlir
+mlir-opt-23 --allow-unregistered-dialect "$testfile" \
+  --symbol-dce --split-input-file --verify-diagnostics |
+  FileCheck-23 "$testfile"
+mlir-opt-23 --allow-unregistered-dialect "$testfile" \
+  --pass-pipeline='builtin.module(builtin.module(symbol-dce))' \
+  --split-input-file | FileCheck-23 "$testfile" --check-prefix=NESTED
+```
+
+第一组从整个模块运行，预期触发的错误也属于测试内容。第二组只在子表运行，第一组中直接位于顶层的未知容器不再是相同的扫描任务。调试失败时先区分解析器报错、验证器报错、Pass 发出诊断、FileCheck 找不到预期文本这四个阶段。只有最后一类直接涉及输出与检查指令的匹配。
+
+### 把这一篇放回已经读过的 Pass 中
+
+| 源码 | 核心问题 | 支撑决策的数据结构或算法 |
+| --- | --- | --- |
+| [InlinerPass.cpp](/posts/mlir-inliner-pass-symbol-table-scc-and-cost-model-complete-tutorial/) | 把函数体搬进调用点是否合法、合算，递归时怎么安排顺序 | 调用图、强连通分量、内联历史和代价模型 |
+| Canonicalizer.cpp | 局部表达式还有没有适用的简化规则 | 贪婪重写、工作列表、迭代预算 |
+| [RewriteTensorDescriptorToPointer.cpp](/posts/triton-rewrite-tensor-descriptor-to-pointer-complete-tutorial/) | 一个高级描述符怎么展开成一组低级值 | 类型合法化、一对多转换 |
+| [Combine.cpp](/posts/triton-combine-tablegen-ssa-guide/) | 一组相连的操作能否合成更合适的计算 | SSA 子图匹配与重写 |
+| [ReorderBroadcast.cpp](/posts/triton-reorder-broadcast/) | 能否先在更少的元素上计算再广播 | 计算重排、减少重复工作 |
+| [CSE.cpp](/posts/mlir-cse-source-guide/) | 之前算出的结果在当前位置是否可复用 | 结构哈希、支配关系、作用域索引 |
+| SymbolDCE.cpp | 哪些定义对保留对象仍有用 | 名称解析、可达性、标记与清除 |
+
+三份源码里都能看到工作列表，但“为什么会停”有不同答案。规范化规则会创造新操作，若两条规则来回改写，就需要考虑规则收敛性与预算。内联会复制计算并暴露新调用，要结合递归关系、历史与限制。SymbolDCE 的标记阶段保持原始 IR 不变，只有有限个定义可以首次插入集合。
+
+再对照 CSE 的 `knownValues`。走出某个支配作用域时，先前计算可能不再对当前位置可用，因此需要撤销相应的索引项。符号定义一旦有一条要求它存在的合法路径，即使扫描离开那个作用域，路径也没有消失。共享存活集合不能随函数返回而恢复旧值。
+
+### 最后用三个问题检查一次删除
+
+| 要问的问题 | 最有用的观察点 | 常见误判 |
+| --- | --- | --- |
+| 谁必须先保留 | Hidden、可见性、接口、普通操作 | 只找名为 main 的函数 |
+| 谁让目标第一次存活 | 扫描入口、具体用户、查表起点、完整路径 | 把出现次数当作可达性，或把字符串当作引用 |
+| 何时才有资格删除 | 所有递归层返回成功，共享标记完整 | 局部栈刚清空就删，或收集失败后当作空集合 |
+
+对已经纳入分析的作用域，将普通起点和进入存活子表后发现的根都考虑进去，最后可以把全过程压成两行。$Symbols$ 表示被清除阶段检查的符号定义，取交集是为了排除仅作为传播起点的普通操作。
+
+$$
+Live=Reachable(Roots)\cap Symbols
+$$
+$$
+Dead=Symbols\setminus Live
+$$
 
 回到开头的三个函数。`@main` 留下，因为它有 IR 之外的潜在调用者。`@A`、`@B` 消失，因为通向它们的所有边都来自同一个不可达的环。再把调用藏进循环，答案依旧由同一条规则决定。**先确定必须保留的根，再从正确的符号表解析每条引用，直到没有新定义可标记。** 此时才轮到 `erase()`。
