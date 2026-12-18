@@ -26,6 +26,21 @@ Assertion 'resultNumber < getNumResults() &&
 
 [上一篇源码精读](/posts/triton-reorder-broadcast/)从坐标映射讲了两种广播。这里从编写编译器的角度动手，聚焦把一个标量铺满张量的 `splat`。只需要能读基本的 C++ 类、模板和匿名函数。
 
+### 怎么使用这篇教程
+
+[配套实验目录](https://github.com/hqu-little-boy/blog/tree/main/examples/splat-combine)里放了完整的源文件和测试。第一次接触 MLIR，可以只用纸笔沿着第一节的三条路径算一遍，再看第四节的断言。准备写 Pass 时，从第五节开始在本地逐次替换实现。排查实际工程里“结果对了，缓存怎么还不对”时，对照第七、九节读同一份事件日志。
+
+| 想亲手观察的现象 | 实验文件 | 所需环境 |
+|---|---|---|
+| Triton 自带规则如何处理分支 | `run.py`、`input.mlir` | Python 与 Triton |
+| 手动遍历只改一条加法 | `walk.cpp` | MLIR 23 开发包 |
+| 特征筛选与贪婪重写 | `lab.cpp` | MLIR 23 开发包 |
+| 插入、删除、分析依赖和缓存命中 | `trace.cpp` | MLIR 23 开发包 |
+| 自定义操作实现同一接口 | `iface/` | MLIR 23 与 TableGen |
+| 自己写的 TTIR 规则支持多结果和常量 | `advanced/` | Triton 源码构建及其配套 LLVM |
+
+以下所有对比都以函数返回值为观察点。只写一段没人使用的加法就开始测试，可能连进入自己规则的机会都没有。第七节会看到原因。
+
 ## 一、先跑一张有分支的计算图
 
 编译器把程序表示成便于分析和修改的**中间表示**（IR）。MLIR 是一套支持多个抽象层次的 IR 基础设施。每条操作（Operation，简称 Op）有名字，点号前面是组织相关操作和类型的**方言**（Dialect）。例如 `arith.addf` 是算术方言的浮点加法，`tt.splat` 属于 Triton 方言。这里的 Triton IR 也常简写成 TTIR。
@@ -140,6 +155,74 @@ MLIR 提供几种不同的信息来源。混用它们往往会漏掉条件。
 
 `op->getName().getDialectNamespace()` 返回诸如 `arith` 的字符串视图。把范围限定在熟悉的 `arith` 和 `math` 便于审查属性与类型。再搜索名字里是否有 `lane` 就没有多少帮助了。一个名叫 `device.sample` 的自定义操作完全可能读硬件状态。接入新方言时要检查其定义和实现是否兑现特征的承诺。
 
+### 一个常见误区，纯计算能推出逐元素吗
+
+考虑两个只接收一个输入的操作。第一个输出每个元素的平方，第二个把整个张量反转。二者都可以没有内存副作用。给它们输入 `[2,2,2,2]`，它们甚至都会给出均匀的输出。如果只靠这种测试，就可能把反转也纳入规则。
+
+换一组输入 `[1,2,3,4]`。第一个位置的平方只读 1，反转后的第一个位置却要读 4。反转保持均匀性这一事实可以单独证明，但“同名标量反转”未必存在。这里区分了三步推理。
+
+1. 对某个操作，是否对所有输入都能写出逐位置的定义？
+2. 即便不能，对均匀输入是否仍有单独的恒等式？
+3. 即便数学等式成立，方言是否提供合法的目标操作来表示右边？
+
+`Elementwise` 和 `Scalarizable` 让第一条路线可复用。第二条路线常常值得写专门模式。例如转置均匀张量时，直接按转置后的形状重新铺满就行，根本不必造一条标量转置。
+
+```graphviz
+digraph point {
+  rankdir=TB
+  node [shape=box]
+  subgraph cluster_a {
+    label="逐位置平方"
+    a [label="1"]; b [label="2"]; c [label="3"]
+    d [label="1"]; e [label="4"]; f [label="9"]
+    a -> d; b -> e; c -> f
+  }
+  subgraph cluster_b {
+    label="反转"
+    x [label="1"]; y [label="2"]; z [label="3"]
+    u [label="3"]; v [label="2"]; w [label="1"]
+    {rank=same; x -> y -> z [style=invis,weight=100]}
+    {rank=same; u -> v -> w [style=invis,weight=100]}
+    x -> w; y -> v; z -> u
+  }
+}
+```
+
+### 如何读一条操作声明
+
+在已有 MLIR 23 开发包的机器上可以直接读定义。`.td` 文件使用 TableGen 描述操作，生成器据此产生 C++ 的方法、特征和部分验证代码。
+
+```bash
+inc=$(llvm-config-23 --includedir)
+grep -nE 'Arith_AddFOp|Arith_CmpFOp|Arith_AdduiExtendedOp|Elementwise' \
+  "$inc/mlir/Dialect/Arith/IR/ArithOps.td"
+grep -nE 'Elementwise|Scalarizable' "$inc/mlir/IR/OpDefinition.h"
+grep -nE 'isMemoryEffectFree|isSpeculatable|isPure' \
+  "$inc/mlir/Interfaces/SideEffectInterfaces.h"
+```
+
+从具体操作沿基类向上读，特征常在基类或一组特征里统一声明。`NoMemoryEffect` 说明内存效果，`Pure` 还包含无条件可推测执行的承诺。运行时查询 `isPure(op)` 也能利用依赖当前操作数的可推测执行判断。下面的几个问题可以分别向接口提问。
+
+```cpp
+void inspect(Operation *op) {
+  llvm::errs() << op->getName()
+               << " elementwise=" << op->hasTrait<OpTrait::Elementwise>()
+               << " scalarizable=" << op->hasTrait<OpTrait::Scalarizable>()
+               << " memoryFree=" << isMemoryEffectFree(op)
+               << " speculatable=" << isSpeculatable(op)
+               << " pure=" << isPure(op) << "\n";
+  if (auto iface = dyn_cast<MemoryEffectOpInterface>(op)) {
+    SmallVector<MemoryEffects::EffectInstance> effects;
+    iface.getEffects(effects);
+    llvm::errs() << "direct effects=" << effects.size() << "\n";
+  }
+}
+```
+
+`getEffects` 返回操作报告的效果实例，可能包括读取、写入、分配、释放。接口查询失败时不能把它等同于拿到了一个空列表。带嵌套区域的操作还可能递归汇总内部效果。若只关心“有没有内存效果”，优先使用已有的工具函数，避免漏掉递归语义。
+
+再考虑整数除法。若一个分支保证除数非零，把除法搬到分支外可能在原本不执行它的路径上触发未定义行为。我们的改写在原根之前插入标量操作，保留它所在的基本块。对非空张量，这与跨分支外提有不同的证明条件。工程上若想放开 `isPure`，应针对具体操作说明哪些输入上行为有定义，空张量如何处理，属性与异常行为能否保留。光凭一个性能测试跑通无法回答这些问题。
+
 ## 三、从加法专用规则走到按特征分发
 
 一条**重写模式**（Pattern）描述从哪个操作出发、什么条件下可以改写、改成什么。出发点称为根操作。这里选择加法为根，从两个输入向上找定义。这样一次就能看到两条边。
@@ -215,6 +298,98 @@ patterns.add<Typed<arith::AddFOp>, Typed<arith::MulFOp>>(ctx);
 
 当范围本来就由逐元素性质决定时，可以直接用 `OpTraitRewritePattern<OpTrait::Elementwise>`。下一节先看看为什么这样缩小候选仍不能省掉结构检查。
 
+### 对照实现，保持根不变，只更换 C++ 包装
+
+一次改掉根的范围、构造方式和类型推导，很难定位是哪一项引入了错误。先把原规则的主体提取成 `rewriteAdd`，两个版本共用它，实验时只注册其中一个。
+
+```cpp
+static LogicalResult rewriteAdd(arith::AddFOp add, PatternRewriter &rw) {
+  auto lhs = add.getLhs().getDefiningOp<triton::SplatOp>();
+  auto rhs = add.getRhs().getDefiningOp<triton::SplatOp>();
+  if (!lhs || !rhs)
+    return rw.notifyMatchFailure(add, "expected two splats");
+  auto sum = arith::AddFOp::create(rw, add.getLoc(), lhs.getSrc(),
+                                   rhs.getSrc(), add.getFastmath());
+  rw.replaceOpWithNewOp<triton::SplatOp>(add, add.getType(), sum.getResult());
+  return success();
+}
+
+struct ByClass : OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::AddFOp op,
+                                PatternRewriter &rw) const override {
+    return rewriteAdd(op, rw);
+  }
+};
+
+struct ByName : RewritePattern {
+  explicit ByName(MLIRContext *ctx)
+      : RewritePattern(arith::AddFOp::getOperationName(), 1, ctx) {}
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rw) const override {
+    return rewriteAdd(cast<arith::AddFOp>(op), rw);
+  }
+};
+```
+
+两者都能假定根是浮点加法。若把 `ByName` 的构造函数改成任意根，原来的 `cast` 就失去前提，必须先 `dyn_cast` 或改用操作通用接口。只有在这一步扩大候选，`tt.return` 才开始威胁原本安全的索引操作。
+
+读 [PatternMatch.h](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/IR/PatternMatch.h) 时，可以把模板继承和一次实际调用分开画。
+
+```mermaid
+classDiagram
+  Pattern <|-- RewritePattern
+  RewritePattern <|-- OpOrInterfaceRewritePatternBase
+  OpOrInterfaceRewritePatternBase <|-- OpRewritePattern
+  OpOrInterfaceRewritePatternBase <|-- OpInterfaceRewritePattern
+  RewritePattern <|-- OpTraitRewritePattern
+  OpRewritePattern <|-- ByClass
+  RewritePattern <|-- ByName
+```
+
+```mermaid
+sequenceDiagram
+  participant P as Pass
+  participant S as RewritePatternSet
+  participant A as 模式选择器
+  participant T as 类型化包装层
+  participant R as ByClass
+  P->>S: add ByClass 并传入 ctx
+  S->>T: 构造时记录 arith.addf 和优先级
+  P->>A: 交给驱动器调度
+  A->>T: 给出名字已匹配的 Operation 指针
+  T->>R: 转成 AddFOp 后调用重载
+  R-->>A: 返回这次改写的结果
+```
+
+按 Trait 分发仍给你 `Operation *`，因为一个性质可以由完全不同的操作共享。按接口分发则能给你一个可以调用公共方法的接口对象。二者都能缩小候选，但进入回调后手里有什么能力并不一样。
+
+### 规则变多以后怎么注册
+
+假设团队只审过六种操作，希望每种操作仍有独立的根索引，又不想维护六份函数体。可以在上面的 `Typed` 基础上做参数包展开。
+
+```cpp
+template <typename... Ops>
+void populateReviewed(RewritePatternSet &patterns) {
+  (patterns.add<Typed<Ops>>(patterns.getContext()), ...);
+}
+
+// 在 Pass 内
+populateReviewed<arith::AddFOp, arith::SubFOp, arith::MulFOp,
+                 arith::CmpFOp, math::ExpOp, math::SqrtOp>(patterns);
+```
+
+`typename... Ops` 代表一串类型，括号内的逗号折叠表达式将一次注册展开成多次调用。若把取输入的逻辑也放进模板体，`v` 的类型依赖模板参数时，编译器可能需要 `v.template getDefiningOp<...>()` 消除语法歧义。让公共主体接收普通 `Operation *` 可以减少这类模板细节。
+
+| 方案 | 新增操作需要改哪里 | 开发者承担的证明 |
+|---|---|---|
+| 加法专用 | 新写规则 | 逐个核对构造器和字段 |
+| 批量模板注册 | 扩充审核列表 | 新操作满足公共主体假设 |
+| 任意根加动态约束 | 可能无需改注册 | 从零结果、区域到类型逐层防御 |
+| 按 Trait 或接口 | 方言声明公共能力 | 验证本次输入和实例属性，信任声明的语义 |
+
+一个实际的选择方法是先问“已知的操作有什么共同点”。若唯一共同点是当前产品只允许这些名字，显式清单最容易审查。若共同点是逐元素语义，而且规则希望覆盖后来新增的操作，按特征匹配更自然。
+
 ## 四、断言为什么发生在 dyn_cast 那一行
 
 在任意根版本中，下面一行看起来已经做了动态检查。
@@ -260,6 +435,63 @@ if (!ty)
 | `arith.select` | `i1, f32, f32` | `f32`，条件决定选哪个数据值 |
 
 比较语法末尾标注的是被比较的输入类型。若从第一个输入抄结果类型，比较会错成浮点数，选择会错成布尔值。这张表只说明类型关系，能否进入某条规则还取决于具体版本的特征和输入形式。
+
+### 类型检查与数据流检查分开写
+
+```mermaid
+flowchart TD
+  V["一个已存在的 Value"] --> T["getType"]
+  T --> S["标量，例如 i1 或 f32"]
+  T --> H["有形状的类型 ShapedType"]
+  H --> R["TensorType"]
+  H --> O["VectorType 或 MemRefType"]
+  R --> K["RankedTensorType"]
+  R --> U["UnrankedTensorType"]
+  K --> D["维数已知，部分长度运行时给出"]
+  K --> F["维数和各轴长度都已知"]
+```
+
+把图当作可查询的类型类别，不能由图推断完整的 C++ 继承布局。下面的检查可以用于任意 SSA 值，包括块参数。
+
+```cpp
+void describe(Value v) {
+  Type t = v.getType();
+  if (auto ranked = dyn_cast<RankedTensorType>(t)) {
+    llvm::errs() << "rank=" << ranked.getRank()
+                 << " element=" << ranked.getElementType() << "\n";
+    for (int64_t i = 0; i < ranked.getRank(); ++i) {
+      if (ranked.isDynamicDim(i))
+        llvm::errs() << "?\n";
+      else
+        llvm::errs() << ranked.getDimSize(i) << "\n";
+    }
+  } else if (auto unranked = dyn_cast<UnrankedTensorType>(t)) {
+    llvm::errs() << "unknown rank, element="
+                 << unranked.getElementType() << "\n";
+  }
+  if (auto *def = v.getDefiningOp())
+    llvm::errs() << "defined by " << def->getName() << "\n";
+  else
+    llvm::errs() << "block argument\n";
+}
+```
+
+把第一节的 `%A` 和 `%x` 分别传进去。两者的秩、形状和元素类型完全一样，最后一行一个打印 `tt.splat`，一个打印 `block argument`。这正是只检查类型仍然会误改乘法的原因。
+
+### 动态形状扩展还缺哪条边
+
+系统 Tensor 方言的动态版本可以这样写。`index` 是 MLIR 用于索引和大小的整数类型，`%n` 是运行时传入的长度。
+
+```mlir
+func.func @dynamic(%a: f32, %b: f32, %n: index) -> tensor<?xf32> {
+  %x = tensor.splat %a[%n] : tensor<?xf32>
+  %y = tensor.splat %b[%n] : tensor<?xf32>
+  %z = arith.addf %x, %y : tensor<?xf32>
+  return %z : tensor<?xf32>
+}
+```
+
+若已保证执行标量加法安全，可将加法改成 `%s = arith.addf %a, %b : f32`，再用 `tensor.splat %s[%n] : tensor<?xf32>`。原结果类型只告诉我们有一个问号，重建时还要找到 `%n`。如果右边使用另一个参数 `%m`，两个静态类型相同也不能单凭类型推出运行时长度相等。第一版扩展可以只接受动态尺寸列表逐个引用同一 SSA 值的情况。不同值可能相等，那要靠更强的形状分析证明。若长度可能为零，重新检查前面讨论的额外执行问题。
 
 ## 五、编译自己的 lab-opt
 
@@ -324,6 +556,7 @@ struct Combine : OpTraitRewritePattern<OpTrait::Elementwise> {
 };
 
 struct TensorAdds {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TensorAdds)
   unsigned count = 0;
   explicit TensorAdds(Operation *root) {
     root->walk([&](arith::AddFOp a) {
@@ -410,7 +643,7 @@ flowchart TD
 
 在已有的 `ttir-opt` 工程中，保留对应版本的 Triton 头文件、方言注册和原来的 `registerReorderBroadcastPass()`。将 `Combine` 里的 `tensor::SplatOp` 两处换成 `triton::SplatOp`，两处 `s.getInput()` 换成 `s.getSrc()`。若所用版本没有相同的 `getType()` 便捷方法，可以用 `s->getResult(0).getType()`。在原 Pass 的 `runOnOperation` 注册 `patterns.add<Combine>(&getContext())`，保留驱动器失败处理，描述改为 `Move tt.splat after scalarizable elementwise operations`。实验用统计和第二个 `main` 无需搬入。
 
-这条迁移路径需用目标工程绑定的 LLVM 重新编译。本文实际编译的是上面的独立程序。第一节跑的是 Triton 包自带的规则，两者支持范围不同。
+本节后半部分会用 Triton 自己的构建产物把这个版本继续扩展到多结果和常量，并用独立的 `ttir-opt` 运行。
 
 ### 为什么不直接复制所有属性
 
@@ -429,6 +662,209 @@ Operation *inner = rw.create(state);
 克隆仍有语义边界。张量类型的 encoding 可以描述布局，discardable attributes 是附加在操作上的可丢弃属性。描述张量各轴的提示移到标量上就失去了轴。实验遇到带编码的结果或根上有附加属性时保守退出。[Triton 这份源码](https://github.com/triton-lang/triton/blob/edc9cda7e34c5d7c78fe8185a6b981942ba130fa/lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp)里的 `expandElementwiseResults` 则专门把 `tt.contiguity`、`tt.divisibility` 和 `tt.constancy` 从内部操作移到扩展结果上。该源码还识别元素完全相同的稠密常量，并处理多结果。固定提交与本机 Python 包应分开看待。
 
 例如 `arith.constant dense<2.0> : tensor<4xf32>` 没有 `tt.splat` 生产者。要支持它，可以先用 `matchPattern(v, m_Constant(&attr))` 提取 `DenseElementsAttr`，检查 `attr.isSplat()`，记下标量常量属性。等所有输入检查完，再创建相应标量常量。若想继续穿过任意计算链证明每个元素相同，就进入了**一致性分析**的范围，需要规定哪些操作保持一致性、分支合流如何处理以及何时放弃判断。
+
+### 真正编译一份使用 tt.splat 的通用规则
+
+先确定两项要突破的限制。`arith.subf dense<2.0>, splat(x)` 里常量也是均匀的，必须把它放在标量减法的左侧。`arith.addui_extended` 计算无符号加法，分别产生截断后的和与表示进位的布尔值，两个结果都需要接回原来的使用者。
+
+下面的输入保存在 `advanced/cases.mlir`。第三个函数刻意让左边先匹配常量，右边才失败，检查是否在失败前就插入了新操作。
+
+```mlir
+module {
+  tt.func @carry(%a: i32, %b: i32) -> (tensor<4xi32>, tensor<4xi1>) {
+    %x = tt.splat %a : i32 -> tensor<4xi32>
+    %y = tt.splat %b : i32 -> tensor<4xi32>
+    %s, %c = arith.addui_extended %x, %y : tensor<4xi32>, tensor<4xi1>
+    tt.return %s, %c : tensor<4xi32>, tensor<4xi1>
+  }
+  tt.func @constant(%a: f32) -> tensor<4xf32> {
+    %x = tt.splat %a : f32 -> tensor<4xf32>
+    %k = arith.constant dense<2.0> : tensor<4xf32>
+    %r = arith.subf %k, %x : tensor<4xf32>
+    tt.return %r : tensor<4xf32>
+  }
+  tt.func @vary(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %k = arith.constant dense<2.0> : tensor<4xf32>
+    %r = arith.subf %k, %x : tensor<4xf32>
+    tt.return %r : tensor<4xf32>
+  }
+}
+```
+
+对第一个函数，取容易手算的 8 位版本来理解进位。250 加 10 等于 260，低八位是 4，进位是 1。若两个输入都是四份重复的数，结果分别是四个 4 和四个真。输入文件使用 32 位，原理相同。先做一次标量扩展加法，再把它的两个结果各自扩展，能保持结果之间的对应关系。
+
+```graphviz
+digraph carry {
+  node [shape=box,style=rounded]
+  a [label="%a : i32"]; b [label="%b : i32"]
+  add [label="arith.addui_extended"]
+  sum [label="结果 0 · i32"]; flag [label="结果 1 · i1"]
+  s [label="splat → tensor<4xi32>"]; c [label="splat → tensor<4xi1>"]
+  ret [label="tt.return"]
+  a -> add; b -> add; add -> sum; add -> flag; sum -> s; flag -> c
+  s -> ret [label="第 0 项"]; c -> ret [label="第 1 项"]
+}
+```
+
+下面是 [tt.cpp](https://github.com/hqu-little-boy/blog/blob/main/examples/splat-combine/advanced/tt.cpp) 中完整的匹配与改写主体。先读到 `constants.emplace_back` 停下来，确认这一段没有任何 IR 写入。
+
+```cpp
+struct Combine : OpTraitRewritePattern<OpTrait::Elementwise> {
+  using OpTraitRewritePattern::OpTraitRewritePattern;
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rw) const override {
+    if (!op->getNumResults() || !op->getNumOperands() ||
+        op->getNumRegions() || op->getNumSuccessors())
+      return failure();
+    auto ns = op->getName().getDialectNamespace();
+    if ((ns != "arith" && ns != "math") ||
+        !op->hasTrait<OpTrait::Scalarizable>() || !isPure(op) ||
+        !op->getDiscardableAttrDictionary().empty())
+      return failure();
+
+    auto first = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!first || !first.hasStaticShape() || first.getNumElements() == 0)
+      return failure();
+    auto accepts = [&](Type type) {
+      auto t = dyn_cast<RankedTensorType>(type);
+      return t && !t.getEncoding() && t.getShape() == first.getShape() &&
+             isa<IntegerType, FloatType>(t.getElementType());
+    };
+    SmallVector<Type> types;
+    for (Type t : op->getResultTypes()) {
+      if (!accepts(t))
+        return failure();
+      types.push_back(cast<RankedTensorType>(t).getElementType());
+    }
+
+    SmallVector<Value> args(op->getNumOperands());
+    SmallVector<std::pair<unsigned, TypedAttr>> constants;
+    for (auto [i, v] : llvm::enumerate(op->getOperands())) {
+      if (!accepts(v.getType()))
+        return failure();
+      if (auto s = v.getDefiningOp<triton::SplatOp>()) {
+        args[i] = s.getSrc();
+        continue;
+      }
+      DenseElementsAttr dense;
+      if (!matchPattern(v, m_Constant(&dense)) || !dense.isSplat())
+        return rw.notifyMatchFailure(op, "expected uniform input");
+      auto attr = dyn_cast<TypedAttr>(dense.getSplatValue<Attribute>());
+      if (!attr || !arith::ConstantOp::isBuildableWith(attr, attr.getType()))
+        return failure();
+      constants.emplace_back(i, attr);
+    }
+
+    for (auto [i, attr] : constants)
+      args[i] = arith::ConstantOp::create(rw, op->getLoc(), attr).getResult();
+    Operation *inner = mlir::clone(rw, op, types, args);
+    SmallVector<Value> replacements;
+    for (auto [type, value] :
+         llvm::zip_equal(op->getResultTypes(), inner->getResults())) {
+      auto s = triton::SplatOp::create(rw, op->getLoc(), type, value);
+      replacements.push_back(s.getResult());
+    }
+    rw.replaceOp(op, replacements);
+    return success();
+  }
+};
+```
+
+**第一遍，收集结果规格。** 要求至少一个结果，因此能安全取第一个结果的形状。随后每个输入和结果独立核对形状、编码、元素类型。这里仅接收整数与浮点数，结果用 `types` 按原序保存。比较与进位测试依赖“形状必须一致、元素类型允许不同”这一点。
+
+**第二遍，给每个操作数留位。** `SmallVector<Value> args(n)` 立即产生 n 个空句柄，`reserve(n)` 只扩容量、长度保持不变。若把前者换成后者再写 `args[i]`，就又引进一个越界。另一个容易混淆的写法 `SmallVector<Value, 4>` 中 4 只是内联存储容量，既不预填四项也不限制最多四项。
+
+`llvm::enumerate` 把序号和值一起交给循环。直接 splat 占据自己的槽。`m_Constant` 是匹配常量的工具，`DenseElementsAttr` 描述稠密元素集合，`isSplat()` 体现这里需要的每个元素都相同。`getSplatValue` 取出那个重复的值，`TypedAttr` 让我们还能取得它的标量类型。`isBuildableWith` 在改写前检查它能否用算术常量表示。
+
+| 遍历进度 | `args[0]` | `args[1]` | 待创建常量 | 已改动 IR 吗 |
+|---|---|---|---|---|
+| 开始处理 `@constant` | 空 | 空 | 无 | 否 |
+| 发现左侧常量 | 空 | 空 | 第 0 项为 2.0 | 否 |
+| 发现右侧 splat | 空 | `%a` | 第 0 项为 2.0 | 否 |
+| 所有检查通过 | 新标量常量 | `%a` | 已处理 | 是 |
+
+若先把所有 splat 来源压入数组，最后再追加常量，`2 - a` 就会变成 `a - 2`。取 `a=5`，结果从负三变成正三，即使验证器通过也能发现错误。`@vary` 的第二个输入是块参数，执行到第三行之前就返回失败，临时容器离开作用域，没有需要撤销的 IR。
+
+**第三遍，统一创建与替换。** `zip_equal` 让原始结果类型和标量结果按相同下标配对，要求两段序列长度相等。`replaceOpWithNewOp` 适合一个新操作接管原根的全部结果。这里两个新 splat 各提供一项，所以先收集，再用 `replaceOp(op, replacements)` 同时接回。若只需要和、不用进位，未被使用的那条 splat 可由后续清理移除，标量加法本身仍可能需要保留。
+
+### 构建与版本排错
+
+配套脚本针对本机 ARM64、已完成的 Triton 源码构建和同套 LLVM 静态库。先在实验目录执行以下命令。其他机器请按实际位置设置三个路径。没有这些源码产物时，仍可先完成系统 MLIR 23 实验。
+
+```bash
+cd advanced
+export TRITON_SRC="$HOME/git/triton"
+export TRITON_BUILD="$TRITON_SRC/debug"
+export LLVM_ROOT="$HOME/.triton/llvm/llvm-ubuntu-arm64"
+"$LLVM_ROOT/bin/llvm-config" --version
+bash build.sh
+./ttir-opt --lab-reorder-broadcast --verify-each cases.mlir > out.mlir
+FileCheck-23 check.txt < out.mlir
+./ttir-opt --lab-reorder-broadcast ../input.mlir
+```
+
+这里实际用到的链接命令如下。`TritonIR.dir` 提供方言对象文件，`debug/include` 提供构建阶段生成的头文件。链接组允许链接器反复查找静态库间的依赖。为了让实验容易复现，脚本列入了配套的 MLIR 与 LLVM 库，正式工程应通过自己的构建目标管理依赖。
+
+```bash
+#!/usr/bin/env bash
+set -eu
+T=${TRITON_SRC:-$HOME/git/triton}
+B=${TRITON_BUILD:-$T/debug}
+L=${LLVM_ROOT:-$HOME/.triton/llvm/llvm-ubuntu-arm64}
+"$L/bin/clang++" -std=c++20 -fno-rtti -fno-exceptions \
+  -I"$T/include" -I"$B/include" -isystem "$L/include" tt.cpp \
+  "$B"/lib/Dialect/Triton/IR/CMakeFiles/TritonIR.dir/*.o \
+  -Wl,--start-group "$L"/lib/libMLIR*.a "$L"/lib/libLLVM*.a -Wl,--end-group \
+  -lpthread -ldl -lz -lzstd -lm -o ttir-opt
+```
+
+这次实际构建遇到两个很有教学价值的报错。
+
+- `no member named 'clone' in namespace 'mlir'`。这里用的自由函数需要显式包含 `mlir/Dialect/Utils/StructuredOpsUtils.h`。不能依赖另一套头文件恰好间接包含它。另一个 `rw.clone(*op)` 是成员函数，不能原样接收这里的新类型和新操作数列表。
+- `Using TypeID on a class with an anonymous namespace`。匿名命名空间允许两个编译单元各自定义同名类，只按打印出的类型名区分可能冲突。给 `TensorAdds` 等内部分析类加入 `MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TensorAdds)`，让类型有明确身份。某套构建没报出这个问题，不能说明另一套开启检查的构建也会接受。
+
+本机实际输出如下。留意第二个函数的减法顺序和第三个函数留下的张量常量。
+
+```mlir
+module {
+  tt.func @carry(%arg0: i32, %arg1: i32) -> (tensor<4xi32>, tensor<4xi1>) {
+    %sum, %overflow = arith.addui_extended %arg0, %arg1 : i32, i1
+    %0 = tt.splat %sum : i32 -> tensor<4xi32>
+    %1 = tt.splat %overflow : i1 -> tensor<4xi1>
+    tt.return %0, %1 : tensor<4xi32>, tensor<4xi1>
+  }
+  tt.func @constant(%arg0: f32) -> tensor<4xf32> {
+    %cst = arith.constant 2.000000e+00 : f32
+    %0 = arith.subf %cst, %arg0 : f32
+    %1 = tt.splat %0 : f32 -> tensor<4xf32>
+    tt.return %1 : tensor<4xf32>
+  }
+  tt.func @vary(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %cst = arith.constant dense<2.000000e+00> : tensor<4xf32>
+    %0 = arith.subf %cst, %arg0 : tensor<4xf32>
+    tt.return %0 : tensor<4xf32>
+  }
+}
+```
+
+### 还能不能支持一部分输入本来就是标量
+
+先看一个合法的混合输入。`arith.select` 可以用一个标量条件选择整个张量。若两路都是铺满，条件可直接复用。
+
+```mlir
+// 输入
+%t = tensor.splat %a : tensor<4xf32>
+%f = tensor.splat %b : tensor<4xf32>
+%v = arith.select %cond, %t, %f : tensor<4xf32>
+
+// 候选结果
+%s = arith.select %cond, %a, %b : f32
+%r = tensor.splat %s : tensor<4xf32>
+```
+
+这里 `%cond` 是一个 `i1`，决定整条数据路径。若变成每个位置各有一位的 `tensor<4xi1>`，就要证明它也均匀。一个变化的条件可以让两个均匀分支交替出现。处理这种扩展时要按操作的参数位置检查，比如只放行选择操作的第 0 项，要求标量条件为 `i1`。当前两个通用实现都保守拒绝标量条件。不能把“遇到非张量就直接塞进参数列表”推广到所有方言，尺寸、轴、地址和掩码有各自的规则。
+
+最后再看广播的另一种形式。若 `A` 的形状是 `[4,1]`，沿第二轴扩成 `[4,8]`，每一行内部相同，行与行仍可能不同。平方可以回到 `[4,1]` 做，不能回到一个标量。若第二个输入来自 `[1,8]`，它沿另一个方向变化，两个输入没有共同的小形状可以直接逐位置相加。要扩展到 `tt.broadcast`，下一步要证明的是输入坐标映射能否共用。
 
 ## 六、验证器、返回值和改写边界
 
@@ -473,6 +909,79 @@ FailureOr<Type> scalarResult(Operation *op) {
 
 匹配失败是常态。完全没有可优化的操作，驱动器照样可以成功结束。反过来，规则一直成功也可能让整个阶段失败，例如两条相反的规则不停把铺满前移再后移。支持 LLVM 调试日志的构建可加 `-debug-only=greedy-rewriter` 观察失败原因，普通发行构建可能不接受这个选项。
 
+### 从调用者的角度选择返回类型
+
+假设我们要写一个辅助函数，收集所有 splat 的来源，同时希望调试时知道第几个参数不支持。下面把三种返回语义放在一条调用链里。第一层只查询值来自哪里，第二层决定能否收集整组输入，第三层才向驱动器报告匹配结果。
+
+```cpp
+static std::optional<Value> findSource(Value v) {
+  if (auto s = v.getDefiningOp<tensor::SplatOp>())
+    return s.getInput();
+  return std::nullopt;
+}
+
+static FailureOr<SmallVector<Value>> collectSources(Operation *op,
+                                                     unsigned &badIndex) {
+  SmallVector<Value> args;
+  args.reserve(op->getNumOperands());
+  for (auto [i, v] : llvm::enumerate(op->getOperands())) {
+    auto src = findSource(v);
+    if (!src) {
+      badIndex = i;
+      return failure();
+    }
+    args.push_back(*src);
+  }
+  return args;
+}
+```
+
+在已经排除零输入、检查类型和副作用的匹配函数中，可以这样接上。示例只替换收集逻辑，后面仍要真正完成改写。
+
+```cpp
+unsigned badIndex = 0;
+auto inputs = collectSources(op, badIndex);
+if (failed(inputs))
+  return rw.notifyMatchFailure(op, [&](Diagnostic &diag) {
+    diag << "operand " << badIndex << " is not a direct splat";
+  });
+auto &args = *inputs;
+```
+
+`optional` 表示一种来源可能不存在。`FailureOr` 让调用方通过 `failed` 判断整个收集过程是否完成。`args` 引用了 `inputs` 里的容器，不可在它离开作用域后继续使用。若需要完全保留第五节的限制，还要逐个确认输入形状和编码。
+
+还有一个常见误用，辅助函数里 `return success(hasOneResult);` 很合理，把它作为 `matchAndRewrite` 的最后一行通常就错了。“条件满足”和“已经改了 IR”是两个不同的后置条件。
+
+```mermaid
+flowchart TD
+  A["同一个根"] --> B{"专用模式能完成改写吗"}
+  B -->|否，failure| C{"通用模式能完成改写吗"}
+  B -->|是，success| D["本次尝试结束，更新工作列表"]
+  C -->|是| D
+  C -->|否| E["本轮保留，继续处理其他根"]
+  D --> F{"整个驱动过程是否完成"}
+  E --> F
+  F -->|达到不动点| G["驱动器成功，即使没有一条模式命中"]
+  F -->|达到限制仍未完成| H["驱动器失败，Pass 决定如何报告"]
+```
+
+### 错误诊断应该出现在哪里
+
+用一对真实的失败输入区分。`arith.mulf %A, %x` 使用了普通张量，符合操作规范，只是这里不优化。给它 `emitError` 会把正常程序误报成编译错误。另一方面，假设自定义方言规定两路张量元素类型必须完全一样，这条规则应当由操作自身验证。ODS 中设置 `let hasVerifier = 1;` 后，在生成类对应的实现文件定义方法。
+
+```cpp
+// 假定 ODS 已将 lhs 和 rhs 约束为有秩张量
+LogicalResult ScoreOp::verify() {
+  auto a = cast<RankedTensorType>(getLhs().getType());
+  auto b = cast<RankedTensorType>(getRhs().getType());
+  if (a.getElementType() != b.getElementType())
+    return emitOpError("requires matching input element types");
+  return success();
+}
+```
+
+若只是某一代设备额外要求输入为半精度，别把它写成整个方言的永久限制。可以由设备检查 Pass 在找到不支持的类型后调用 `emitError`，通过 `WalkResult::interrupt()` 停止查找，最后 `signalPassFailure()`。三步分别面向读诊断的人、遍历器和 Pass 管理器。
+
 ## 七、究竟是谁删掉了旧 splat
 
 先把第一节的变化定格在只改完加法的一刻。虚线是刚刚消失的使用关系。此刻 `%A` 还有乘法使用，`%B` 还有比较使用，两个都不能删。
@@ -505,6 +1014,85 @@ flowchart TD
 
 驱动器还可以做折叠（folding，例如把已知常量的计算直接化简）和区域简化。操作自己提供的 fold 钩子与另行注册的规范化模式是两条路径。传入一个自建规则集不会自动收齐所有方言的规范化规则。
 
+### 用监听器记录一次真实替换
+
+只看最后的 IR，难以知道某个 splat 是根本没有创建，还是创建后又被清掉。把下面的监听器放到第五节 `Lab` 定义之前。它和驱动器内部的工作列表各有自己的职责，监听器只记录事件。
+
+```cpp
+struct Trace : RewriterBase::Listener {
+  void notifyOperationInserted(Operation *op,
+                               OpBuilder::InsertPoint previous) override {
+    llvm::errs() << (previous.isSet() ? "move " : "insert ")
+                 << op->getName() << " " << op->getResultTypes() << "\n";
+  }
+  void notifyOperationErased(Operation *op) override {
+    llvm::errs() << "erase " << op->getName() << "\n";
+  }
+  void notifyOperationModified(Operation *op) override {
+    llvm::errs() << "modify " << op->getName() << "\n";
+  }
+};
+```
+
+在调用驱动器前构造 `Trace trace;` 和 `GreedyRewriteConfig cfg;`，执行 `cfg.setListener(&trace);`，然后把 `cfg` 作为第三个参数传入 `applyPatternsGreedily`。监听器对象要活到调用结束。配套 `trace.cpp` 已经接好，同时包含第九节分析实验。
+
+```bash
+bash trace.sh
+./trace-opt --lab-reorder-broadcast test.mlir > traced.mlir 2> events.log
+cat events.log
+```
+
+```text
+construct 1
+insert arith.addf f32
+insert tensor.splat tensor<4xf32>
+modify arith.cmpf
+modify math.exp
+erase arith.addf
+insert math.exp f32
+insert tensor.splat tensor<4xf32>
+modify func.return
+erase math.exp
+insert arith.cmpf i1
+insert tensor.splat tensor<4xi1>
+modify func.return
+erase arith.cmpf
+erase tensor.splat
+erase tensor.splat
+construct 0
+work=4 stale=4 hit=0 after=0
+```
+
+先遮住第一行和最后两行。剩余事件可以拆成四段。
+
+| 事件 | 用 SSA 关系解释 |
+|---|---|
+| 插入标量加法和一个张量 splat，修改比较与指数，删除旧加法 | 原张量和有两个使用者，两者的操作数都要改 |
+| 插入标量指数和另一个 splat，修改返回操作，删除旧指数 | 返回值第 0 项接到新结果 |
+| 插入标量比较和布尔 splat，再次修改返回操作，删除旧比较 | 返回值第 1 项接到新结果 |
+| 连续删除两条 splat | 中间和的广播与原 `%B` 广播都不再需要 |
+
+相同类型的两个 `erase tensor.splat` 仅凭日志无法判断彼此的先后身份，需要结合最终使用关系推导。若确实要跟踪单个节点，可在首次见到时给它分配本次运行的序号，在删除通知里先打印序号再移除映射。不能保留指针等全部结束后再解引用。驱动器改变遍历顺序时，指数和比较也可能互换先后，测试应优先检查最终依赖。
+
+### 把“谁通知谁”落到源码
+
+在 [GreedyPatternRewriteDriver.cpp](https://github.com/llvm/llvm-project/blob/main/mlir/lib/Transforms/Utils/GreedyPatternRewriteDriver.cpp) 查找删除通知时，先问它为什么必须在操作还可以检查的时候收到消息。删除根会移除操作数的使用边，若完全销毁后才尝试枚举，就失去了定位上游生产者的入口。下面用伪代码说明分工，省略范围、入队去重、使用次数筛选与版本差异。
+
+```text
+收到根即将移除的通知
+    对每条旧输入边
+        找到定义者，块参数则跳过
+        若使用关系的变化值得复查，就将定义者加入工作列表
+    移除列表中指向旧根的待处理项
+
+工作列表取出一个仍有效的操作
+    若它已经可以安全删除
+        通过 rewriter 删除，触发新的通知
+    否则尝试折叠和模式
+```
+
+第一段只安排复查，第二段才决定是否删除。一个生产者从两个使用点减少到一个使用点，也可能触发某条只接受单次使用的融合规则。因而回访的价值还包括发现新的优化机会。
+
 ### 哪些删除必须自己完成
 
 | 意图 | 在普通重写器中使用 | 原操作的命运 |
@@ -526,6 +1114,52 @@ flowchart TD
 ```
 
 这里有两个使用点（use），却只有一个不同的使用者（user）。若手动先删左输入的生产者，再问右输入是否无人使用，右边已经是悬空指针。必须手动清理时，对这类独立叶子先用 `llvm::SmallPtrSet<Operation *, 4>` 去重，替换完根后再逐个检查 `isOpTriviallyDead`。本例让驱动器清理更简单。
+
+### 五种编辑操作，逐个看修改后还剩谁
+
+先从一个整型恒等式入手。`m_Zero()` 匹配零值，使用它需要 `mlir/IR/Matchers.h`。
+
+```cpp
+struct RemoveRightZero : OpRewritePattern<arith::AddIOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::AddIOp op,
+                                PatternRewriter &rw) const override {
+    if (!matchPattern(op.getRhs(), m_Zero()))
+      return failure();
+    rw.replaceOp(op, op.getLhs());
+    return success();
+  }
+};
+```
+
+`%r = arith.addi %x, %zero` 的每个使用点都改用 `%x`。因为现有值就能接管结果，无需造新操作。实际开启折叠时，内建化简可能先做了这件事，不能从最终 IR 推断这条自定义规则一定执行过。也别直接照搬到浮点加零，遇到带符号的零时要额外考虑浮点语义。
+
+如果想把“替换值”和“删除定义者”拆开看，在普通 `IRRewriter` 中可以写成下面的顺序。假定已证明整数加零成立并且该值能在全部使用点访问。
+
+```cpp
+rw.replaceAllUsesWith(add.getResult(), add.getLhs());
+// 此刻 add 仍存在，原结果已经无人读取
+rw.eraseOp(add);
+// 此后不能再访问 add
+```
+
+只想改变操作某个字段，使用 `rw.modifyOpInPlace(op, [&] { ... });`。例如分析阶段已经决定把一个自定义调度提示改为 8，就在回调里设置属性。若值已经为 8，匹配阶段直接拒绝，避免一遍遍写回相同内容。附加提示的名字和合法类型需要由目标方言规定。
+
+若发布模式明确允许移除一个只负责调试输出、没有结果的 `DebugPrintOp`，专用模式可以执行 `rw.eraseOp(op); return success();`。这一策略会改变可观察输出，需要明确的模式开关。另一个极端是用新硬件执行指令取代旧指令。只创建新的有副作用操作，期待 DCE 帮忙删旧的，可能导致设备执行两次。替换动作本身必须完整。
+
+最后，确实需要在同一回调中清理前面两个直接 splat 时，可按下面的顺序做。这里只处理彼此独立、没有嵌套的两个生产者。`lhs`、`rhs` 在替换前已经匹配成功。
+
+```cpp
+llvm::SmallPtrSet<Operation *, 4> old;
+old.insert(lhs.getOperation());
+old.insert(rhs.getOperation());
+rw.replaceOpWithNewOp<triton::SplatOp>(op, op.getType(), sum.getResult());
+for (Operation *producer : old)
+  if (isOpTriviallyDead(producer))
+    rw.eraseOp(producer);
+```
+
+`SmallPtrSet` 解决同一对象被重复计入的问题。它不能解决父子操作都被收集、删除父节点顺带销毁子节点的问题。若目标存在嵌套关系，需要先选择删除最外层的根，或者按依赖顺序处理，并在每次删除前保证句柄有效。
 
 ### 怎么证明规则会停
 
@@ -595,6 +1229,97 @@ module.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
 
 前序删除后必须阻止继续访问已销毁的内部结构。后序访问当前节点时子树已走完，可以直接删除当前节点。两种遍历都不保证自动回访此前看过的生产者。若先收集再统一修改，还要确保删除父节点不会让列表里的子节点指针失效，并先解决使用者依赖。
 
+### 对照实验，完全不用 Pattern 会怎样
+
+运行 `bash walk.sh`，再用 `./walk-opt --lab-reorder-broadcast test.mlir`。这个程序与 `lab-opt` 使用同一个命令行参数，实际执行的 `runOnOperation` 如下。
+
+```cpp
+void runOnOperation() override {
+    ModuleOp module = getOperation();
+    IRRewriter rw(&getContext());
+    module.walk<WalkOrder::PostOrder>([&](arith::AddFOp add) {
+      auto a = add.getLhs().getDefiningOp<tensor::SplatOp>();
+      auto b = add.getRhs().getDefiningOp<tensor::SplatOp>();
+      if (!a || !b)
+        return;
+      auto t = cast<RankedTensorType>(add.getType());
+      if (!t.hasStaticShape() || t.getNumElements() == 0 ||
+          t.getEncoding() || !add->getDiscardableAttrDictionary().empty())
+        return;
+      rw.setInsertionPoint(add);
+      auto *sum = mlir::clone(rw, add.getOperation(),
+                              TypeRange{t.getElementType()},
+                              ValueRange{a.getInput(), b.getInput()});
+      rw.replaceOpWithNewOp<tensor::SplatOp>(add, t, sum->getResult(0));
+    });
+  }
+```
+
+`setInsertionPoint(add)` 让后续创建发生在原加法之前。在普通 SSA 控制流区域，一个定义要能在使用点看到。若一个块的每条入口路径都要经过另一个块，就说后者支配它。同一块里还要检查先后顺序。由于旧 splat 的输入在原本使用时已经可用，我们在原根前重建标量操作，可以让新的结果支配原来的使用点。
+
+```mlir
+module {
+  func.func @chain(%arg0: f32, %arg1: f32, %arg2: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xi1>, tensor<4xf32>) {
+    %splat = tensor.splat %arg0 : tensor<4xf32>
+    %splat_0 = tensor.splat %arg1 : tensor<4xf32>
+    %0 = arith.addf %arg0, %arg1 fastmath<contract> : f32
+    %splat_1 = tensor.splat %0 : tensor<4xf32>
+    %1 = math.exp %splat_1 : tensor<4xf32>
+    %2 = arith.cmpf ogt, %splat_1, %splat_0 : tensor<4xf32>
+    %3 = arith.mulf %splat, %arg2 : tensor<4xf32>
+    return %1, %2, %3 : tensor<4xf32>, tensor<4xi1>, tensor<4xf32>
+  }
+}
+```
+
+这里有两个因素同时变化，必须分别观察。第一，手写回调只处理加法，指数与比较都不会被改写。第二，普通 walk 没有清理副产物。当前分支例子恰好每个 splat 都有人用，不能用它单独证明第二点。把下面的单路径例子保存为 `one.mlir`。
+
+```mlir
+module {
+  func.func @one(%a: f32, %b: f32) -> tensor<4xf32> {
+    %x = tensor.splat %a : tensor<4xf32>
+    %y = tensor.splat %b : tensor<4xf32>
+    %z = arith.addf %x, %y : tensor<4xf32>
+    return %z : tensor<4xf32>
+  }
+}
+```
+
+```bash
+for tool in walk-opt lab-opt; do
+  echo "$tool"
+  "./$tool" --lab-reorder-broadcast one.mlir | grep -c tensor.splat
+done
+```
+
+同样只存在一次加法机会，手动遍历留下三条 splat，默认贪婪驱动器留下最后一条。这里才隔离出清理行为的差异。也可以给手动版本接一个单独的 `mlir-opt-23 --canonicalize`，再观察哪些多余生产者消失。
+
+### 亲自走一遍前序和后序
+
+```mermaid
+flowchart TD
+  M["module"] --> F["func.func foo"]
+  M --> G["func.func bar"]
+  F --> A["常量 a"]
+  F --> I["scf.if"]
+  I --> B["常量 b"]
+  I --> C["加法 c"]
+  F --> R["foo 的 return"]
+  G --> D["常量 d"]
+  G --> T["bar 的 return"]
+```
+
+暂时忽略分支终结操作，按块中顺序从左往右读。`scf.if` 包含分支区域，`return` 是函数块里的终结操作，规定控制如何离开块。
+
+| 回调策略 | 依次进入回调的节点 |
+|---|---|
+| 前序，始终 advance | module、foo、a、if、b、c、foo 返回、bar、d、bar 返回 |
+| 前序，在 if 返回 skip | module、foo、a、if、foo 返回、bar、d、bar 返回 |
+| 前序，在 c 返回 interrupt | module、foo、a、if、b、c |
+| 后序，始终继续 | a、b、c、if、foo 返回、foo、d、bar 返回、bar、module |
+
+`skip` 控制当前节点下面的遍历，无法使已经访问过的节点“撤销访问”。如果在 `if` 处只写普通 `return;`，这次回调不处理 `if`，但是 b 和 c 依旧进入回调。也不要把后序理解成沿 SSA 从使用者到生产者排序。a 和 c 都是块内操作或嵌套操作，数据依赖和包含关系有各自的顺序。
+
 ### 什么时候分阶段
 
 - 只想打印、查找、做一次检查，用 `walk`。始终必须成立的约束适合写进操作验证器。只在特定硬件阶段才成立的限制适合单独检查，遇到错误时发诊断、打断遍历，再由 Pass 调用 `signalPassFailure()`。
@@ -602,6 +1327,121 @@ module.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
 - 必须先完成 splat 下沉，再规划布局时，分两次调用驱动器或拆两个 Pass。第二阶段创造的第一阶段机会不会自动重跑。可把注册逻辑提取为 `populateSplatPatterns(RewritePatternSet &patterns)`，让不同阶段复用。
 - 需要全局决策时，先分析再把选定的配置按值传给规则，例如 `patterns.add<MyPattern>(ctx, minElements)`。自定义构造函数初始化基类和成员。阈值要靠目标机器的测量确定。
 - 若要求低层化（lowering，即把高层操作翻译成更接近硬件的表示）结束后某种操作必须消失，使用 [Dialect Conversion](https://mlir.llvm.org/docs/DialectConversion/)。通过 `ConversionTarget` 标出非法操作，用 `OpConversionPattern` 和必要的 `TypeConverter` 完成转换。`applyPartialConversion` 要求明确非法的操作得到合法化，普通贪婪驱动器允许未匹配的操作留下。
+
+### 从一个小文件走到可维护的 Pass
+
+初学时最常见的写法是每遇到一个操作就在 `walk` 里建一组规则，再调用一次模块级驱动器。外层已经在走嵌套树，内层又走同一段结构，可能重复访问甚至使外层保存的节点失效。先决定调度单位，再决定规则如何取得信息。
+
+| 当前要解决的问题 | 调度单位 | 建议入口 |
+|---|---|---|
+| 全模块符号或跨函数资源分配 | `ModuleOp` | 模块级分析与规划 |
+| 每个普通函数单独做代数化简 | `func::FuncOp` | 在模块流水线嵌套函数 Pass |
+| 每个 Triton 函数单独处理 | `triton::FuncOp` | 在 `tt.func` 上调度相应 Pass |
+| 指定几个根作为初始集合 | 操作列表 | `applyOpPatternsGreedily` |
+| 本阶段必须消除所有某类非法操作 | 转换目标定义的作用域 | `applyPartialConversion` 或 `applyFullConversion` |
+
+将配置与匹配分离的一个做法是把下列成员加入第五节 `Combine`，替换原先的继承构造声明。这里让小张量也能参加默认实验，阈值只演示参数传递。
+
+```cpp
+struct Options {
+  int64_t minElements = 1;
+  bool enabled = true;
+};
+
+// 以下两项放在 Combine 类内
+Options options;
+Combine(MLIRContext *ctx, Options opts)
+    : OpTraitRewritePattern(ctx), options(opts) {}
+// 确认静态形状后再检查
+// if (ty.getNumElements() < options.minElements) return failure();
+```
+
+把集合构造提取出来后，入口只需要安排策略和错误处理。`Options` 按值拷贝进规则，驱动器运行时不依赖局部配置对象的生命周期。
+
+```cpp
+static void populateSplatPatterns(RewritePatternSet &patterns, Options opts) {
+  if (opts.enabled)
+    patterns.add<Combine>(patterns.getContext(), opts);
+}
+
+// Lab 的成员函数
+void runOnOperation() override {
+  Options opts;
+  if (!opts.enabled) {
+    markAllAnalysesPreserved();
+    return;
+  }
+  RewritePatternSet patterns(&getContext());
+  populateSplatPatterns(patterns, opts);
+  if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
+    signalPassFailure();
+    return;
+  }
+}
+```
+
+为什么开关关闭后直接返回？即便规则集为空，驱动器仍可能执行折叠、无用操作清理和区域简化。若选项承诺完全跳过这个阶段，就不应启动驱动器。若选项只关闭某一条规则，其他规则仍可照常注册。
+
+实际需要根据模块特征制定策略时，可以先执行一次只读遍历。假设要了解最大的候选张量有多大，统计时排除标量和动态形状。
+
+```cpp
+int64_t largest = 0;
+module.walk([&](arith::AddFOp op) {
+  auto t = dyn_cast<RankedTensorType>(op.getType());
+  if (t && t.hasStaticShape())
+    largest = std::max<int64_t>(largest, t.getNumElements());
+});
+```
+
+把 `largest` 作为改写前的样本传给代价模型，可以得到本轮固定阈值。如果策略却要求“每次都选择当前最大的未改写节点”，这个快照就不够了。需要随修改维护候选集合，或每轮重新扫描。这正好引出下一节分析的有效期。
+
+### 注册顺序、阶段顺序和驱动器配置
+
+```mermaid
+flowchart TD
+  subgraph Together["同一个集合"]
+    W["待处理操作"] --> A["规则 A"]
+    W --> B["规则 B"]
+    A --> U["更新候选"]
+    B --> U
+    U --> W
+  end
+  subgraph Staged["分两阶段"]
+    X["A 执行到不动点"] --> Y["B 执行到不动点"]
+    Y --> Z["返回"]
+  end
+```
+
+若 A 能让 B 匹配，B 也能让 A 匹配，并且二者共同趋向同一种表示，同集合能利用双向产生的机会。若 B 需要 A 已经处理完整个模块，分别执行。下面的辅助函数可以接收不同的填充函数，避免把驱动器失败吞掉。
+
+```cpp
+template <typename Populate>
+static LogicalResult runStage(ModuleOp root, Populate populate) {
+  RewritePatternSet patterns(root.getContext());
+  populate(patterns);
+  return applyPatternsGreedily(root, std::move(patterns));
+}
+
+// 在 runOnOperation 内，假定已实现 populateLayoutPatterns
+if (failed(runStage(module, [&](RewritePatternSet &p) {
+      populateSplatPatterns(p, opts);
+    })) || failed(runStage(module, populateLayoutPatterns))) {
+  signalPassFailure();
+  return;
+}
+```
+
+`||` 短路求值保证第一阶段失败时不会进入第二阶段。若第二阶段需要重新获取依赖 IR 的分析，必须处理两次调用之间的缓存。分两个驱动器调用依旧处于一个 Pass 内。
+
+排查意外循环时，可以在 MLIR 23 的 `GreedyRewriteConfig` 中分别设置 `setMaxIterations(8)` 和 `setMaxNumRewrites(1000)`。前者限制区域模式应用与区域简化之间的迭代，后者限制每轮重写次数。数字仅用于调试。若指定少量起始操作，`setStrictness` 还能限制哪些操作允许进入列表。
+
+| 模式 | 可以加入列表的对象，仍需满足作用域约束 |
+|---|---|
+| `AnyOp` | 不额外按对象来源排除 |
+| `ExistingAndNewOps` | 初始列表中的对象和本次新建的对象 |
+| `ExistingOps` | 只允许最初在列表里的对象 |
+
+“原来就存在”在这里要对照初始工作列表理解。如果仅把加法放进初始集合，原来就存在的指数操作未必在这个集合里。调试时应同时检查入口、作用域和严格程度。
 
 ## 九、亲眼观察 Analysis 什么时候失效
 
@@ -646,7 +1486,7 @@ void runOnOperation() override {
   test.mlir > /dev/null
 ```
 
-保留声明时预期一次 `construct 1`、两次 `read 1`。删除保留声明再编译，默认规则下两次读取前各构造一次。两次单独启动进程不能观察这个差别，因为它们不共享缓存。
+实测保留声明时出现一次 `construct 1`、两次 `read 1`。删除保留声明再编译，默认规则下两次读取前各构造一次。两次单独启动进程不能观察这个差别，因为它们不共享缓存。
 
 从 [Pass.cpp](https://github.com/llvm/llvm-project/blob/main/mlir/lib/Pass/Pass.cpp) 搜索 `am.invalidate`，再到 [AnalysisManager.h](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/Pass/AnalysisManager.h) 看 `AnalysisMap`、`NestedAnalysisMap` 和 `isInvalidated`。常规 Pass 执行结束时，框架依据保留声明处理缓存，之后按需重建。保留声明是开发者的保证，框架不会逐条推导改写影响。
 
@@ -689,6 +1529,116 @@ struct Allocation {
 1. 能从当前根重新查到的信息，例如使用次数，匹配时现查。硬件容量、编译选项等稳定配置可以按值传入。
 2. 全局信息只在下一阶段需要时，拆 Pass，或在阶段之间显式清理再请求。
 3. 每次改写都要全局信息时，考虑增量维护。通过 `RewriterBase::Listener` 接收插入、替换、删除和原地修改通知，覆盖折叠、死代码清理、嵌套区域变化等路径。开发时定期全量重算，与增量结果比较。若覆盖不全，宁可重新分析。
+
+### 追踪三层缓存依赖，为什么保留 Plan 仍然会丢掉它
+
+前面的片上存储例子说明了动机。现在用可运行的 `trace.cpp` 观察失效传播。为了让每个数字都能心算，规定测试中的每条张量加法贡献 4 个逻辑位置，实际产品应逐条读取形状。`Plan` 只保存这个估算值，模拟下一阶段读取代价的过程。
+
+```cpp
+struct Estimate {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Estimate)
+  unsigned work;
+  Estimate(Operation *, AnalysisManager &am)
+      : work(am.getAnalysis<TensorAdds>().count * 4) {}
+  bool isInvalidated(const AnalysisManager::PreservedAnalyses &pa) {
+    return !pa.isPreserved<Estimate>() || !pa.isPreserved<TensorAdds>();
+  }
+};
+struct Plan {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Plan)
+  unsigned work;
+  Plan(Operation *, AnalysisManager &am)
+      : work(am.getAnalysis<Estimate>().work) {}
+  bool isInvalidated(const AnalysisManager::PreservedAnalyses &pa) {
+    return !pa.isPreserved<Plan>() || !pa.isPreserved<Estimate>();
+  }
+};
+```
+
+```graphviz
+digraph dep {
+  node [shape=box,style=rounded]
+  p [label="Plan\n保存规划输入 4"]
+  e [label="Estimate\n估算 1 × 4"]
+  a [label="TensorAdds\n计数 1"]
+  p -> e [label="构造时请求"]
+  e -> a [label="构造时请求"]
+  a -> e [label="先失效",style=dashed]
+  e -> p [label="再失效",style=dashed]
+}
+```
+
+下面是配套 Pass 的入口。`getAnalysisManager()` 取得管理当前作用域的句柄。注意 `getCachedAnalysis` 只查缓存，缺失时不会重新构造，适合观察清理与重建之间的窗口。
+
+```cpp
+void runOnOperation() override {
+    auto am = getAnalysisManager();
+    unsigned before = am.getAnalysis<Plan>().work;
+    Trace trace;
+    GreedyRewriteConfig cfg;
+    cfg.setListener(&trace);
+    RewritePatternSet patterns(&getContext());
+    patterns.add<Combine>(&getContext());
+    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns), cfg))) {
+      signalPassFailure();
+      return;
+    }
+    unsigned stale = am.getAnalysis<Plan>().work;
+    AnalysisManager::PreservedAnalyses pa;
+    pa.preserve<Estimate, Plan>();
+    am.invalidate(pa);
+    bool hit = am.getCachedAnalysis<Plan>().has_value();
+    unsigned after = am.getAnalysis<Plan>().work;
+    llvm::errs() << "work=" << before << " stale=" << stale
+                 << " hit=" << hit << " after=" << after << "\n";
+  }
+```
+
+已运行的结果是 `work=4 stale=4 hit=0 after=0`。如果你发现保留集合里明明写了 `Plan`，为什么命中值仍是零，可以在本机头文件依次搜索 `constructAnalysis`、`paCopy` 和 `unpreserve`。
+
+1. 请求 `Plan` 时构造函数先请求 `Estimate`，后者又先请求 `TensorAdds`。于是先构造完成并插入缓存的是最底层的计数。
+2. 贪婪改写结束后，`Plan` 的对象仍然存在。再次请求直接读回 4，没有重新扫描。
+3. `pa.preserve<Estimate, Plan>()` 提出部分保留。MLIR 23 的 `AnalysisMap` 按插入顺序处理这些缓存条目，内部使用可修改的保留集合副本。`TensorAdds` 没有被保留，默认失效。
+4. `Estimate::isInvalidated` 发现没有保留计数，返回真。保存它的 `AnalysisModel` 从副本中撤掉 `Estimate` 的保留标记。
+5. `Plan::isInvalidated` 此时看到的集合已不含 `Estimate`，也返回真。因此只查缓存得到空，再请求才重算出零。
+
+| 正在判断的对象 | 判断前集合中显式保留的类型 | 结果 |
+|---|---|---|
+| TensorAdds | Estimate、Plan | 未保留，移除缓存 |
+| Estimate | Estimate、Plan | 缺少 TensorAdds，移除并撤销自己的保留标记 |
+| Plan | Plan | 缺少 Estimate，移除并撤销自己的保留标记 |
+
+这个实验特意使用**部分保留**路径来触发依赖检查。全部保留可以直接跳过失效过程，不能指望自定义判断去挽救一个错误的 `markAllAnalysesPreserved()`。框架也不会从任意 C++ 字段自动推断依赖。把 `Plan::isInvalidated` 删除，默认逻辑仅看它自己是否被标记，便可能让这个已过期的 4 留下来。
+
+### 作用域与缓存键
+
+```mermaid
+flowchart TD
+  M["模块的分析缓存"] --> F["函数 foo 的缓存"]
+  M --> G["函数 bar 的缓存"]
+  F --> FA["TensorAdds 对象 A"]
+  F --> FB["活跃性对象 B"]
+  G --> GA["TensorAdds 对象 C"]
+```
+
+可以把查询键粗略理解为当前操作的身份与分析类型的组合。`foo` 和 `bar` 里各有一个同名 SSA 值，分析也不会彼此覆盖。模块上的 `TensorAdds` 若用递归 walk，计算的是全模块结果。函数上的同一种分析只看那个函数。清理当前作用域及子级缓存，和在另一个函数里请求同名分析，是不同的动作。
+
+想确认“只读 Pass 会不会使用已有缓存”，可以在 `runOnOperation` 开头打印 `getAnalysisManager().getCachedAnalysis<TensorAdds>().has_value()`。如果先调用 `getAnalysis` 再检查，无论原来是否命中，此刻都已经存在。这与检查一个文件是否存在时先打开并创建它是同一类实验误差。
+
+### 增量维护能省下多少工作
+
+假设一万个操作，每次局部重写后完整扫描一次，做一万次重写可能产生约一亿次节点访问。若只维护张量加法数量，插入一条张量加法加一，移除一条减一即可。但如果插入通知的 `previous.isSet()` 为真，操作可能只是移动位置。跨出统计范围和在范围内部移动产生的计数不同。
+
+再看原地修改。若统计依赖属性，收到修改完成的通知时旧属性可能已经不在，需要事先保存旧贡献。删除一个带区域的父操作，还要核对通知是否覆盖所有子操作，避免漏减或重复减。真正维护前先列一张表。
+
+| 变化 | 张量加法计数 | 依赖输入来源的分析 | 缓冲区生命周期 |
+|---|---|---|---|
+| 仅改 `cmpf` 的谓词 | 通常不变 | 若跟踪值语义可能改变 | 需看是否改变后续控制流 |
+| 将同一加法的两个输入重接 | 不变 | 需要更新 | 最后使用点可能改变 |
+| 把张量加法换成标量加法 | 减一 | 定义者已经替换 | 原张量可能无需存储 |
+| 移动一条指令到别的块 | 同一统计范围内可不变 | 需检查可见性 | 生存区间可能显著改变 |
+
+第七节的 `Trace` 是事件观察工具，没有实现任意分析的增量算法。开发增量版本时可在每轮结束用一次全量扫描做校验。若维护逻辑复杂到无法明确列出所有变化来源，先拆分阶段更容易保证正确性。
 
 ## 十、给自己的方言定义一个操作接口
 
@@ -750,6 +1700,155 @@ void printCosts(ModuleOp module) {
 
 同样的接口可以让矩阵乘法按每次乘加计两次浮点运算的约定返回 `2*M*N*K`。若维度动态或乘积会溢出，需要设计“未知”的返回方式。若规则只处理实现该能力的操作，可以派生 `OpInterfaceRewritePattern<mlir::lab::ComputeCostOpInterface>`。运算量只能辅助收益判断，不能代替第二节的等价条件。已有内存效果、类型推导等需求优先复用 [MLIR 公共接口](https://mlir.llvm.org/docs/Interfaces/)。
 
+### 从空目录做一个能运行的微型方言
+
+前面展示了已有方言如何接入。现在把省略的基类、方言注册、生成顺序和输入都补上。[iface 目录](https://github.com/hqu-little-boy/blog/tree/main/examples/splat-combine/iface)与前面的 CMake 接入二选一。这里直接调用工具，方便打开每个中间文件。使用相同的 `LabInterfaces.td`。
+
+先定义方言和两个操作，保存为 `Ops.td`。`Lab_Op` 只是一个减少重复的 TableGen 基类，把所有派生操作放入同一个方言。`(ins ...)` 声明输入约束，`(outs ...)` 声明结果约束。`$lhs` 等名字用于生成访问器。
+
+```tablegen
+include "LabInterfaces.td"
+def Lab_Dialect : Dialect {
+  let name = "lab";
+  let cppNamespace = "::mlir::lab";
+}
+class Lab_Op<string name, list<Trait> traits = []>
+    : Op<Lab_Dialect, name, traits>;
+def Lab_AddOp : Lab_Op<"add",
+    [DeclareOpInterfaceMethods<ComputeCostOpInterface>]> {
+  let arguments = (ins F32:$lhs, F32:$rhs);
+  let results = (outs F32:$result);
+}
+def Lab_FmaOp : Lab_Op<"fma",
+    [DeclareOpInterfaceMethods<ComputeCostOpInterface>]> {
+  let arguments = (ins F32:$a, F32:$b, F32:$c);
+  let results = (outs F32:$result);
+}
+```
+
+下面的 `build.sh` 一次产生三组声明和定义。第一组接口让调用者知道公共方法，第二组方言负责命名空间与注册入口，第三组操作类才有具体的方法声明。
+
+```bash
+#!/usr/bin/env bash
+set -eu
+p=$(llvm-config-23 --prefix)
+for kind in decls defs; do
+  mlir-tblgen-23 -I "$p/include" -gen-op-interface-$kind LabInterfaces.td -o iface-$kind.inc
+  mlir-tblgen-23 -I "$p/include" -gen-dialect-$kind Ops.td -o dialect-$kind.inc
+  mlir-tblgen-23 -I "$p/include" -gen-op-$kind Ops.td -o ops-$kind.inc
+done
+clang++-23 -std=c++17 -I"$p/include" main.cpp -L"$p/lib" \
+  -Wl,-rpath,"$p/lib" -lMLIR -lLLVM -o cost
+```
+
+在 `main.cpp` 中，`GET_OP_CLASSES` 选择包含生成文件中的类定义相关部分。生成的方言类通过 `initialize` 注册具体操作。可把这个程序看成最小观察工具，它只解析、遍历、查询，没有运行任何优化。
+
+```cpp
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/OpImplementation.h"
+#include "mlir/Parser/Parser.h"
+#include "iface-decls.inc"
+#include "dialect-decls.inc"
+#define GET_OP_CLASSES
+#include "ops-decls.inc"
+#include "iface-defs.inc"
+#include "dialect-defs.inc"
+#define GET_OP_CLASSES
+#include "ops-defs.inc"
+
+using namespace mlir;
+void lab::LabDialect::initialize() {
+  addOperations<lab::AddOp, lab::FmaOp>();
+}
+int64_t lab::AddOp::getComputeCost() { return 1; }
+int64_t lab::FmaOp::getComputeCost() { return 2; }
+
+int main() {
+  MLIRContext ctx;
+  ctx.getOrLoadDialect<func::FuncDialect>();
+  ctx.getOrLoadDialect<lab::LabDialect>();
+  auto mod = parseSourceFile<ModuleOp>("cost.mlir", &ctx);
+  if (!mod)
+    return 1;
+  int64_t total = 0;
+  mod->walk([&](Operation *op) {
+    if (auto c = dyn_cast<lab::ComputeCostOpInterface>(op)) {
+      auto n = c.getComputeCost();
+      llvm::outs() << op->getName() << " " << n << "\n";
+      total += n;
+    }
+  });
+  llvm::outs() << "total " << total << "\n";
+}
+```
+
+最后保存 `cost.mlir`。双引号里的名字采用 MLIR 通用语法，括号列输入，箭头前后分别写输入和结果类型。这样不必先实现每种操作自己的简写解析器。
+
+```mlir
+module {
+  func.func @cost(%a: f32, %b: f32) -> f32 {
+    %x = "lab.add"(%a, %b) : (f32, f32) -> f32
+    %y = "lab.fma"(%a, %b, %x) : (f32, f32, f32) -> f32
+    return %y : f32
+  }
+}
+```
+
+运行 `bash build.sh && ./cost`，本机得到以下输出。
+
+```text
+lab.add 1
+lab.fma 2
+total 3
+```
+
+这里把一个标量加法算一次，融合乘加按一次乘法加一次加法计两次。尽管 `lab.fma` 是一条 IR 操作，它可以贡献两个逻辑浮点运算。返回操作和函数本身不实现接口，查询返回空，计数不增加。
+
+```mermaid
+sequenceDiagram
+  participant P as 遍历回调
+  participant I as ComputeCostOpInterface
+  participant A as AddOp
+  participant F as FmaOp
+  P->>I: 查询第一条操作
+  I->>A: 转发 getComputeCost
+  A-->>P: 1
+  P->>I: 查询第二条操作
+  I->>F: 转发 getComputeCost
+  F-->>P: 2
+```
+
+在生成的 `iface-decls.inc` 中搜索 `Concept` 和 `Model`。前者描述公共方法的调用入口，后者针对具体操作类型转发。把 `lab::FmaOp::getComputeCost` 的定义暂时注释掉，生成的声明仍然存在，链接时却缺了实际实现。如果从 `addOperations` 漏掉这个类型，解析器加载了方言也不等于认识所有操作。这样就能分别理解代码生成、链接和运行时注册解决的问题。
+
+### 在 Pattern 里使用接口
+
+假设以后要为一批有代价接口的操作选择低成本实现，可以把 `dyn_cast` 的筛选交给 `OpInterfaceRewritePattern`。以下模板把真正的等价变换作为参数传入，避免只做查询却谎报改写成功。
+
+```cpp
+using Cost = mlir::lab::ComputeCostOpInterface;
+
+template <typename Transform>
+struct ByCost : OpInterfaceRewritePattern<Cost> {
+  ByCost(MLIRContext *ctx, int64_t threshold, Transform transform)
+      : OpInterfaceRewritePattern<Cost>(ctx),
+        threshold(threshold), transform(std::move(transform)) {}
+
+  LogicalResult matchAndRewrite(Cost op, PatternRewriter &rw) const override {
+    if (op.getComputeCost() < threshold)
+      return rw.notifyMatchFailure(op.getOperation(), "below threshold");
+    return transform(op.getOperation(), rw);
+  }
+  int64_t threshold;
+  Transform transform;
+};
+```
+
+`transform` 需要是可在 const 上调用的函数对象，它仍须检查变换合法性并负责返回正确的 `LogicalResult`。若需求只是输出代价，上一段只读 walk 已经足够。
+
+有时接口的实现依赖硬件并行度。可以额外定义一个方法，最后一项写成 `(ins "int64_t":$parallelism)`，生成的 C++ 方法就多一个参数。此前的 `getComputeCost()` 保持逻辑运算数的含义，另起方法估算周期更容易避免混淆。令并行度为零时如何处理、是否计入访存和启动延迟，都要写进接口约定。
+
+
 ## 十一、把结论写成回归测试
 
 恢复第五节的程序。FileCheck 按顺序在输出中匹配文本，`[[S:...]]` 捕获名字，`[[S]]` 要求后面使用同一个名字。这样既能容忍打印器重新编号，也能检查指数和比较是否共享同一条标量加法。保存 `check.txt`。
@@ -785,6 +1884,126 @@ diff -u out.mlir twice.mlir
 | 把 `ogt` 改成 `olt` | 标量比较也要变成 `olt`，原检查应失败 |
 | 让一个输入来自均匀的稠密常量 | 独立规则只认直接 splat，留意驱动器折叠及上游规则的差异 |
 | 增加一个无返回值的空函数体，只含 `func.return` | 任意根版本须在访问结果前拒绝零结果操作 |
+
+### 把配套测试一次跑完
+
+在仓库根目录执行下面的命令，`test.sh` 在临时目录里保存测试输出。它会重新编译三个独立的 MLIR 23 工具和接口示例。Triton 源码构建依赖单独检查，避免只有系统工具链的读者被卡住。
+
+```bash
+cd examples/splat-combine
+bash test.sh
+~/.venvs/triton/bin/python run.py
+(
+  cd advanced
+  bash build.sh
+  ./ttir-opt --lab-reorder-broadcast --verify-each cases.mlir > /tmp/splat-cases.mlir
+  FileCheck-23 check.txt < /tmp/splat-cases.mlir
+)
+```
+
+`test.sh` 还会对比启用监听器前后的 IR。监听器只观察时，两份输出应当完全一致。检查删除事件数量时，刻意没有固定指数、比较哪一个先执行。自定义 TTIR 测试通过捕获结果编号确认和与进位分别回到了返回值对应位置。
+
+### 如何把正确性测试再向前推一步
+
+验证器保证操作结构，FileCheck 检查预期的变换形状，还需要考虑数值和语义。下面这个纯 Python 小实验穷举无符号八位数的全部输入组合，独立对照“先逐元素计算”和“先计算再分别铺满”两种实现。左边通过取模与比较定义结果，右边用位运算提取低位和进位，减少两边重复同一个错误的可能。
+
+```python
+def reference(a, b, n):
+    left, right = [a] * n, [b] * n
+    pairs = [((x + y) % 256, x + y >= 256) for x, y in zip(left, right)]
+    return [s for s, _ in pairs], [c for _, c in pairs]
+
+def scalarized(a, b, n):
+    total = a + b
+    return [total & 255] * n, [bool(total >> 8)] * n
+
+for a in range(256):
+    for b in range(256):
+        assert reference(a, b, 4) == scalarized(a, b, 4)
+print("65536 pairs passed")
+```
+
+这是八位数学模型的交叉检查，没有执行编译后的 32 位 TTIR。若要验证真实目标，还要运行前后两个内核并比较返回值。浮点测试建议分开准备普通数、正负零、无穷和 NaN。对 `ogt`，任何一侧为 NaN 都应得到假，前提是没有声明排除 NaN 的假设。比较浮点结果时先明确要逐位相同、允许多少误差、是否区分零的符号，不能拿固定容差覆盖所有语义。
+
+## 十二、从教学规则到设备编译器的决策
+
+### 为什么少做加法，广播却可能更多
+
+将第一节的图按逻辑位置数一遍。假设每个位置独立求值，忽略广播和访存的成本。
+
+| 操作 | 原表达式的逻辑位置数 | 标量化后的逻辑位置数 | 限制 |
+|---|---:|---:|---|
+| 加法 | 4 | 1 | 两边都均匀 |
+| 指数 | 4 | 1 | 共享标量和 |
+| 比较 | 4 | 1 | 保留谓词和布尔结果 |
+| 乘法 | 4 | 4 | 另一输入变化 |
+| 总计 | 16 | 7 | 每个位置暂按一项计 |
+
+这只是对计算位置计数，指数与乘法的成本没有理由相同。若给四种运算分别赋权 `Cadd`、`Cexp`、`Ccmp`、`Cmul`，这个例子在逻辑模型中省掉 `3 × (Cadd + Cexp + Ccmp)`。还要减掉额外广播、布局变换和可能增加的寄存器成本。
+
+例如只有一个均匀值却被很多变化的张量消费，早期广播可能复用得很好。把每条支路末端都变成新广播，会延长共享标量的存活时间，也可能使后端更容易复用它。两种趋势都存在，应先查看目标代码。对 1024 个逻辑元素、128 个线程，一个可能的原始映射是每线程 8 个位置。改写后每个线程各算一次再复用时，仍有 128 份线程级求值。若后端原本就消除了重复运算，实际差距还会更小。
+
+### 哪些事情适合放到 NPU 的 Pass 里
+
+神经网络处理器（NPU）常有专门的计算引擎、片上存储和数据搬运单元。把一个大张量切成较小块分批执行称为分块（tiling）。下面是假设的处理次序，展示什么时候需要全局信息。
+
+```mermaid
+flowchart TD
+  I["高层张量计算"] --> V["验证操作与目标约束"]
+  V --> S["逐元素重写与局部融合"]
+  S --> A["分析使用关系和活跃区间"]
+  A --> T["选择分块与片上存储方案"]
+  T --> D["安排 DMA 搬运与计算"]
+  D --> Q{"容量、依赖和周期目标都满足吗"}
+  Q -->|需要换方案| T
+  Q -->|满足| R["生成硬件配置与执行操作"]
+  R --> L["转换到目标指令并检查合法性"]
+```
+
+取一个简化的容量例子。假设片上可用 64 KiB，每个 KiB 为 1024 字节。两个输入块和一个输出块各 16 KiB，同时存活就占 48 KiB。若预取下一组的两个输入以重叠搬运与计算，还要多 32 KiB，合计 80 KiB，超过容量。若所有块减半，双缓冲方案只占 40 KiB，但块数和启动次数可能上升。这里还没算对齐、临时工作区与存储分组冲突。
+
+这解释了为什么只拿当前根的形状无法选出全局最优分块。一个局部重写若消掉了某条长期存活的中间结果，后续规划的可行方案也可能改变。先决定任务需要的信息，再决定适合的机制。
+
+| 问题 | 可以复用的机制 | 需要自己定义的内容 |
+|---|---|---|
+| 这条计算能否逐元素重排 | Trait、效果接口、Pattern | 本次输入、类型、属性和硬件限制 |
+| 某条操作支持哪些执行引擎 | 自定义操作接口 | 目标指令、数据类型与布局约束 |
+| 值何时最后一次使用 | 活跃性、支配关系、数据流分析 | 异步设备上真正完成使用的时刻 |
+| 多个张量如何共用片上地址 | 分析加全局分配算法 | 容量、对齐、冲突和复用策略 |
+| 何时搬运下一块 | 依赖图和调度算法 | DMA 带宽、屏障和并行资源 |
+| 是否还残留高层操作 | ConversionTarget | 目标允许出现的操作集合 |
+
+例如要强制去掉高层 `NpuAddOp`，可以在已经定义好目标操作和转换模式的工程里这样组织。`applyPartialConversion` 仍可以留下未标为非法的某些未知操作，若需所有操作都合法则应使用完整转换并完整声明目标。
+
+```cpp
+ConversionTarget target(getContext());
+target.addIllegalOp<NpuAddOp>();
+target.addLegalOp<ScoreConfigOp, SmemConfigOp, ScoreExecuteOp>();
+RewritePatternSet patterns(&getContext());
+patterns.add<LowerNpuAddPattern>(&getContext());
+if (failed(applyPartialConversion(getOperation(), target,
+                                  std::move(patterns)))) {
+  signalPassFailure();
+  return;
+}
+```
+
+若同时改变数据类型，转换模式里的适配器可以提供已经被映射的输入。此时盲目重用旧 `op->getOperands()` 可能把旧类型又接回新操作。普通贪婪重写和方言转换有不同的驱动器及改写语义，本文关于立即删除根的示例针对前者。
+
+### 从一条等式到更多等式
+
+`S(f(a,b))` 这条等式没有规定所有优化都该朝同一个方向做。若后端对某种向量函数有专门指令，保留向量形式可能更便宜。若另一个优化希望识别连续的张量融合结构，提前标量化也可能改变它能看到的模式。
+
+这时可以区分三个层次。第一层由方言声明可供查询的性质。第二层由规则作者证明某条等式及其适用条件。第三层由优化器在等价候选之间选择更合适的表示。结合律、交换律、分配律等性质都可以贡献候选，但每条规则还要核对数据类型和属性。例如浮点加法因舍入通常不能随意重新结合。即使 `Elementwise` 成立，也没有获得重排括号的许可。
+
+### 按执行顺序阅读四处源码
+
+1. [PatternMatch.h](https://github.com/llvm/llvm-project/blob/main/mlir/include/mlir/IR/PatternMatch.h) 看根的选择、类型化转发和编辑接口。
+2. [PatternApplicator.cpp](https://github.com/llvm/llvm-project/blob/main/mlir/lib/Rewrite/PatternApplicator.cpp) 看同一个根上的模式如何竞争，什么时候停止尝试。
+3. [GreedyPatternRewriteDriver.cpp](https://github.com/llvm/llvm-project/blob/main/mlir/lib/Transforms/Utils/GreedyPatternRewriteDriver.cpp) 对照事件日志找工作列表、折叠和删除。
+4. [Pass 的管理与分析](https://mlir.llvm.org/docs/PassManagement/) 对照第九节的 `hit=0` 检查保留约定。
+
+这些链接指向持续演进的上游。遇到参数、默认值或方法位置不同，先核对正在编译的那套头文件。本文系统实验使用 MLIR 23，Triton 源码实验使用配套的 LLVM 24.0.0git。
 
 最后再单独测性能。先固定输入形状、布局、目标设备和编译选项，对比打开和关闭规则后的低层指令、寄存器使用和预热后的执行时间。一个 `tensor<32x64xf32>` 有 2048 个逻辑位置，标量 IR 里只写一条加法，后端仍可能让多个线程各执行一次。没有设备测量，就只能报告 IR 的变化。
 

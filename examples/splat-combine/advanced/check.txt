@@ -1,0 +1,11 @@
+CHECK-LABEL: tt.func @carry
+CHECK: %[[SUM:[a-zA-Z0-9_]+]], %[[C:[a-zA-Z0-9_]+]] = arith.addui_extended %arg0, %arg1 : i32, i1
+CHECK: %[[S:[a-zA-Z0-9_]+]] = tt.splat %[[SUM]] : i32 -> tensor<4xi32>
+CHECK: %[[O:[a-zA-Z0-9_]+]] = tt.splat %[[C]] : i1 -> tensor<4xi1>
+CHECK: tt.return %[[S]], %[[O]]
+CHECK-LABEL: tt.func @constant
+CHECK: %[[K:[a-zA-Z0-9_]+]] = arith.constant 2.000000e+00 : f32
+CHECK: arith.subf %[[K]], %arg0 : f32
+CHECK-LABEL: tt.func @vary
+CHECK-NOT: tt.splat
+CHECK: arith.subf {{.*}}, %arg0 : tensor<4xf32>
