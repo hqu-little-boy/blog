@@ -29,6 +29,19 @@ if (auto c = operand.getDefiningOp<arith::ConstantOp>()) {
 
 下文示例使用 Triton 3.9.0 环境、单独构建的 Triton 源码树和 LLVM `18f9e623` 工具包。Python 虚拟环境不等于 C++ 开发包；后者要有头文件、静态库和 `mlir-tblgen`。两个实验都不需要启动 GPU。
 
+### 如何跟着本文动手
+
+两组实验可以分别运行。为避免把教学片段误当作完整文件，先列出需要保存的代码块：
+
+| 目的 | 要保存的文件 | 成功的标志 |
+|---|---|---|
+| 看常量到底存了什么 | 第一节 `attrs.mlir`；第二节标明的 `tt.cpp` 两部分顺次拼接 | 显式四个 2 归一为 splat，而正负零没有 |
+| 验证重写边界 | 第二节 `splat.mlir`，复用同一个 `ttir-opt` | 两个结果由标量扩展，另两条加法保留张量形式 |
+| 只研究代码生成 | 第五节 `ScoreOps.td`、`generate.sh` | 能在同一目录对比 `records.txt`、`.h.inc` 和 `.cpp.inc` |
+| 研究字段和验证 | 第八节完整 `main.cpp`、`ok.mlir`、`check.mlir`，接续第五节的生成目录 | 同一个错误节点在两个验证入口得到不同答案，五组诊断测试通过 |
+
+如果暂时没有 C++ 工具链，可以先用表格手算两道题：为什么 `2.0 > x` 会被一个看似正确的收集循环改成 `x > 2.0`？为什么把父类的固定 Trait 改成默认参数后，连没有显式传参的减法也会失去这个 Trait？两处错误都不会直接出现在最终 IR 的语法上。
+
 ## 一、为什么八个 2.0 还需要新建一条常量指令？
 
 ```mlir
@@ -168,6 +181,128 @@ return llvm::cast<T>(getSplatValue<Attribute>());
 
 还会遇到 `ArrayAttr`（属性列表）、`DictionaryAttr`（名字到属性的映射）、`DenseI64ArrayAttr`（如 `array<i64: 1, 2>` 的紧凑配置数组）、`StringAttr`、`TypeAttr`、`SymbolRefAttr`（如 `@foo`）、`UnitAttr`（以存在表示开关）、`AffineMapAttr`（仿射映射）。它们是描述 IR 的工具，不能推断都可作为 `arith.constant` 的值。特别是 `array<i64: 1, 2>` 并非 `dense<[1, 2]> : tensor<2xi64>`。
 
+### 打开 `BuiltinAttributes.h`：同名模板为什么有两份？
+
+读 `dense.getSplatValue<TypedAttr>()` 时，先把圆括号和尖括号分开。`()` 表示没有运行时参数，`<TypedAttr>` 在编译 C++ 时选择返回视图。它并不是让运行时读取一份名叫 TypedAttr 的额外数据。
+
+在 `$LLVM_ROOT/include/mlir/IR/BuiltinAttributes.h` 搜 `getSplatValue() const`，会看见两段互补的条件。以下保留了决定重载选择的部分：
+
+```cpp
+template <typename T>
+std::enable_if_t<!std::is_base_of<Attribute, T>::value ||
+                     std::is_same<Attribute, T>::value, T>
+getSplatValue() const {
+  assert(isSplat() && "expected the attribute to be a splat");
+  return *value_begin<T>();
+}
+
+template <typename T>
+std::enable_if_t<std::is_base_of<Attribute, T>::value &&
+                     !std::is_same<Attribute, T>::value, T>
+getSplatValue() const {
+  return llvm::cast<T>(getSplatValue<Attribute>());
+}
+```
+
+`std::enable_if_t<条件, T>` 可以读成“条件为真时，这个候选的返回类型才是 `T`”。条件为假时，模板替换失败，该候选退出重载选择。这里用的是 C++ 的 SFINAE 规则，不是两次运行时 `if`。分别代入四种类型：
+
+| `T` | 是 `Attribute` 自身或派生类吗 | 就是 `Attribute` 吗 | 实际走哪条路径 |
+|---|---|---|---|
+| `APFloat` | 否 | 否 | 第一条，读浮点数值 |
+| `Attribute` | 是 | 是 | 第一条，读一般属性 |
+| `FloatAttr` | 是 | 否 | 第二条，先读一般属性，再强转成浮点属性 |
+| `TypedAttr` | 是 | 否 | 第二条，先读一般属性，再强转成带类型的属性 |
+
+第二条为什么不会无限递归？因为内部显式把 `T` 换成了 `Attribute`，下一次只有第一条成立。第一条的 `value_begin<T>()` 得到元素迭代器，前面的 `*` 是解引用，读出所指元素。能只取一个，是因为调用者已经验证 `isSplat()`。断言是在提醒调用方遵守契约，不能指望关闭断言后的构建替你处理非均匀数据。
+
+还有两个彼此独立的前提。`dense<2> : tensor<4xi32>` 的确是 splat，但它不能按 `FloatAttr` 读取；`dense<[1.0, 2.0]> : tensor<2xf32>` 的确是浮点数据，却不能调用 `getSplatValue`。这就是为什么只用 `isa<DenseFPElementsAttr>` 或只用 `isSplat()` 都不能支撑所有取值方式。
+
+### 六个常量做一次对照：打印成列表就一定不是 splat 吗？
+
+把下列文件存为 `attrs.mlir`。第二节的 `ttir-opt` 在应用规则之前遍历常量并打印检查值。先预测 `%c` 和 `%d` 的答案，这两个例子专门用来检验“相等”是什么意思。
+
+```mlir
+module {
+  tt.func @attrs() {
+    %a = arith.constant 2.0 : f32
+    %b = arith.constant dense<2.0> : tensor<8xf32>
+    %c = arith.constant dense<[2, 2, 2, 2]> : tensor<4xi32>
+    %d = arith.constant dense<[0.0, -0.0]> : tensor<2xf32>
+    %e = arith.constant dense<true> : tensor<8xi1>
+    %f = arith.constant dense<2.0> : tensor<2x4xf16>
+    tt.return
+  }
+}
+```
+
+驱动里负责观察的是下面这段，先读一遍，不必另建文件。`walk` 根据回调形参的具体操作类型筛选节点。`if (!d) return;` 只结束本次回调，不会中止整个 Pass。`llvm::errs()` 写标准错误流，这样标准输出仍然能作为下一条命令的合法 IR 输入。
+
+```cpp
+getOperation().walk([](arith::ConstantOp c) {
+      auto &os = llvm::errs();
+      os << "inputs=" << c->getNumOperands() << " result=" << c.getResult().getType()
+         << " attr=" << c.getValue() << "\n";
+      auto d = dyn_cast<DenseElementsAttr>(c.getValue());
+      if (!d) return;
+      os << "  n=" << d.getNumElements() << " elem=" << d.getElementType()
+         << " fp=" << isa<DenseFPElementsAttr>(d) << " int=" << isa<DenseIntElementsAttr>(d)
+         << " splat=" << d.isSplat();
+      if (d.isSplat()) os << " one=" << d.getSplatValue<Attribute>();
+      os << "\n";
+    });
+```
+
+编译完第二节的驱动，运行 `./ttir-opt --lab-reorder-broadcast attrs.mlir 2>&1`。本地实际输出：
+
+```text
+inputs=0 result=f32 attr=2.000000e+00 : f32
+inputs=0 result=tensor<8xf32> attr=dense<2.000000e+00> : tensor<8xf32>
+  n=8 elem=f32 fp=1 int=0 splat=1 one=2.000000e+00 : f32
+inputs=0 result=tensor<4xi32> attr=dense<2> : tensor<4xi32>
+  n=4 elem=i32 fp=0 int=1 splat=1 one=2 : i32
+inputs=0 result=tensor<2xf32> attr=dense<[0.000000e+00, -0.000000e+00]> : tensor<2xf32>
+  n=2 elem=f32 fp=1 int=0 splat=0
+inputs=0 result=tensor<8xi1> attr=dense<true> : tensor<8xi1>
+  n=8 elem=i1 fp=0 int=1 splat=1 one=true
+inputs=0 result=tensor<2x4xf16> attr=dense<2.000000e+00> : tensor<2x4xf16>
+  n=8 elem=f16 fp=1 int=0 splat=1 one=2.000000e+00 : f16
+construct 0
+construct 0
+before=0 cached=0 fresh=0
+module {
+  tt.func @attrs() {
+    tt.return
+  }
+}
+```
+
+从第一行读到最后一行，有四个值得停下来的地方：
+
+1. `%a` 明明是常量，却没有第二行 `n=...`。它是一个 `FloatAttr`，在 `dyn_cast<DenseElementsAttr>` 处就退出回调了。反过来，下面五条都有 0 个输入，不能靠输入数量区分标量、张量。
+2. `%c` 写的是四个显式整数，打印出来变成了 `dense<2>`。本版解析过程中把这组相同元素归一成重复表示。Pattern 应该看解析后的属性，不要搜索输入字符串有没有方括号。
+3. `%d` 中 `+0.0` 与 `-0.0` 做普通浮点相等比较会相等，符号位却不同，实测 `splat=0`。例如在保留有符号零的 IEEE 浮点语义下，`1 / +0.0` 与 `1 / -0.0` 给出不同符号的无穷大。若自己写循环用 `==` 判断，再拿第 0 个元素覆盖其他位置，就把可观察的差异消掉了。
+4. `%e` 的 `one=true` 没有打印 `: i1`，不代表类型丢失；`%f` 与 `%b` 都有八个元素，取出的属性分别保留 `f16` 与 `f32`。最后函数体里却只剩 `tt.return`，因为所有常量都没有用户，贪心驱动顺手删除了无用操作。若在驱动结束后才遍历，就什么都观察不到。
+
+### 沿两条路径提取 tensor 类型，在哪一步分叉？
+
+把问题换成“找出所有输入中形状为 `[8]` 的张量”。如果先要求生产者是常量，会把函数参数和计算结果全部漏掉。下面两段返回同一种 C++ 类型，作用域却不相同：
+
+```cpp
+RankedTensorType getTensor(Value v) {
+  return dyn_cast<RankedTensorType>(v.getType());
+}
+
+RankedTensorType getDenseTensor(Value v) {
+  auto c = v.getDefiningOp<arith::ConstantOp>();
+  if (!c) return {};
+  auto d = dyn_cast<DenseElementsAttr>(c.getValue());
+  if (!d) return {};
+  return dyn_cast<RankedTensorType>(d.getType());
+}
+```
+
+对 `tensor<8xf32>` 函数参数，第一段返回类型，第二段在 `!c` 处失败；对 `arith.constant 2.0 : f32`，第一段在类型转换处失败，第二段在 `!d` 处失败；对 `dense<2.0> : vector<8xf32>`，第二段能取到 dense，但最后一步仍失败。**元素集合、张量、均匀张量是三种不同的集合。** 此处返回的 `{}` 是空类型句柄，不是一个空张量。
+
 ## 二、先匹配全部输入，再物化常量
 
 物化（materialization）就是把编译器手里的属性变成能被另一条指令引用的 SSA 值。真正补上的只有这一步：
@@ -197,15 +332,21 @@ flowchart TD
 
 Pattern 是一条匹配和替换规则，根操作是当前尝试改写的那条指令。Pass 是在某个 IR 范围上运行的编译步骤；它可以把多条规则交给贪心驱动，让驱动反复尝试直到没有变化或达到限制。`PatternRewriter` 负责通知驱动哪些操作被插入、替换或删除。
 
-下面把范围收窄到 `addf` 和 `cmpf`，便于逐条核对语义。本节单结果版用于解释如何改原分支，后面的实测使用多结果版本。
+下面把范围收窄到 `addf` 和 `cmpf`，便于逐条核对语义。本节使用单结果版本，后面会把它和驱动拼成一个实际可编译的文件。将下面整段保存为 `tt.cpp` 的第一部分。
 
 ```cpp
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
-#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Tools/mlir-opt/MlirOptMain.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/IR/BuiltinAttributes.h"
 using namespace mlir;
 
 struct Combine : OpTraitRewritePattern<OpTrait::Elementwise> {
@@ -274,27 +415,197 @@ struct Combine : OpTraitRewritePattern<OpTrait::Elementwise> {
 - 标量结果类型来自**输出**。`cmpf` 输入为 `f32`，输出却是 `i1`。最后复用完整的 `out`，而不是从第一个输入拼一个新类型。
 - 本例使用带新类型和输入的 `mlir::clone`，保留比较谓词等操作信息。若用 `OperationState(loc, name, args, types, op->getAttrs())` 自行重建，必须另外核对原生 Properties 是否完整传递，以及依赖秩或布局的配置能否复用。后文会实际生成一个这样的字段。
 
-仓库版还用 `matchPattern(v, m_Constant(&dense))` 匹配能折叠出相应属性的常量，而不把生产者写死为 `arith.constant`。它为每个输出收集元素类型，再用 `zip_equal` 一一配对原结果类型与新标量结果。想对照上游实现，打开 `lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp`，依次找 `isSplat`、`MoveSplatAfterElementwisePattern` 和 `expandElementwiseResults`。
+### 逐个解释原分支里的三个 `continue`
 
-### 实验一：为什么优化后还看得见原常量？
+试着把最初那个 `else if` 改造成只负责识别的函数。规定成功时恰好输出一种东西：已有标量，或者等待物化的属性。两个输出槽都没有值才代表不匹配。以下是上面 `for` 循环的另一种组织方式，不必追加进实验文件。
+
+```cpp
+struct ScalarSource {
+  Value existing;
+  TypedAttr literal;
+};
+
+FailureOr<ScalarSource> describe(Value v) {
+  auto t = dyn_cast<RankedTensorType>(v.getType());
+  if (!t) return failure();
+  if (auto s = v.getDefiningOp<triton::SplatOp>())
+    return ScalarSource{s.getSrc(), {}};
+  auto c = v.getDefiningOp<arith::ConstantOp>();
+  if (!c) return failure();
+  auto d = dyn_cast<DenseElementsAttr>(c.getValue());
+  if (!d || !d.isSplat()) return failure();
+  auto a = dyn_cast<TypedAttr>(d.getSplatValue<Attribute>());
+  if (!a || !arith::ConstantOp::isBuildableWith(a, t.getElementType()))
+    return failure();
+  return ScalarSource{{}, a};
+}
+```
+
+`FailureOr<T>` 是“失败或一个 `T`”。两个 `{}` 出现在不同位置，第一个成功分支没有待建属性，第二个成功分支没有现存值。调用者仍需执行根操作和形状检查。将其放回循环，可以看到每个 `continue` 到底在证明什么：
+
+```cpp
+SmallVector<ScalarSource> sources;
+for (Value v : op->getOperands()) {
+  auto src = describe(v);
+  if (failed(src)) return failure();  // 不能 continue
+  sources.push_back(*src);
+}
+SmallVector<Value> scalars;
+for (const ScalarSource &src : sources) {
+  if (src.existing) {
+    scalars.push_back(src.existing);
+    continue;                          // 已给当前槽位提供一个值
+  }
+  auto c = arith::ConstantOp::create(rw, op->getLoc(), src.literal);
+  scalars.push_back(c.getResult());    // 循环自然进入下一个输入
+}
+```
+
+在纯检查循环中，识别成功后 `continue` 表示当前输入已通过；在收集循环中，必须先给当前槽位一个值才可以 `continue`；在识别失败处则该 `return failure()`。如果第一个参数在收集时被跳过，第二个参数就成了左操作数。即使碰巧碰到一个允许可变输入数量的操作，验证器未必能从数量上发现这个错误。
+
+`arith::ConstantOp::isBuildableWith` 还回答了一个 `TypedAttr` 回答不了的问题：这个属性和请求的类型能不能交给 **arith 这个方言**创建常量？有类型是一个接口能力，某个具体操作接受它是另一项契约。若想接受其他方言的常量生产者，也可把生产者识别换成 `matchPattern(v, m_Constant(&dense))`，然后仍检查 `isSplat()`、标量属性和目标方言的构造条件。扩大匹配范围不等于允许把任何属性塞进 `arith.constant`。
+
+### 从一个输出推广到两个：不能用第一个输出类型套所有结果
+
+考虑无符号扩展加法，它同时返回低位和以及溢出标记。假设 `%u` 是反复出现的 `i32`，每个位置都加一。对于输入全是 `0xffffffff` 的情况，结果应是全零整数张量和全真的布尔张量。
+
+```mlir
+%sum, %carry = arith.addui_extended %lhs, %rhs
+    : tensor<8xi32>, tensor<8xi1>
+```
+
+本篇驱动不会匹配它，因为根操作白名单只有 `addf` 和 `cmpf`。若单独确认了目标操作有合法的标量形式，结果数量固定且非零，各结果与输入的形状一致，可把单结果部分推广如下。注意在创建任何常量前收集 `types`：
+
+```cpp
+SmallVector<Type> types;
+for (Type type : op->getResultTypes()) {
+  auto t = dyn_cast<RankedTensorType>(type);
+  if (!t || t.getEncoding() || t.getShape() != out.getShape())
+    return failure();
+  types.push_back(t.getElementType());
+}
+// 此处才执行前面的物化循环，得到 args。
+Operation *inner = mlir::clone(rw, op, types, args);
+SmallVector<Value> replacements;
+for (auto [oldType, scalar] :
+     llvm::zip_equal(op->getResultTypes(), inner->getResults())) {
+  auto s = triton::SplatOp::create(rw, op->getLoc(), oldType, scalar);
+  replacements.push_back(s.getResult());
+}
+rw.replaceOp(op, replacements);
+```
+
+`zip_equal` 按位置配对等长序列，它不会帮你推断如何补齐缺失的输出。手算时写出下标 0 对应 `tensor<8xi32> → i32 → tensor<8xi32>`，下标 1 对应 `tensor<8xi1> → i1 → tensor<8xi1>`。每一个替换值都必须满足原来该结果的所有使用点。`replaceOp` 替换的是一条操作的整组结果，不能只给它 `%sum` 再希望 `%carry` 自动保留。
+
+### 拼出能运行的 Pass：是谁把 `op` 交给 `matchAndRewrite` 的？
+
+把下段接在 `tt.cpp` 第一部分的 `struct Combine` 后面。我们特意保留一个观察常量的 `walk`，这样拿同一个二进制既能查属性，又能验证优化。
+
+```cpp
+namespace {
+struct TensorAdds {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TensorAdds)
+  unsigned count = 0;
+  explicit TensorAdds(Operation *root) {
+    root->walk([&](arith::AddFOp a) {
+      if (isa<RankedTensorType>(a.getType()))
+        ++count;
+    });
+    llvm::errs() << "construct " << count << "\n";
+  }
+};
+
+struct Lab : PassWrapper<Lab, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Lab)
+  StringRef getArgument() const override { return "lab-reorder-broadcast"; }
+  StringRef getDescription() const override { return "Sink splats and trace analysis"; }
+
+  void runOnOperation() override {
+    getOperation().walk([](arith::ConstantOp c) {
+      auto &os = llvm::errs();
+      os << "inputs=" << c->getNumOperands() << " result=" << c.getResult().getType()
+         << " attr=" << c.getValue() << "\n";
+      auto d = dyn_cast<DenseElementsAttr>(c.getValue());
+      if (!d) return;
+      os << "  n=" << d.getNumElements() << " elem=" << d.getElementType()
+         << " fp=" << isa<DenseFPElementsAttr>(d) << " int=" << isa<DenseIntElementsAttr>(d)
+         << " splat=" << d.isSplat();
+      if (d.isSplat()) os << " one=" << d.getSplatValue<Attribute>();
+      os << "\n";
+    });
+    unsigned before = getAnalysis<TensorAdds>().count;
+    RewritePatternSet patterns(&getContext());
+    patterns.add<Combine>(&getContext());
+    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
+      signalPassFailure();
+      return;
+    }
+    unsigned cached = getAnalysis<TensorAdds>().count;
+    getAnalysisManager().clear();
+    unsigned fresh = getAnalysis<TensorAdds>().count;
+    llvm::errs() << "before=" << before << " cached=" << cached
+                 << " fresh=" << fresh << "\n";
+  }
+};
+} // namespace
+
+int main(int argc, char **argv) {
+  DialectRegistry registry;
+  registry.insert<func::FuncDialect, arith::ArithDialect,
+                  math::MathDialect, triton::TritonDialect>();
+  PassRegistration<Lab>();
+  return failed(MlirOptMain(argc, argv, "Splat lab\n", registry));
+}
+```
+
+从 `main` 向上读：
+
+1. `registry.insert` 注册解析这份 IR 所需的方言。`PassRegistration<Lab>()` 则注册命令行可选的编译步骤。一个解决“读得懂哪些指令”，一个解决“认识哪些命令行选项”。
+2. `OperationPass<ModuleOp>` 让 `Lab::getOperation()` 在这里指整个模块。`patterns.add<Combine>` 建立规则，`applyPatternsGreedily` 负责在模块内部寻找根操作。`matchAndRewrite` 的参数 `op` 因而是某条加法、比较等候选，不是这个模块本身。
+3. 一个候选返回 `failure()` 表示“不适用”，驱动还会尝试其他规则或其他候选。驱动整体返回失败才进入 `signalPassFailure()`。把这两个层次搞反，程序里有一条普通张量加法就会令整个编译失败。
+4. 成功路径把张量运算换成标量运算和一次 `tt.splat`。新的标量加法依然是 `arith.addf`，但它的结果不能转成 `RankedTensorType`，下一次匹配自然停止；新的 `tt.splat` 不在白名单中。这给了本规则一个简单的停止理由。
+5. `TensorAdds` 在构造时扫描一次模块。第二次查询有可能复用缓存，所以示例特意在第三次前清除缓存来对照。这里的 `clear()` 是为了观察分析生命周期，不是每个 Pattern 都需要做的事。
+
+使用 Bash，在一个新的实验目录里保存源文件。以下链接命令对应本地 Linux 静态库和已构建的 Triton IR 对象目录。`-I` 需要同时覆盖手写头文件、构建产生的 `.inc` 与 LLVM 头文件；只有 Python 包通常找不到后两者。
 
 ```bash
 export LLVM_ROOT="$HOME/.triton/llvm/llvm-ubuntu-arm64"
 export TRITON_SRC="$HOME/git/triton"
 export TRITON_BUILD="$TRITON_SRC/debug"
-# 按前一篇实验构建 ttir-opt，把测试输入保存为 splat.mlir
-./ttir-opt --lab-reorder-broadcast splat.mlir
-# 另一条命令跑的是上游 Pass，不是实验驱动
-"$TRITON_BUILD/bin/triton-opt" --triton-reorder-broadcast splat.mlir
+L=$LLVM_ROOT; T=$TRITON_SRC; B=$TRITON_BUILD
+"$L/bin/clang++" -std=c++20 -fno-rtti -fno-exceptions \
+  -I"$T/include" -I"$B/include" -isystem "$L/include" tt.cpp \
+  "$B"/lib/Dialect/Triton/IR/CMakeFiles/TritonIR.dir/*.o \
+  -Wl,--start-group "$L"/lib/libMLIR*.a "$L"/lib/libLLVM*.a -Wl,--end-group \
+  -lpthread -ldl -lz -lzstd -lm -o ttir-opt
+./ttir-opt --lab-reorder-broadcast attrs.mlir
 ```
 
-`splat.mlir` 让同两个值参与四次计算，并全部返回，避免未使用的结果被删除。`%y` 是普通张量参数，`%d` 是 1 到 8 的非均匀浮点张量。
+如果报 `Ops.h.inc file not found`，先查 `$B/include` 下是否已经生成对应文件；如果链接器报告找不到 `triton::SplatOp` 的符号，检查 `TritonIR.dir` 的对象文件以及 LLVM 版本是否匹配。安装路径不是优化算法的一部分，换机器时应替换成本地构建路径。
+
+### 实验一：为什么优化后还看得见原常量？
+
+把完整输入存成 `splat.mlir`。不要只粘贴四条算术指令：`%x` 和 `%y` 由函数入口块定义，四个返回值保留了我们要观察的使用链。
 
 ```mlir
-%sum = arith.addf %a, %c : tensor<8xf32>
-%gt = arith.cmpf ogt, %c, %a : tensor<8xf32>
-%unknown = arith.addf %c, %y : tensor<8xf32>
-%vary = arith.addf %a, %d : tensor<8xf32>
+module {
+  tt.func @mixed(%x: f32, %y: tensor<8xf32>) -> (tensor<8xf32>, tensor<8xi1>, tensor<8xf32>, tensor<8xf32>) {
+    %a = tt.splat %x : f32 -> tensor<8xf32>
+    %c = arith.constant dense<2.0> : tensor<8xf32>
+    %d = arith.constant dense<[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]> : tensor<8xf32>
+    %sum = arith.addf %a, %c : tensor<8xf32>
+    %gt = arith.cmpf ogt, %c, %a : tensor<8xf32>
+    %unknown = arith.addf %c, %y : tensor<8xf32>
+    %vary = arith.addf %a, %d : tensor<8xf32>
+    tt.return %sum, %gt, %unknown, %vary : tensor<8xf32>, tensor<8xi1>, tensor<8xf32>, tensor<8xf32>
+  }
+}
+```
+
+```bash
+./ttir-opt --lab-reorder-broadcast splat.mlir
+# 对照：另一条命令跑上游 Pass，并非本文实验驱动
+"$TRITON_BUILD/bin/triton-opt" --triton-reorder-broadcast splat.mlir
 ```
 
 实验驱动实测输出节选，省略长数组 `%cst_0` 的定义和函数外壳：
@@ -487,6 +798,159 @@ f->getResultTypes();     // 定义函数的这条操作没有 SSA 输出
 
 这里 `.` 和 `->` 连同名方法的答案都不同。签名在说“调用函数会得到什么”，底层节点在说“定义函数这一步产生了什么”。
 
+### 阅读生成源码一：`getLhs()` 为什么取一个范围的第一个元素？
+
+前面用 `getOperand(0)` 解释过 `getLhs()`。如果真去看生成文件，会发现它没有直接写 `getOperand(0)`。先借用第五节生成的 `ScoreOps.h.inc`，找到 `class AddOp : public ...`，向下读三段方法：
+
+```cpp
+std::pair<unsigned, unsigned> getODSOperandIndexAndLength(unsigned index) {
+  return {index, 1};
+}
+::mlir::Operation::operand_range getODSOperands(unsigned index) {
+  auto [start, length] = getODSOperandIndexAndLength(index);
+  return getOperation()->getOperands().slice(start, length);
+}
+::mlir::TypedValue<::mlir::RankedTensorType> getLhs() {
+  return ::llvm::cast<::mlir::TypedValue<::mlir::RankedTensorType>>(
+      *getODSOperands(0).begin());
+}
+```
+
+把表达式从里面往外剥。令底层的输入序列为 `[%a, %b]`，调用 `getLhs()`：
+
+| 步骤 | 临时结果 | 这一步在做什么 |
+|---|---|---|
+| `getODSOperandIndexAndLength(0)` | `{0,1}` | 第 0 组从物理槽 0 起，占一个槽 |
+| `.slice(0,1)` | `[%a]` | 在原序列上切出长度为 1 的视图，第二个参数是长度 |
+| `.begin()` | 指向该组第一个槽的迭代器 | 还没有得到 `Value` |
+| `*...begin()` | `%a` | 取出这个槽引用的值 |
+| `cast<TypedValue<RankedTensorType>>` | 仍是 `%a` | 用 ODS 已验证的类型约束提供更具体的静态视图 |
+
+为什么先切片？因为 ODS 的第几个**字段组**和底层第几个**实际操作数**并不总是一一对应。二元加法恰好每组长度为 1，`getRhs()` 才等于 `getOperand(1)`。再看 `Value.h` 中两个版本的 `getType()`：
+
+```cpp
+// Value
+Type getType() const { return impl->getType(); }
+// 带具体类型参数 Ty 的值包装
+Ty getType() const { return llvm::cast<Ty>(Value::getType()); }
+```
+
+`auto lhs = add.getLhs()` 保留后者，`Value lhs = add.getLhs()` 则只能在 `Value` 的静态接口里查找。`auto` 没有在运行时猜类型，它保留了生成器写出来的 C++ 返回类型。把 `AnyRankedTensor` 放宽到 `AnyType` 后，即使输入文件一个字都没改，原来的 `.getType().getShape()` 也可能不再编译。这是在修改方言定义时应当同时检查调用方的原因。
+
+### 阅读生成源码二：`tt.load` 的可选参数究竟怎么定位？
+
+比较下列三条独立的 load。`%p` 是指针张量，`%m` 为逐元素布尔掩码，`%other` 是掩码为假时的替代值。这里假设变量已由外部定义。
+
+```mlir
+%a = tt.load %p : tensor<8x!tt.ptr<f32>>
+%b = tt.load %p, %m : tensor<8x!tt.ptr<f32>>
+%c = tt.load %p, %m, %other : tensor<8x!tt.ptr<f32>>
+```
+
+按字段顺序，三组永远叫 `ptr`、`mask`、`other`。但这三条指令只分别拥有 1、2、3 个实际输入。不存在的输入不会在底层数组里保留一个空槽。打开 Triton 构建目录的 `Ops.cpp.inc`，本版实现为：
+
+```cpp
+std::pair<unsigned, unsigned>
+LoadOp::getODSOperandIndexAndLength(unsigned index) {
+  ::llvm::ArrayRef<int32_t> sizeAttr = getProperties().operandSegmentSizes;
+  unsigned start = 0;
+  for (unsigned i = 0; i < index; ++i)
+    start += sizeAttr[i];
+  return {start, sizeAttr[index]};
+}
+```
+
+这里的 `AttrSizedOperandSegments` Trait 描述了操作数按段记录长度的方案。`operandSegmentSizes` 是每一段的长度，而非起始下标。第 `k` 段从前 `k` 段长度之和开始。手算三遍：
+
+| 实际数组 | 分段长度 | 组 1 的 `(start,length)` | 组 2 的 `(start,length)` |
+|---|---|---|---|
+| `[%p]` | `[1,0,0]` | `(1,0)` | `(1,0)` |
+| `[%p,%m]` | `[1,1,0]` | `(1,1)` | `(2,0)` |
+| `[%p,%m,%other]` | `[1,1,1]` | `(1,1)` | `(2,1)` |
+
+```graphviz
+digraph Segments {
+  node [shape=box];
+  ptr [label="字段组 0：ptr"];
+  mask [label="字段组 1：mask"];
+  other [label="字段组 2：other"];
+  p [label="槽 0：%p"];
+  m [label="槽 1：%m"];
+  empty [label="结尾：长度为 0 的视图",style=dashed];
+  ptr -> p [label="(0,1)"];
+  mask -> m [label="(1,1)"];
+  other -> empty [label="(2,0)",style=dashed];
+  {rank=same; ptr; mask; other;}
+  {rank=same; p; m; empty;}
+}
+```
+
+图中画的是第二行 `[%p,%m]`。虚线框是范围边界，不是第三个 SSA 槽位。
+
+在第一行，`start == 1` 等于数组长度。取从结尾开始的空范围合法，直接访问 `getOperand(1)` 却越界。再看 `Ops.h.inc`，为什么同样是生成 Getter，`getMask()` 比加法多了一个条件：
+
+```cpp
+::mlir::TypedValue<::mlir::Type> getMask() {
+  auto operands = getODSOperands(1);
+  return operands.empty() ? ::mlir::TypedValue<::mlir::Type>{}
+      : ::llvm::cast<::mlir::TypedValue<::mlir::Type>>(*operands.begin());
+}
+```
+
+`if (Value m = load.getMask())` 判断的是有没有这个输入，**不是**判断运行时的掩码全真还是全假。即使 `%m` 是全假的张量，`if` 仍会进入。要证明元素全假，还要继续查定义和常量内容，正好回到第一节。
+
+### 阅读生成源码三：同叫 `getShape`，为什么有时返回 SSA 值？
+
+`memref.load %buffer[%i, %j]` 的 `getIndices()` 给出两个值。因为下标可以运行时求得，ODS 写的是 `Variadic<Index>:$indices`。同理，本版 `tt.make_tensor_descriptor` 将底层地址、形状和步长建模为 SSA 输入，而 `padding` 是配置。现在比较三种写法：
+
+```cpp
+for (Value dim : desc.getShape()) {
+  llvm::outs() << dim.getType() << "\n";
+  if (auto c = dim.getDefiningOp<arith::ConstantOp>())
+    llvm::outs() << c.getValue() << "\n";
+}
+for (Value stride : desc.getStrides())
+  llvm::outs() << stride.getType() << "\n";
+```
+
+| 表达式 | 形状信息在哪儿 | 遍历时拿到什么 |
+|---|---|---|
+| `tensorTy.getShape()` | 张量类型 | `int64_t`，动态维可能是哨兵值 |
+| 自定义 `DenseI64ArrayAttr:$shape` 的 `getShape()` | 静态配置属性 | 整数数组视图，可拿来构造另一份配置 |
+| 描述符操作的 `getShape()` | 可变长操作数组 | `Value`，可能要到运行时才知道具体大小 |
+
+不要把第一个的动态哨兵当作实际长度，也不要把第三个 `Value` 的 `getType()` 当成尺寸值。`%n : i32` 告诉你长度用 32 位整数表达，并没有告诉你它是 8 还是 1024。
+
+### 用一个函数把四条访问路径串起来
+
+```mlir
+module {
+  func.func @twice(%x: f32) -> f32 {
+    %two = arith.constant 2.0 : f32
+    %a = arith.addf %x, %two : f32
+    %b = arith.mulf %a, %a : f32
+    return %b : f32
+  }
+}
+```
+
+设回调拿到了 `arith::MulFOp mul`。下面四段分别先走到使用者、生产者、父节点和相邻节点。先预测每行输出，再读注释。
+
+```cpp
+for (Operation *u : mul.getResult().getUsers())
+  llvm::outs() << u->getName() << "\n";            // func.return
+Value a = mul.getLhs();
+auto add = a.getDefiningOp<arith::AddFOp>();
+if (!add) return;
+llvm::outs() << add->getName() << "\n";            // arith.addf
+llvm::outs() << add->getParentOp()->getName() << "\n"; // func.func
+llvm::outs() << add->getPrevNode()->getName() << "\n"; // arith.constant
+llvm::outs() << bool(add.getLhs().getDefiningOp());    // 0
+llvm::outs() << bool(add.getRhs().getDefiningOp());    // 1
+```
+
+上面直接解引用父节点和前驱节点只针对给定输入。通用代码要判空。现在把另一条无关指令插到加法和乘法之间：`mul->getPrevNode()` 改变，`mul.getLhs().getDefiningOp()` 仍是加法。再让 `%a` 同时被第二个乘法使用，`a.getUses()` 的长度会增加，定义位置仍然唯一。想找可融合的生产者，必须沿 SSA 走；想检查是否跨过了带副作用的指令，还要单独分析顺序和控制流。
+
 ## 四、自己生成 Getter：用五个字段定义只有两个输入的操作
 
 现在把读源码的方向反过来。假设要为一个教学用计算引擎定义 `score` 方言，先看实验中 `score-opt` 实际打印的操作（换行排版）：
@@ -560,16 +1024,147 @@ digraph Storage {
 
 `arguments` 外还有 `results`、`regions` 和 `successors`。例如 `let regions = (region AnyRegion:$body);` 生成区域访问器 `getBody()`，`let successors = (successor AnySuccessor:$dest);` 生成目标块访问器 `getDest()`。后继应放在满足控制流要求的终结操作上，不要为了得到 Getter 给普通加法随意加后继。
 
+### 拆开文本语法：为什么 `getNumOperands()` 不是 `arguments` 的长度？
+
+把三条操作都写成通用形式，暂时忽略自定义打印器如何省略默认配置。以下是数据布局的对照；各工具版本可能多打印默认属性。
+
+```mlir
+%two = "arith.constant"() <{value = 2.0 : f32}> : () -> f32
+%sum = "arith.addf"(%x, %two) : (f32, f32) -> f32
+%r = "score.compute"(%a, %b)
+  <{axis = 0 : i64, enable_relu = true, mode = 2 : i32}>
+  : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xf32>
+```
+
+先遮住尖括号，只读双引号后那对圆括号。第一行空、第二行两个、第三行两个，这就是三条操作各自的 SSA 输入数量。再遮住圆括号，读尖括号：第一行有 `value`，第三行有三个配置。把冒号右侧 `(输入类型) -> 结果类型` 看作对前面值的类型说明，别再把它数成一组新输入。
+
+从第三行追到 `.td`，`AnyRankedTensor` 在 `ins` 位置声明一个输入，在 `outs` 位置声明一个结果。`I64Attr` 属于属性约束，`I32Prop` 属于 Property 定义。`ins` 这个词指操作定义的参数集合，并不是“全部塞进 `getOperands()`”。如果还分不清，试着给同一个字段 `$mode` 写三个互斥的版本：
+
+```tablegen
+// 三个不同操作，各自只有一个 arguments 字段。
+def Score_RuntimeOp : Score_Op<"runtime"> {
+  let arguments = (ins I32:$mode);
+}
+def Score_ConfigOp : Score_Op<"config"> {
+  let arguments = (ins I32Attr:$mode);
+}
+def Score_NativeOp : Score_Op<"native"> {
+  let arguments = (ins I32Prop:$mode);
+}
+```
+
+这是可另加进 `.td` 来观察生成文件的练习，下面主实验不依赖它们。三个类都能有 `getMode()`，但第一个能写 `getMode().getDefiningOp()`，第二个能写 `getModeAttr()`，第三个可以从 `getProperties().getMode()` 读原生字段。若要让命令行工具解析这三个新操作，除了重新生成还要把类加入 `addOperations`。
+
+一个更实际的决策是“归约轴能否是输入”。如果规定编译时就知道轴，就能在验证时把 `axis` 与输入秩比较，并静态推导结果类型。如果轴可能由上游运算产生，必须通过 SSA 输入传递。哪怕当前测试中 `%axis` 恰好来自 `arith.constant`，其他合法程序仍可能传入运行时值。此时要么保守推导类型，要么设计额外运行时检查，不能把上游常量当作这类操作永远满足的承诺。
+
+### 从一个 `-1` 追踪四条读取路径
+
+先看第八节可执行的 `--inspect-score` 在一个具体节点上的结果。它只把前面 `axis` 改为 `-1 : i64`，故意用一个最高位为 1 的输入暴露转换差异。`score.compute` 在这里是字段实验，没有定义负轴是否有效的业务限制。
+
+```text
+operands=2 results=1
+axis=18446744073709551615 signed=-1 relu=1 mode=2
+props={axis = -1 : i64, enable_relu = true, mode = 2 : i32}
+attrs={axis = -1 : i64, enable_relu = true, score.estimated_cycles = 100 : i64}
+discardable={score.estimated_cycles = 100 : i64}
+lookup axis=1 mode=0
+slot 0: tensor<8xf32> from score.add
+slot 1: tensor<8xf32> from score.add
+```
+
+请在输出中圈出三个不对称之处：`axis` 能在 `props` 和 `attrs` 里都找到，`mode` 只在 `props` 里，`score.estimated_cycles` 则只在后两种字典视图里。下面逐行解释这些现象是怎么产生的。
+
+**第一条路径：`getAxis()` 的返回值是怎么来的？**
+
+```cpp
+// ScoreOps.h.inc，ComputeOp 内部
+::mlir::IntegerAttr getAxisAttr() {
+  return ::llvm::cast<::mlir::IntegerAttr>(getProperties().axis);
+}
+uint64_t getAxis();
+
+// ScoreOps.cpp.inc
+uint64_t ComputeOp::getAxis() {
+  auto attr = getAxisAttr();
+  return attr.getValue().getZExtValue();
+}
+```
+
+`getProperties().axis` 是存储成员，`getAxisAttr()` 把它作为 `IntegerAttr` 返回。`IntegerAttr::getValue()` 得到 `APInt`，它保存指定位宽的整数字位。最后 `getZExtValue()` 按无符号方式读出。`i64` 的 64 个 1 可以解释为有符号的 `-1`，也可以解释为 `2^64 - 1`，即本次输出的 `18446744073709551615`。两条读取路径没有改变存储中的任何一位。
+
+去 `mlir/IR/CommonAttrConstraints.td` 搜 `def I64Attr`，本版写的是：
+
+```tablegen
+def I64Attr : TypedSignlessIntegerAttrBase<
+    I64, "uint64_t", "64-bit signless integer attribute">;
+```
+
+所以不能从名字中有 `I64` 就推断 C++ Getter 一定返回 `int64_t`。若规定负轴从末尾数，可以在**确认有秩**后这样写：
+
+```cpp
+int64_t axis = getAxisAttr().getValue().getSExtValue();
+int64_t rank = getLhs().getType().getRank();
+if (axis < -rank || axis >= rank)
+  return emitOpError("axis out of range: ") << axis << " for rank " << rank;
+if (axis < 0) axis += rank;
+```
+
+对 `tensor<2x4xf32>`，`rank=2`，合法区间 `[-2,2)`；`-1` 归一为 1，`-2` 归一为 0，`2` 与 `-3` 拒绝。零秩张量没有可选轴，上述区间为空。如果方言规定不支持负轴，应明确拒绝，不要悄悄替调用者取模。
+
+**第二条路径：`getMode()` 为什么没有 `getModeAttr()`？**
+
+```cpp
+int32_t getMode() { return getProperties().getMode(); }
+void setMode(int32_t newMode) { getProperties().setMode(newMode); }
+```
+
+这里是原生字段。`getPropertiesAsAttribute()` 能把整个结构转换成打印和解析需要的属性表示，所以 `mode = 2 : i32` 出现在 `props` 中。可序列化为属性，不等于生成器一定为这个字段建立了同名的固有 Attribute 查询入口。
+
+**第三条路径：`op->getAttr("mode")` 为什么返回空？**
+
+打开 `Operation.h`，先读通用层，再读 `ScoreOps.cpp.inc` 的具体分派。以下返回路径来自本地版本：
+
+```cpp
+Attribute getAttr(StringRef name) {
+  if (getPropertiesStorageSize()) {
+    if (std::optional<Attribute> inherentAttr = getInherentAttr(name))
+      return *inherentAttr;
+  }
+  return attrs.get(name);
+}
+```
+
+```cpp
+std::optional<mlir::Attribute> ComputeOp::getInherentAttr(
+    ::mlir::MLIRContext *ctx, const Properties &prop, llvm::StringRef name) {
+  if (name == "axis") return prop.axis;
+  if (name == "enable_relu") return prop.enable_relu;
+  return std::nullopt;
+}
+```
+
+```mermaid
+flowchart TD
+  A[按名字查 getAttr] --> B{有 Properties 存储吗}
+  B -->|有| C{具体 Op 认识这个固有属性名吗}
+  C -->|axis 或 enable_relu| D[返回固有属性句柄]
+  C -->|未命中| E[回到普通字典]
+  B -->|无| E
+  E --> F{字典命中吗}
+  F -->|周期估计| G[返回附加属性]
+  F -->|本例的 mode| H[返回空句柄]
+  I[具体操作 getMode] --> J[直接读取原生 int32_t]
+```
+
+当名字是 `axis`，第二段命中第一条返回，第一段随即返回属性。名字是 `mode` 时，第二段没有对应分支，返回 `std::nullopt`，第一段退回普通字典查找；字典里只有周期估计，所以返回空。`getAttrOfType<IntegerAttr>("mode")` 只是在这条路径后面再做类型判断，无法把未找到的字段变出来。注意 `std::optional<Attribute>` 还区分“没有这种固有字段”和“认识该固有字段，但可选属性当前为空”，不要把这两个层次提前折叠成一次非空判断。
+
+**第四条路径：为什么 `attrs` 里又能看到附加信息？**
+
+`getAttrDictionary()` 提供可见命名属性的字典视图，`getDiscardableAttrDictionary()` 只取附加部分。对照实测，假定把 `getAttrs()` 中每一个名字和值都抄进新的 `OperationState`，你抄到了 `axis`、`enable_relu`、周期估计，却漏了 `mode`。更糟的是，即使抄到了周期估计，换成标量计算之后这个估计还可靠吗？所以重写时需要逐项回答：哪些固有信息必须保留、哪些依赖形状的字段要重新推导、哪些附加信息应该失效。这也解释了第二节为何没有把任意自定义操作都放进标量化白名单。
+
 ## 五、从空文件到 `score::AddOp`：TableGen 究竟继承了什么？
 
-先运行第二个实验。生成脚本在新的临时目录生成声明与实现文件，下文 `out` 始终指这个目录。构建使用 Linux 静态链接布局，与上面的实验驱动一致。
-
-```bash
-out=$(mktemp -d)
-rg -n 'class AddOp :|getLhs\(|getAxis\(|getMode\(' "$out/ScoreOps.h.inc"
-rg -n 'getInputElementType|verifyInvariants' "$out/ScoreOps.cpp.inc"
-"$out/score-opt" check.mlir -split-input-file -verify-diagnostics
-```
+下面独立构建第二个程序，不依赖第一节的 Triton 对象文件。先准备一个空目录，将下面的完整文件保存为 `ScoreOps.td`。第六节检查它生成的 C++，第八节再链接成 `score-opt`。如果只想看 Trait 展开，生成阶段就够了，甚至不需要 C++ 链接器。
 
 下面按源文件顺序拆解 `ScoreOps.td`。`include` 引入官方定义；`def` 建立一条具体记录（Record），`class` 定义可复用的记录模板，`let` 为已有字段赋值。
 
@@ -583,11 +1178,7 @@ def Score_Dialect : Dialect {
 }
 class Score_Op<string mnemonic, list<Trait> extra = []>
     : Op<Score_Dialect, mnemonic, extra>;
-```
 
-`Dialect` 和 `Op` 是官方提供的。`Score_Dialect`、`Score_Op` 是我们起的名字。`mnemonic` 是助记符，例如 `"add"`，拼上方言前缀是 `score.add`。`cppNamespace` 决定 C++ 中写 `score::AddOp`。`list<Trait>` 是特性列表，省略实参时默认空。到这里 `Score_Op` 只固定方言，没有额外附加任何 Trait。
-
-```tablegen
 def TensorContract : NativeOpTrait<"ScoreTensorResult">;
 class Score_TensorOp<string mnemonic, list<Trait> extra = []>
     : Score_Op<mnemonic, !listconcat([TensorContract], extra)> {
@@ -609,7 +1200,68 @@ def Score_AddOp : Score_BinaryOp<"add", [Commutative]> {
   let hasVerifier = 1;
 }
 def Score_SubOp : Score_BinaryOp<"sub">;
+def Score_ComputeOp : Score_TensorOp<"compute"> {
+  let arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs,
+                       I64Attr:$axis, BoolAttr:$enable_relu, I32Prop:$mode);
+}
+// Intentionally weaker ODS constraint to isolate the trait check.
+def Score_ProbeOp : Score_Op<"probe", [TensorContract]> {
+  let results = (outs AnyType:$output);
+}
 ```
+
+### 先生成，暂时不编译：把 TableGen 和 C++ 错误分开
+
+把这一段保存为 `generate.sh`，从 `ScoreOps.td` 所在目录运行 `source generate.sh`。用 `source` 是因为后续命令要继续使用里面的 `L` 和 `out`。每次运行都创建一个新目录；不要混用上一次实验的旧头文件和这次的新实现。
+
+```bash
+L=${LLVM_ROOT:-$HOME/.triton/llvm/llvm-ubuntu-arm64}
+export LLVM_ROOT="$L"
+out=$(mktemp -d)
+gen() {
+  "$L/bin/mlir-tblgen" -I "$L/include" ScoreOps.td "-gen-$1" -o "$out/$2.inc"
+}
+gen dialect-decls Dialect.h
+gen dialect-defs Dialect.cpp
+gen op-decls ScoreOps.h
+gen op-defs ScoreOps.cpp
+"$L/bin/mlir-tblgen" -I "$L/include" -print-records ScoreOps.td > "$out/records.txt"
+grep -nE 'class AddOp :|getLhs\(|getAxis\(|getMode\(' "$out/ScoreOps.h.inc"
+grep -nE 'getInputElementType|verifyInvariants' "$out/ScoreOps.cpp.inc"
+```
+
+`gen op-decls ScoreOps.h` 先由 Bash 把 `$1` 换成 `op-decls`、`$2` 换成 `ScoreOps.h`，形成 `-gen-op-decls` 和 `ScoreOps.h.inc`。这跟 `.td` 中 `$lhs` 的命名、`$cppClass` 的替换都不是同一套语法。`-print-records` 则只让 TableGen 展开记录，并不生成 C++ 操作类。我们有意同时留下两份证据：记录里有什么、生成器最终取用了什么。
+
+### 第一次读 `.td`，从官方 `Op` 的三个形参开始
+
+在 `mlir/IR/OpBase.td` 中查到的外壳是：
+
+```tablegen
+class Op<Dialect dialect, string mnemonic, list<Trait> props = []> {
+  Dialect opDialect = dialect;
+  string opName = mnemonic;
+  // 省略其他字段
+  list<Trait> traits = props;
+  code extraClassDeclaration = ?;
+  code extraClassDefinition = ?;
+}
+```
+
+这里有个容易被前一节带偏的名字：形参 `props` 的类型是 `list<Trait>`，不是第四节的原生 `Properties` 结构体。`?` 表示尚未初始化，具体记录可以通过 `let` 设置。`Score_Op` 把第一个实参固定为自定义的 `Score_Dialect`，所以 `Score_Op<"add">` 展开为 `Op<Score_Dialect, "add", []>`。`mnemonic` 是助记符，`name = "score"` 给出方言前缀，合起来得到 IR 操作名 `score.add`；`cppNamespace` 决定类属于 `::score`。
+
+继续区分三个经常长得很像的名字：`Score_AddOp` 是记录名，`score.add` 是运行时 IR 名，`score::AddOp` 是生成的 C++ 类名。把 `"add"` 改为 `"plus"` 不等于把所有 C++ 调用都改成 `PlusOp`。要确认结果，先查记录的 `opName`，再查头文件的 `class AddOp` 与 `getOperationName()`。
+
+`include` 只是引入定义；`class Score_BinaryOp` 声明了一套可复用布局，并不直接注册指令。到了 `def Score_AddOp`，TableGen 才有一条具体记录可交给生成器。查看 `$out/records.txt` 中从 `def Score_AddOp {` 到配对右括号的内容，摘出本版实际字段：
+
+```text
+string opName = "add";
+dag arguments = (ins AnyRankedTensor:$lhs, AnyRankedTensor:$rhs);
+dag results = (outs AnyRankedTensor:$output);
+bit hasVerifier = 1;
+list<Trait> traits = [TensorContract, Commutative];
+```
+
+`arguments` 来自二元层，`results` 来自张量层，`hasVerifier` 在具体叶子上设置，`traits` 是多层计算得到的字段。生成器看到的是一条已经展开的记录。
 
 为什么把 `TensorContract` 固定在中间层？将来 `score.store` 或 `score.yield` 可以没有结果。如果根类就规定必须有一个张量输出，这两个操作也会被错误拦截。实验里的 `score.compute` 直接复用单张量输出层，自己声明五个字段；`score.sub` 与 `score.add` 共享二元布局，但减法没有交换律。
 
@@ -657,6 +1309,74 @@ class Always<string m, list<Trait> more = []>
 
 省略第二个参数时，两者相同。显式传 `[]` 时，前者变空，后者仍有 `TensorContract`；传 `[Commutative]` 时，前者只有交换律，后者两者都有。**继承字段、传递模板实参、拼接列表是三件事。** 普通 `let traits = [...]` 还可能直接覆盖继承字段。部分新版 TableGen 支持 `let append traits = [...]` 或 `let prepend traits = [...]`，分别追加到末尾和开头；要先确认工具版本，本文实验只依赖显式拼接。
 
+### 做两次破坏性对照，但只改临时副本
+
+下面这组例子有一个容易答错的问题：如果把 `TensorContract` 写成张量层的默认参数，`Score_SubOp` 没有显式传入任何额外 Trait，它会保留这个默认值吗？不要只看最末尾的 `def`，要看**直接调用张量层的是谁**。
+
+```bash
+python3 - "$out" <<'PY'
+import pathlib, sys
+out = pathlib.Path(sys.argv[1])
+s = pathlib.Path('ScoreOps.td').read_text()
+(out / 'Lost.td').write_text(s.replace(
+    'Score_TensorOp<mnemonic, extra>', 'Score_TensorOp<mnemonic>'))
+(out / 'Default.td').write_text(s.replace(
+    'class Score_TensorOp<string mnemonic, list<Trait> extra = []>',
+    'class Score_TensorOp<string mnemonic, list<Trait> extra = [TensorContract]>')
+    .replace('!listconcat([TensorContract], extra)', 'extra'))
+PY
+for f in ScoreOps.td "$out/Lost.td" "$out/Default.td"; do
+  printf '\n%s\n' "$f"
+  "$L/bin/mlir-tblgen" -I "$L/include" -print-records "$f" |
+    awk '/^def Score_(Add|Sub)Op / {name=$2} name && /list<Trait> traits =/ {print name,$0; name=""}'
+done
+```
+
+本地展开结果，省略其他自动推导的结构特性：
+
+| 文件 | `Score_AddOp.traits` | `Score_SubOp.traits` |
+|---|---|---|
+| 原文件 | `[TensorContract, Commutative]` | `[TensorContract]` |
+| `Lost.td` | `[TensorContract]` | `[TensorContract]` |
+| `Default.td` | `[Commutative]` | `[]` |
+
+第一份副本还给出了 `warning: unused template argument: Score_BinaryOp:extra`。二元层接收参数却不使用它，因此加法的交换律被丢掉。张量层本身仍会拼接固定列表，所以 `TensorContract` 还在。
+
+第二份副本里最该解释的是右下角的 `[]`。`Score_SubOp` 省略的是**二元层**的实参，于是二元层取默认值 `extra=[]`。它调用的是 `Score_TensorOp<"sub", []>`，已经显式传入空列表。张量层的默认值根本没有机会被选择。若此时继续编译 C++，`AddOp::verify()` 里调用的 `getOutputElementType()` 也会因失去 Trait 而不可用。先看记录就能定位原因，不必等链接或解析用户 IR。
+
+### 如果要给整个根类加公共特性，应该改哪一层？
+
+假设一组操作确实都满足 `Common`，二元层另外需要 `Binary`。下面 `Common`、`Binary` 是占位的 Trait 记录名，示意如何分工，不要和主实验一起重复定义 `Score_Op`。
+
+```tablegen
+class Score_Op<string m, list<Trait> more = []>
+    : Op<Score_Dialect, m, !listconcat([Common], more)>;
+class Score_TensorOp<string m, list<Trait> more = []>
+    : Score_Op<m, !listconcat([TensorContract], more)>;
+class Score_BinaryOp<string m, list<Trait> more = []>
+    : Score_TensorOp<m, !listconcat([Binary], more)>;
+class Score_UnaryOp<string m, list<Trait> more = []>
+    : Score_TensorOp<m, more>;
+```
+
+| 具体操作经哪条路径加入 | 最终列表 |
+|---|---|
+| `Score_Op<"store">` | `[Common]` |
+| `Score_UnaryOp<"exp">` | `[Common, TensorContract]` |
+| `Score_BinaryOp<"sub">` | `[Common, TensorContract, Binary]` |
+| `Score_BinaryOp<"add", [Commutative]>` | `[Common, TensorContract, Binary, Commutative]` |
+
+每层只列自己的增量，根层当然也能固定追加。但不要把“固定追加”理解为语言级不可覆盖：后代仍能重新赋值 `let traits = [...]`。这是一种基类设计约定，不是禁止子类修改字段的权限机制。
+
+本机还实际跑了 `let append` 的最小例子。把下面保存为 `Append.td`，运行 `"$L/bin/mlir-tblgen" -print-records Append.td`，`Derived` 的 `xs` 为 `[1, 2]`。
+
+```tablegen
+class Base { list<int> xs = [1]; }
+def Derived : Base { let append xs = [2]; }
+```
+
+换成 `let prepend xs = [2];` 目标是 `[2, 1]`，普通 `let xs = [2];` 则覆盖为 `[2]`。同理可以在继承后的 `traits` 字段上追加。拼接顺序从“父层固定项在前”变为“已有条目在前”，验证器之间存在依赖时不要只看集合里有哪些名字，还应检查顺序和依赖声明。
+
 还有一些常用表达式，读 Triton 的 `.td` 时可以在纸上先求值：
 
 ```tablegen
@@ -679,8 +1399,8 @@ def Demo {
 `extraClassDeclaration` 和 `extraClassDefinition` 是 MLIR ODS 规定的字段名，不是 TableGen 语言关键字。可以像下面这样查根定义和生成结果：
 
 ```bash
-rg -n 'class Op<|extraClass|hasVerifier|dag arguments' "$LLVM_ROOT/include/mlir/IR/OpBase.td"
-rg -n 'getInputElementType' "$out"/*.inc
+grep -nE 'class Op<|extraClass|hasVerifier|dag arguments' "$LLVM_ROOT/include/mlir/IR/OpBase.td"
+grep -nE 'getInputElementType' "$out"/*.inc
 ```
 
 `let` 只能设置已有字段。自行定义 `code myExtraFunction` 可以让 TableGen 认识该记录字段，但若生成器不读取它，最终 C++ 仍不会多出方法。`[{ ... }]` 包的是代码文本，TableGen 处理外层记录，里面的 C++ 语法最终由 C++ 编译器检查。
@@ -697,7 +1417,7 @@ flowchart TD
   L --> V[读取 check.mlir 并执行验证]
 ```
 
-`build.sh` 除了生成方言声明和定义，还做了这两步：
+`generate.sh` 除了生成方言声明和定义，还做了这两步：
 
 ```bash
 "$LLVM_ROOT/bin/mlir-tblgen" -I "$LLVM_ROOT/include" ScoreOps.td \
@@ -741,6 +1461,46 @@ int64_t getStaticElementCount() {
 
 `getOutputShape()` 的数据已经由结果类型管理。再存一个 `shape` 属性反而会产生新问题：某次重写只更新了结果类型，两个形状互相矛盾，谁才是真值？
 
+### 用同一个函数试三种写法，而不是只对比文件名
+
+以主实验的 `getInputElementType()` 为基准。它已经用第三种方式生成了两个类外定义。下面的变体应当**替换**原有两段 `extraClass...`，不是附加到已有定义后。
+
+**变体 A：把函数体放进类内。**
+
+```tablegen
+let extraClassDeclaration = [{
+  ::mlir::Type getInputElementType() {
+    return getLhs().getType().getElementType();
+  }
+}];
+```
+
+重新生成后，在 `.h.inc` 中可以看到函数体，在 `.cpp.inc` 中不再有这份类外定义。类内定义默认具有 `inline` 语义，这让多个编译单元包含同一份头文件定义成为可能。它没有要求优化器消除调用。类内函数若使用新的硬件描述类型，所有包含这个头的翻译单元也必须能读懂这些声明。
+
+**变体 B：头文件只承诺接口，源文件提供实现。**
+
+```tablegen
+let extraClassDeclaration = [{
+  ::mlir::Type getInputElementType();
+}];
+```
+
+```cpp
+// 放在包含生成头文件之后，位于全局作用域
+mlir::Type score::AddOp::getInputElementType() {
+  return getLhs().getType().getElementType();
+}
+mlir::Type score::SubOp::getInputElementType() {
+  return getLhs().getType().getElementType();
+}
+```
+
+这里为什么手写两次？因为 `Score_BinaryOp` 只是一条 TableGen 模板，没有一个可供链接的 `score::BinaryOp::getInputElementType`。如果两个类需要复杂且一致的推导，可以让各自成员转调同一个普通 C++ 函数。若 `SubOp` 的声明从未被使用，缺定义不一定立即报错；真正产生符号引用才容易在链接期暴露。
+
+**变体 C：保留主实验的 `$cppClass`。** 当 `mlir-tblgen` 处理 `Score_AddOp` 时生成 `AddOp::getInputElementType`，处理 `Score_SubOp` 时生成另一份 `SubOp::getInputElementType`。占位符替换发生在生成期，不是 C++ 模板运行时多态。若只留下 `extraClassDefinition`，编译器看见 `AddOp::getInputElementType()` 时却在类声明里找不到它。`verify()` 是容易混淆的例外：若设了 `hasVerifier = 1`，生成器已经代为声明，不能再手工重复声明一次。
+
+调试时用失败阶段反推问题：`let` 名字拼错优先查 `.td` 记录；`no declaration matches` 同时对照 `.h.inc` 和类外定义；`undefined reference` 则要确认定义存在且对应目标文件参加了链接。把三者统称为“TableGen 没生成 Getter”会在错误的文件里排查很久。
+
 ## 七、Trait 从字符串到 C++ 模板：`cast` 的前提谁保证？
 
 在 `ScoreOps.td` 故意让两个名字不同：
@@ -773,6 +1533,39 @@ class Op : public OpState, public Traits<Concrete>... {};
 
 具体类把自己作为参数交给父模板，称为 CRTP（奇异递归模板模式）。`...` 把模板包逐项展开，于是 `AddOp` 间接继承了 `ScoreTensorResult<AddOp>`，可以直接调用它的公有 Getter。运行时没有按字符串寻找 `getOutputElementType` 的过程。
 
+### `this->getOperation()` 为什么不会递归调用自己？
+
+实际 `OpDefinition.h` 中有两个同名方法。为了看清查找路径，保留下面三个片段，省略无关成员：
+
+```cpp
+// OpState
+Operation *getOperation() { return state; }
+Operation *operator->() const { return state; }
+
+// TraitBase<ConcreteType, TraitType> 的 protected 成员
+Operation *getOperation() {
+  auto *concrete = static_cast<ConcreteType *>(this);
+  return concrete->getOperation();
+}
+
+// Op<ConcreteType, Traits...>
+using OpState::getOperation;
+```
+
+站在 `ScoreTensorResult<AddOp>` 的成员函数里，`this` 指向 Trait 子对象，不是直接指向底层 IR 的 `Operation *`。`this->getOperation()` 先找到依赖基类 `TraitBase` 的辅助函数。里面的 `static_cast<ConcreteType *>(this)` 把子对象指针调整回包装对象 `AddOp *`。`concrete->getOperation()` 在具体包装的继承链里查找，`Op` 用 `using OpState::getOperation` 引入了真正取 `state` 的版本，最终返回底层节点。
+
+```text
+ScoreTensorResult<AddOp>::getOutputElementType()
+  → getScoreResultType()
+    → TraitBase 的 getOperation()
+      → static_cast<AddOp *>(this)
+        → OpState::getOperation() → Operation *
+          → getResult(0) → getType() → cast<RankedTensorType>
+    → getElementType()
+```
+
+要区分两个转换：`static_cast<AddOp *>` 根据 C++ 模板继承关系在包装对象内部调整指针；`cast<RankedTensorType>` 使用的是 MLIR 类型系统，要求目标 IR 的结果确实是有秩张量。前者能编译，不意味着后者的 IR 前提已成立。
+
 配套 `main.cpp` 中的完整 Trait：
 
 ```cpp
@@ -798,7 +1591,7 @@ public:
 
 `this->` 让编译器在依赖模板参数的基类中查找 `getOperation()`。`cast` 只是使用前提，不会替我们建立前提。要先验证结果数量再访问第 0 个，否则连报错的代码自己都可能越界。
 
-对于 `Score_TensorOp`，`(outs AnyRankedTensor:$output)` 已规定恰好一个有秩张量。`AnyType` 放行任意类型，`AnyTensor` 不要求已知秩，`Optional<AnyRankedTensor>` 还允许零个，`Variadic<AnyRankedTensor>` 允许零到多个。只有当前固定声明同时保证数量和类型。约束最终会变成 C++ 布尔检查；读到 `CPred` 时，可以把 `$_self` 理解为生成器待替换的被检查对象。
+对于 `Score_TensorOp`，`(outs AnyRankedTensor:$output)` 已规定恰好一个有秩张量。本版 `AnyType` 接受任意非 token 类型，`AnyTensor` 不要求已知秩，`Optional<AnyRankedTensor>` 还允许零个，`Variadic<AnyRankedTensor>` 允许零到多个。只有当前固定声明同时保证数量和类型。约束最终会变成 C++ 布尔检查；读到 `CPred` 时，可以把 `$_self` 理解为生成器待替换的被检查对象。
 
 为什么 Trait 还要检查一遍？因为可以绕过公共基类，直接引用这个 Trait。为此专门添加探针：
 
@@ -859,6 +1652,59 @@ LogicalResult score::AddOp::verify() {
 
 若把 `hasVerifier` 放在 `Score_BinaryOp`，`AddOp`、`SubOp` 都要有实现。可以给两者分别写 `.cpp`，或在同一个 `extraClassDefinition` 中再加 `$cppClass::verify()`。声明已由开关生成，不必自己再声明。仅实现 Trait 的 `verifyTrait()` 不需要这个开关。
 
+### `AnyRankedTensor` 如何变成一条具体错误消息？
+
+首先在 `CommonTypeConstraints.td` 找到这两层：
+
+```tablegen
+def AnyRankedTensor : RankedTensorOf<[AnyType]>;
+class RankedTensorOf<list<Type> allowedTypes, list<Pred> preds = [],
+                     string summary = "ranked tensor">
+  : ShapedContainerType<
+      allowedTypes, And<!listconcat([IsRankedTensorTypePred], preds)>,
+      summary, "::mlir::RankedTensorType">;
+```
+
+`[AnyType]` 描述允许的**元素类型**，并没有放宽容器必须有秩的要求。`IsRankedTensorTypePred` 固定加入谓词列表，外层 `And` 表示都要成立。第四个字符串同时告诉生成器应使用什么 C++ 类型。这样，同一个声明一头影响 `getLhs()` 的静态返回类型，一头影响验证器接受的 IR。
+
+再看 `AddOp::verifyInvariantsImpl()`。本版为左右两组输入分别生成循环，然后重新把下标初始化为零来验证输出。下面摘取左输入和输出两段，省略右输入的同构部分：
+
+```cpp
+{
+  unsigned index = 0; (void)index;
+  auto valueGroup0 = getODSOperands(0);
+  for (auto v : valueGroup0) {
+    if (::mlir::failed(__mlir_ods_local_type_constraint_ScoreOps1(
+            *this, v.getType(), "operand", index++)))
+      return ::mlir::failure();
+  }
+  // getODSOperands(1) 继续使用同一个 index
+}
+{
+  unsigned index = 0; (void)index;
+  auto valueGroup0 = getODSResults(0);
+  for (auto v : valueGroup0) {
+    if (::mlir::failed(__mlir_ods_local_type_constraint_ScoreOps1(
+            *this, v.getType(), "result", index++)))
+      return ::mlir::failure();
+  }
+}
+```
+
+为什么它不直接调用 `getLhs().getType()`？前面的 Getter 内部已经使用带前提的强制转换。验证器此刻恰好要证明这个前提，所以先拿普通值组，再检查每个值的实际类型。`index++` 给当前元素传旧下标，再为下一个元素递增。两条输入全通过后，`index` 已变成 2，但结果用新作用域重新从 0 开始，因此错误消息写 `result #0`，不是 `result #2`。
+
+继续搜索生成的局部函数名。其编号是实现细节，不宜硬编码。把本版嵌套的匿名函数展开成早返回，等价逻辑可读成：
+
+```cpp
+bool ok = isa<RankedTensorType>(type) &&
+          !isa<TokenType>(cast<ShapedType>(type).getElementType());
+if (!ok)
+  return op->emitOpError(valueKind) << " #" << valueIndex
+      << " must be ranked tensor of any non-token type values, but got " << type;
+```
+
+这里也能看到版本细节：本版 `AnyType` 排除 token。对 `i32`，左侧已经为假，`&&` 的短路规则保证右侧不会强转；对 `tensor<?x8xf32>`，有秩且元素为 `f32`，这里通过，至于能否用于静态形状重写由 Pattern 再决定。**IR 合法、满足某个硬件约束、适合一次特定优化**是三种不同的判断。
+
 ### 三个名字相似的入口，实际调用了谁？
 
 先别看示意图，直接打开生成文件。本版 `ScoreOps.cpp.inc` 的关键分支如下，重新排版：
@@ -887,6 +1733,39 @@ static LogicalResult verifyInvariants(Operation *op) {
 }
 ```
 
+继续追 `verifyTraits`，可以回答“我没在 `.td` 里声明 `verifyTrait`，框架怎么知道它存在？”下面是 `OpDefinition.h` 中检测和调用的核心结构：
+
+```cpp
+template <typename T, typename... Args>
+using has_verify_trait = decltype(T::verifyTrait(std::declval<Operation *>()));
+template <typename T>
+using detect_has_verify_trait = llvm::is_detected<has_verify_trait, T>;
+
+template <typename T>
+LogicalResult verifyTrait(Operation *op) {
+  if constexpr (detect_has_verify_trait<T>::value)
+    return T::verifyTrait(op);
+  else
+    return success();
+}
+template <typename... Ts>
+LogicalResult verifyTraits(Operation *op) {
+  return success((succeeded(verifyTrait<Ts>(op)) && ...));
+}
+```
+
+`decltype` 在不实际执行表达式的情况下检查表达式是否能成立。`std::declval<Operation *>()` 为这一检查提供假想参数，不会创建一个真的操作。`if constexpr` 让编译器为具有静态验证钩子的 Trait 保留调用，为没有钩子的 Trait 生成直接成功分支。`NativeOpTrait` 使模板进入类型参数包；是不是有验证逻辑，由 C++ 端进一步检测。没写 `hasVerifier` 不会让这段检测消失。
+
+最后一行是 C++ 折叠表达式。假设只有三个 Trait `A`、`B`、`C`，可手动读成：
+
+```cpp
+return success(succeeded(verifyTrait<A>(op)) &&
+               succeeded(verifyTrait<B>(op)) &&
+               succeeded(verifyTrait<C>(op)));
+```
+
+这一次 `&&` 参与的是处理用户 IR 时的实际判断。`A` 失败则后两项都不会运行。再看上一段框架函数，那里是 `failed(...) || failed(...)`，虽然符号方向相反，结果一样：任一 Trait 失败就不会继续调用操作自己的 `verify()`。所以不要在某个后置钩子中补做前置结构检查，也不要把“断点没有进我的 verify”直接归因于注册失败。
+
 生成列表中的 `OpInvariants` 把 `verifyInvariantsImpl()` 接到 Trait 验证序列中。后面的 `ScoreTensorResult` 再执行自己的检查，最后调用具体操作的 `verify()`。如果没有自定义版本，本版 `OpState` 提供受保护的默认成功钩子，外部代码不能据此假定每个包装类都有可公开调用的 `.verify()`。
 
 | 调用 | 做什么 | 不要用它做什么 |
@@ -910,7 +1789,187 @@ flowchart TD
 
 图中只画成功路径和主要钩子的相对顺序，省略通用结构及支配性检查的内部调度。需要读取内部操作已经验证过的内容时，用 `verifyRegionTrait()` 或 `hasRegionVerifier = 1` 对应的 `verifyRegions()`。普通 `create()` 不保证立即跑完整验证，Getter 也不会在每次调用前重验。解析器通常会验证，Pass 管理器还可以配置在各 Pass 后验证。
 
+### 组装 `main.cpp`：把生成类、观察 Pass 和验证对照接起来
+
+前面分别解释了每一块。下面给出完整的单文件版本，直接保存，不要再把前面零散定义重复粘贴进来。`--inspect-score` 负责第四节的字段观察；`--compare-verifiers` 在进入普通命令行驱动之前单独处理，目的是绕开解析器默认验证，构造一个尚未验证的节点，仅比较两个验证入口。
+
+```cpp
+#include "mlir/IR/Verifier.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/OpImplementation.h"
+#include "mlir/Tools/mlir-opt/MlirOptMain.h"
+using namespace mlir;
+
+namespace mlir::OpTrait {
+template <typename Concrete>
+class ScoreTensorResult : public TraitBase<Concrete, ScoreTensorResult> {
+public:
+  static LogicalResult verifyTrait(Operation *op) {
+    if (op->getNumResults() != 1)
+      return op->emitOpError("requires exactly one result");
+    Type t = op->getResult(0).getType();
+    if (!isa<RankedTensorType>(t))
+      return op->emitOpError("requires a ranked tensor result, got ") << t;
+    return success();
+  }
+  RankedTensorType getScoreResultType() {
+    return cast<RankedTensorType>(this->getOperation()->getResult(0).getType());
+  }
+  Type getOutputElementType() { return getScoreResultType().getElementType(); }
+};
+} // namespace mlir::OpTrait
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "ScoreOps.h.inc"
+#include "Dialect.cpp.inc"
+#define GET_OP_CLASSES
+#include "ScoreOps.cpp.inc"
+
+void score::ScoreDialect::initialize() {
+  addOperations<AddOp, SubOp, ComputeOp, ProbeOp>();
+}
+LogicalResult score::AddOp::verify() {
+  auto lhs = getInputElementType();
+  auto rhs = getRhs().getType().getElementType();
+  auto supported = [](Type t) { return t.isF16() || t.isBF16() || t.isF32(); };
+  if (lhs != rhs)
+    return emitOpError("requires identical input element types, got ")
+           << lhs << " and " << rhs;
+  if (!supported(lhs) || !supported(getOutputElementType()))
+    return emitOpError("requires f16, bf16 or f32 elements");
+  return success();
+}
+struct Inspect : PassWrapper<Inspect, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Inspect)
+  StringRef getArgument() const override { return "inspect-score"; }
+  void runOnOperation() override {
+    getOperation().walk([](score::ComputeOp c) {
+      Operation *raw = c.getOperation();
+      auto &os = llvm::errs();
+      os << "operands=" << raw->getNumOperands()
+         << " results=" << raw->getNumResults() << "\n";
+      os << "axis=" << c.getAxis() << " signed="
+         << c.getAxisAttr().getValue().getSExtValue()
+         << " relu=" << c.getEnableRelu() << " mode=" << c.getMode() << "\n";
+      os << "props=" << raw->getPropertiesAsAttribute() << "\n";
+      os << "attrs=" << raw->getAttrDictionary() << "\n";
+      os << "discardable=" << raw->getDiscardableAttrDictionary() << "\n";
+      os << "lookup axis=" << bool(raw->getAttr("axis"))
+         << " mode=" << bool(raw->getAttr("mode")) << "\n";
+      for (OpOperand &use : raw->getOpOperands()) {
+        Value v = use.get();
+        os << "slot " << use.getOperandNumber() << ": " << v.getType();
+        if (auto *def = v.getDefiningOp()) os << " from " << def->getName();
+        else os << " block argument";
+        os << "\n";
+      }
+    });
+  }
+};
+int main(int argc, char **argv) {
+  if (argc == 2 && StringRef(argv[1]) == "--compare-verifiers") {
+    MLIRContext ctx;
+    ctx.getOrLoadDialect<score::ScoreDialect>();
+    OpBuilder b(&ctx);
+    OperationState state(b.getUnknownLoc(), score::ProbeOp::getOperationName());
+    state.addTypes(b.getI32Type());
+    OwningOpRef<Operation *> node(Operation::create(state));
+    auto probe = cast<score::ProbeOp>(node.get());
+    llvm::errs() << "created: " << probe->getResult(0).getType() << "\n";
+    bool local = succeeded(probe.verifyInvariants());
+    llvm::errs() << "member=" << local << "\n";
+    bool full = succeeded(mlir::verify(node.get()));
+    llvm::errs() << "framework=" << full << "\n";
+    return (local && !full) ? 0 : 1;
+  }
+  PassRegistration<Inspect>();
+  DialectRegistry registry;
+  registry.insert<func::FuncDialect, score::ScoreDialect>();
+  return asMainReturnCode(MlirOptMain(argc, argv, "Score ODS lab\n", registry));
+}
+```
+
+构建命令接续第五节的 `source generate.sh`。为避免误用旧目录，先确认 `$out` 下四个 `.inc` 都存在。如果新开了终端，重新 `source generate.sh` 即可。
+
+```bash
+"$L/bin/clang++" -std=c++20 -fno-rtti -fno-exceptions \
+  -I"$out" -isystem "$L/include" main.cpp \
+  -Wl,--start-group "$L"/lib/libMLIR*.a "$L"/lib/libLLVM*.a -Wl,--end-group \
+  -lpthread -ldl -lz -lzstd -lm -o "$out/score-opt"
+"$out/score-opt" --compare-verifiers
+```
+
+这条命令的完整实测输出：
+
+```text
+created: i32
+member=1
+error: 'score.probe' op requires a ranked tensor result, got 'i32'
+framework=0
+```
+
+```mermaid
+flowchart TD
+  P[同一条 score.probe：结果 i32] --> M[成员 verifyInvariants]
+  P --> F[框架 mlir::verify]
+  M --> A[生成的 AnyType 检查通过]
+  A --> OK[成员验证成功]
+  F --> S[OneResult 结构检查通过]
+  S --> O[OpInvariants 调用字段检查：通过]
+  O --> T[ScoreTensorResult 检查结果类型]
+  T --> E[不是有秩张量：框架验证失败]
+```
+
+逐行还原它做了什么：
+
+1. `ctx.getOrLoadDialect<score::ScoreDialect>()` 确保 `score.probe` 是一个已注册、有验证信息的操作。否则测到的可能只是未知操作的通用行为。
+2. `OperationState` 暂存操作名、位置和人为指定的 `i32` 结果类型。`Operation::create` 确实建出了它，第一行证明创建没有先跑完整验证。节点没有插入任何块，`OwningOpRef` 负责离开作用域时释放它。不要用这种方式把故意无效的节点插入正在重写的模块。
+3. `probe.verifyInvariants()` 走生成的成员路径。`AnyType` 允许 `i32`，没有自定义 `verify()`，所以 `member=1`。这里千万不能调用 `probe.getScoreResultType()`；虽然 C++ 有这个方法，IR 还没满足它的前提。
+4. `mlir::verify(node.get())` 走注册的框架路径，执行 `ScoreTensorResult::verifyTrait()`，给出错误并返回失败，故 `framework=0`。这个小测试只有在一成一败时才返回进程状态 0。终端看见 `error` 是这个特定负例的预期行为，不表示其他编译错误可以忽略。
+
+再把下面保存为 `ok.mlir`，运行 `"$out/score-opt" --inspect-score ok.mlir -o /dev/null`，即可看到第四节的完整字典对照。`-o /dev/null` 只丢弃最后打印的 IR，不影响观察 Pass 写入的标准错误流。
+
+```mlir
+func.func @ok(%x: tensor<8xf16>) -> tensor<8xf32> {
+  %a = "score.add"(%x, %x) : (tensor<8xf16>, tensor<8xf16>) -> tensor<8xf32>
+  %b = "score.compute"(%a, %a) <{axis = -1 : i64, enable_relu = true, mode = 2 : i32}> {score.estimated_cycles = 100 : i64} : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xf32>
+  return %b : tensor<8xf32>
+}
+```
+
+把 `score.compute` 的第二个输入换成函数参数时，先注意 `%x` 是 `tensor<8xf16>`，必须同时把该行输入类型签名的第二项改成 `tensor<8xf16>`，否则在 SSA 类型解析处就会失败。成功后，槽 0 仍来自 `score.add`，槽 1 则走 `block argument` 分支。`score.compute` 这里只声明了两个张量参数，未继承 `score.add` 的输入元素一致要求。这个练习能把“同一个方言里有哪些约束是公共的”落到实处。
+
 ### 实验二：让每一层单独失败一次
+
+将下面五段完整保存为 `check.mlir`。注意保持每个 `expected-error` 与目标行相邻。
+
+```mlir
+func.func @ok(%x: tensor<8xf16>) -> tensor<8xf32> {
+  %a = "score.add"(%x, %x) : (tensor<8xf16>, tensor<8xf16>) -> tensor<8xf32>
+  %b = "score.compute"(%a, %a) <{axis = 0 : i64, enable_relu = true, mode = 2 : i32}> {score.estimated_cycles = 100 : i64} : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xf32>
+  return %b : tensor<8xf32>
+}
+// -----
+func.func @bad(%x: tensor<8xf16>, %y: tensor<8xbf16>) {
+  // expected-error @+1 {{requires identical input element types}}
+  %a = "score.add"(%x, %y) : (tensor<8xf16>, tensor<8xbf16>) -> tensor<8xf32>
+  return
+}
+// -----
+// expected-error @+1 {{requires a ranked tensor result}}
+%a = "score.probe"() : () -> i32
+// -----
+func.func @wrong_result(%x: tensor<8xf16>) {
+  // expected-error @+1 {{result #0 must be}}
+  %a = "score.sub"(%x, %x) : (tensor<8xf16>, tensor<8xf16>) -> i32
+  return
+}
+// -----
+// expected-error @+1 {{expected 2 operands, but found 0}}
+%a = "score.sub"() : () -> i32
+```
 
 `check.mlir` 中用 `// -----` 分开独立输入。`-split-input-file` 逐段处理，`-verify-diagnostics` 将诊断和 `expected-error @+1`（下一行应报指定错误）对比。测试成功意味着该通过的通过、该失败的以指定原因失败，而不是所有 IR 都合法。
 
@@ -942,10 +2001,10 @@ printf '%s\n' '%a = "score.probe"() : () -> i32' | "$out/score-opt"
 假设现在要查 `tt.load` 的 `getMask()`。先看 `.td` 确认它是可选输入，再看生成类确认返回值，最后才看调用者如何处理空掩码。本地 Triton 的生成文件叫 `Ops.h.inc`，并不一定叫 `TritonOps.h.inc`。
 
 ```bash
-rg -n 'TT_LoadOp|\$mask|\$other' "$TRITON_SRC/include/triton/Dialect/Triton/IR/TritonOps.td"
-rg -n 'class LoadOp :|getMask\(' "$TRITON_BUILD/include/triton/Dialect/Triton/IR/Ops.h.inc"
-rg -n 'class (AddFOp|CmpFOp|ConstantOp) :' "$LLVM_ROOT/include/mlir/Dialect/Arith/IR/ArithOps.h.inc"
-rg -n 'verifyTraits|verifyInvariantsImpl|verifyInvariants\(Operation' "$LLVM_ROOT/include/mlir/IR/OpDefinition.h"
+grep -nE 'TT_LoadOp|\$mask|\$other' "$TRITON_SRC/include/triton/Dialect/Triton/IR/TritonOps.td"
+grep -nE 'class LoadOp :|getMask\(' "$TRITON_BUILD/include/triton/Dialect/Triton/IR/Ops.h.inc"
+grep -nE 'class (AddFOp|CmpFOp|ConstantOp) :' "$LLVM_ROOT/include/mlir/Dialect/Arith/IR/ArithOps.h.inc"
+grep -nE 'verifyTraits|verifyInvariantsImpl|verifyInvariants\(Operation' "$LLVM_ROOT/include/mlir/IR/OpDefinition.h"
 ```
 
 同名 Getter 可能在适配器、Properties 结构和具体操作类中各出现一次。搜索时先定位 `class ... : public ::mlir::Op<...>`，再看所在作用域。查不到就看父模板、Trait、Interface 和 `extraClassDeclaration`，不要默认方法都在手写的 `.cpp`。
@@ -971,6 +2030,47 @@ if (auto exec = dyn_cast<NPUExecutionInterface>(op)) {
 ```
 
 这是接口设计示意，不是本例注册的方言。如果周期数随布局和缓存状态变化，把它交给带目标上下文的成本模型，比在每条操作上固定一个数字更可靠。
+
+### 一次源码阅读练习：同一个 `get` 的四种来源
+
+假设在一段陌生的调度代码中遇到：
+
+```cpp
+auto lhs = add.getLhs();
+auto input = add.getInputElementType();
+auto output = add.getOutputElementType();
+auto where = add.getLoc();
+```
+
+不依赖 IDE 的“跳到定义”，怎样区分它们？
+
+```bash
+grep -nE 'getLhs\(|getInputElementType\(|getOutputElementType\(|getLoc\(' \
+  ScoreOps.td "$out/ScoreOps.h.inc" "$out/ScoreOps.cpp.inc" main.cpp
+grep -nE 'class OpState|class TraitBase|class Op :|getLoc\(' \
+  "$L/include/mlir/IR/OpDefinition.h"
+```
+
+- `getLhs()`：先找 `$lhs`。记录中没有出现这个 C++ 方法的函数体，`.h.inc` 却有方法，因为命名字段触发生成。若命中 `ValueT getLhs()`，往上读类名，可能是在通用适配器中；处理实际 Op 请继续找到 `TypedValue<RankedTensorType> getLhs()`。
+- `getInputElementType()`：头文件只有声明，`ScoreOps.cpp.inc` 各有一份 `AddOp::`、`SubOp::` 定义。回到 `.td` 搜 `$cppClass::getInputElementType`，就能找到写一份而生成两份的源头。
+- `getOutputElementType()`：在生成类中找不到定义。先读 `AddOp` 的完整基类参数，找到 `ScoreTensorResult`，再跳到 `main.cpp` 的 Trait 模板。若代码库把它放进独立头文件，应搜 `class ScoreTensorResult` 而不是 `AddOp::getOutputElementType`。
+- `getLoc()`：同样不需要当前操作声明。它是包装基类转发给底层节点的公共方法。`add.getLoc()` 与 `add->getLoc()` 读取同一位置，不能因此推断所有点号、箭头方法都等价，函数签名的反例仍然成立。
+
+这四行分别落在命名字段、生成的扩展实现、原生 Trait 和公共包装层。下一次遇到 `getInductionVar()` 这种从循环体参数推导出来的接口，再额外查 `extraClassDeclaration`、手写 `.cpp` 和相关 Interface。决定读哪一层的依据是返回值从哪里来，而不是方法名有没有 `get` 前缀。
+
+### 把报错放回正确的时间点
+
+| 时间点 | 可以观察到的产物 | 故意改动 | 先检查哪里 |
+|---|---|---|---|
+| TableGen 展开记录 | `records.txt` | 二元层吞掉 `extra` | `unused template argument` 与最终 `traits` |
+| 生成 C++ | `.h.inc` 和 `.cpp.inc` | 改 `AnyRankedTensor` 为更宽的约束 | Getter 返回类型和生成谓词是否一起改变 |
+| C++ 编译 | 类与模板实例 | 不让 Trait 模板在生成类之前可见 | `ScoreTensorResult` 是否在预期命名空间、是否已定义 |
+| C++ 链接 | `score-opt` | 保留 `hasVerifier` 而移除被调用的定义 | `score::AddOp::verify()` 的符号是否存在 |
+| 解析用户 IR | 操作、SSA 输入与结果 | 用未定义的 `%x` 或不符的签名 | 先修 SSA 绑定与语法，别急着改验证器 |
+| 验证用户 IR | 结构、字段、共享与专用约束 | 给 `probe` 一个 `i32` | 比较成员路径和框架路径 |
+| 执行优化规则 | 重写后的 IR | 把常量改成 `[+0.0,-0.0]` | `isSplat()` 是否仍成立，是否保持不匹配时 IR 不变 |
+
+这解释了一个看似矛盾的现象：`!listconcat` 早在构建工具时就算完了，但它影响的 `verifyTrait()` 却可能到几天后编译某个用户程序时才真正执行。两者之间的桥梁是已经生成并编译进工具的具体 C++ 类型。
 
 最后再读一次开头的 `%c`。想问“它多大”，查 `operand.getType()`；想问“谁产生它”，沿 `getDefiningOp()`；想问“是不是每个位置都是 2.0”，进入 `getValue()` 的属性表示，检查 `isSplat()` 后再取值。到了要把 2.0 传给标量加法的那一刻，才需要物化。把这几个问题分开，就能解释为什么原来的 `getResult()` 没有写错 API，却拿错了要传给下一条指令的东西。
 
