@@ -28,7 +28,7 @@ Assertion 'resultNumber < getNumResults() &&
 
 ### 怎么使用这篇教程
 
-[配套实验目录](https://github.com/hqu-little-boy/blog/tree/main/examples/splat-combine)里放了完整的源文件和测试。第一次接触 MLIR，可以只用纸笔沿着第一节的三条路径算一遍，再看第四节的断言。准备写 Pass 时，从第五节开始在本地逐次替换实现。排查实际工程里“结果对了，缓存怎么还不对”时，对照第七、九节读同一份事件日志。
+这篇教程把实验所需的关键源文件和测试按章节展开。第一次接触 MLIR，可以只用纸笔沿着第一节的三条路径算一遍，再看第四节的断言。准备写 Pass 时，从第五节开始在本地逐次替换实现。排查实际工程里“结果对了，缓存怎么还不对”时，对照第七、九节读同一份事件日志。
 
 | 想亲手观察的现象 | 实验文件 | 所需环境 |
 |---|---|---|
@@ -883,7 +883,7 @@ digraph carry {
 }
 ```
 
-下面是 [tt.cpp](https://github.com/hqu-little-boy/blog/blob/main/examples/splat-combine/advanced/tt.cpp) 中完整的匹配与改写主体。先读到 `constants.emplace_back` 停下来，确认这一段没有任何 IR 写入。
+下面是多结果版本中完整的匹配与改写主体。先读到 `constants.emplace_back` 停下来，确认这一段没有任何 IR 写入。
 
 ```cpp
 struct Combine : OpTraitRewritePattern<OpTrait::Elementwise> {
@@ -966,7 +966,7 @@ struct Combine : OpTraitRewritePattern<OpTrait::Elementwise> {
 
 ### 构建与版本排错
 
-配套脚本针对本机 ARM64、已完成的 Triton 源码构建和同套 LLVM 静态库。先在实验目录执行以下命令。其他机器请按实际位置设置三个路径。没有这些源码产物时，仍可先完成系统 MLIR 23 实验。
+配套脚本针对本机 ARM64、已完成的 Triton 源码构建和同套 LLVM 静态库。先在保存这些源文件的目录执行以下命令。其他机器请按实际位置设置三个路径。没有这些源码产物时，仍可先完成系统 MLIR 23 实验。
 
 ```bash
 cd advanced
@@ -1260,10 +1260,9 @@ struct Trace : RewriterBase::Listener {
 };
 ```
 
-在调用驱动器前构造 `Trace trace;` 和 `GreedyRewriteConfig cfg;`，执行 `cfg.setListener(&trace);`，然后把 `cfg` 作为第三个参数传入 `applyPatternsGreedily`。监听器对象要活到调用结束。配套 `trace.cpp` 已经接好，同时包含第九节分析实验。
+在调用驱动器前构造 `Trace trace;` 和 `GreedyRewriteConfig cfg;`，执行 `cfg.setListener(&trace);`，然后把 `cfg` 作为第三个参数传入 `applyPatternsGreedily`。监听器对象要活到调用结束。把监听器接入包含第九节分析实验的 `trace.cpp` 后，可用下面的命令记录事件。
 
 ```bash
-bash trace.sh
 ./trace-opt --lab-reorder-broadcast test.mlir > traced.mlir 2> events.log
 cat events.log
 ```
@@ -2003,7 +2002,7 @@ void printCosts(ModuleOp module) {
 
 ### 从空目录做一个能运行的微型方言
 
-前面展示了已有方言如何接入。现在把省略的基类、方言注册、生成顺序和输入都补上。[iface 目录](https://github.com/hqu-little-boy/blog/tree/main/examples/splat-combine/iface)与前面的 CMake 接入二选一。这里直接调用工具，方便打开每个中间文件。使用相同的 `LabInterfaces.td`。
+前面展示了已有方言如何接入。现在把省略的基类、方言注册、生成顺序和输入都补上，与前面的 CMake 接入二选一。这里直接调用工具逐个生成中间文件。使用相同的 `LabInterfaces.td`。
 
 先定义方言和两个操作，保存为 `Ops.td`。`Lab_Op` 只是一个减少重复的 TableGen 基类，把所有派生操作放入同一个方言。`(ins ...)` 声明输入约束，`(outs ...)` 声明结果约束。`$lhs` 等名字用于生成访问器。
 
@@ -2235,13 +2234,11 @@ diff -u out.mlir twice.mlir
 | 让一个输入来自均匀的稠密常量 | 独立规则只认直接 splat，留意驱动器折叠及上游规则的差异 |
 | 增加一个无返回值的空函数体，只含 `func.return` | 任意根版本须在访问结果前拒绝零结果操作 |
 
-### 把配套测试一次跑完
+### 把测试一次跑完
 
-在仓库根目录执行下面的命令，`test.sh` 在临时目录里保存测试输出。它会重新编译三个独立的 MLIR 23 工具和接口示例。Triton 源码构建依赖单独检查，避免只有系统工具链的读者被卡住。
+在保存上述源文件的目录执行下面的命令。重新编译三个独立的 MLIR 23 工具和接口示例；Triton 源码构建依赖单独检查，避免只有系统工具链的读者被卡住。
 
 ```bash
-cd examples/splat-combine
-bash test.sh
 ~/.venvs/triton/bin/python run.py
 (
   cd advanced
@@ -2251,7 +2248,7 @@ bash test.sh
 )
 ```
 
-`test.sh` 还会对比启用监听器前后的 IR。监听器只观察时，两份输出应当完全一致。检查删除事件数量时，刻意没有固定指数、比较哪一个先执行。自定义 TTIR 测试通过捕获结果编号确认和与进位分别回到了返回值对应位置。
+还可以对比启用监听器前后的 IR：监听器只观察时，两份输出应当完全一致。检查删除事件数量时，刻意没有固定指数、比较哪一个先执行。自定义 TTIR 测试通过捕获结果编号确认和与进位分别回到了返回值对应位置。
 
 ### 如何把正确性测试再向前推一步
 

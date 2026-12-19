@@ -27,7 +27,7 @@ if (auto c = operand.getDefiningOp<arith::ConstantOp>()) {
 
 这三个问题分别要从**值、常量内容、重写契约**入手。我们先让优化跑起来，再沿着 `getResult()`、`getValue()`、`getSrc()` 追到生成它们的源码。最后自己定义 `score.add`，故意送入四段错误的中间表示（IR），看哪一层先把它们拦下来。
 
-配套文件：[本篇实验目录](https://github.com/hqu-little-boy/blog/tree/main/examples/score-ods) · [已有的 Triton 重写驱动](https://github.com/hqu-little-boy/blog/tree/main/examples/splat-combine/advanced)。下文命令从博客仓库根目录执行。实验使用 Triton 3.9.0 环境、单独构建的 Triton 源码树和 LLVM `18f9e623` 工具包。Python 虚拟环境不等于 C++ 开发包；后者要有头文件、静态库和 `mlir-tblgen`。两个实验都不需要启动 GPU。
+下文示例使用 Triton 3.9.0 环境、单独构建的 Triton 源码树和 LLVM `18f9e623` 工具包。Python 虚拟环境不等于 C++ 开发包；后者要有头文件、静态库和 `mlir-tblgen`。两个实验都不需要启动 GPU。
 
 ## 一、为什么八个 2.0 还需要新建一条常量指令？
 
@@ -197,7 +197,7 @@ flowchart TD
 
 Pattern 是一条匹配和替换规则，根操作是当前尝试改写的那条指令。Pass 是在某个 IR 范围上运行的编译步骤；它可以把多条规则交给贪心驱动，让驱动反复尝试直到没有变化或达到限制。`PatternRewriter` 负责通知驱动哪些操作被插入、替换或删除。
 
-下面把范围收窄到 `addf` 和 `cmpf`，便于逐条核对语义。对应头文件和 `Combine` 的完整多结果版本见 [tt.cpp](https://github.com/hqu-little-boy/blog/blob/main/examples/splat-combine/advanced/tt.cpp)。本节单结果版用于解释如何改原分支，后面的实测使用仓库多结果版。
+下面把范围收窄到 `addf` 和 `cmpf`，便于逐条核对语义。本节单结果版用于解释如何改原分支，后面的实测使用多结果版本。
 
 ```cpp
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -282,13 +282,10 @@ struct Combine : OpTraitRewritePattern<OpTrait::Elementwise> {
 export LLVM_ROOT="$HOME/.triton/llvm/llvm-ubuntu-arm64"
 export TRITON_SRC="$HOME/git/triton"
 export TRITON_BUILD="$TRITON_SRC/debug"
-lab=examples/splat-combine/advanced
-input=examples/score-ods/splat.mlir
-# 已有 ttir-opt 时可跳过构建；路径按本机修改
-(cd "$lab" && bash build.sh)
-"$lab/ttir-opt" --lab-reorder-broadcast "$input"
+# 按前一篇实验构建 ttir-opt，把测试输入保存为 splat.mlir
+./ttir-opt --lab-reorder-broadcast splat.mlir
 # 另一条命令跑的是上游 Pass，不是实验驱动
-"$TRITON_BUILD/bin/triton-opt" --triton-reorder-broadcast "$input"
+"$TRITON_BUILD/bin/triton-opt" --triton-reorder-broadcast splat.mlir
 ```
 
 `splat.mlir` 让同两个值参与四次计算，并全部返回，避免未使用的结果被删除。`%y` 是普通张量参数，`%d` 是 1 到 8 的非均匀浮点张量。
@@ -565,11 +562,10 @@ digraph Storage {
 
 ## 五、从空文件到 `score::AddOp`：TableGen 究竟继承了什么？
 
-先运行第二个实验。`build.sh` 在新的临时目录生成文件，把目录路径输出到标准输出；下文 `out` 始终指这个目录。脚本使用 Linux 静态链接布局，与上面的实验驱动一致。
+先运行第二个实验。生成脚本在新的临时目录生成声明与实现文件，下文 `out` 始终指这个目录。构建使用 Linux 静态链接布局，与上面的实验驱动一致。
 
 ```bash
-cd examples/score-ods
-out=$(bash build.sh)
+out=$(mktemp -d)
 rg -n 'class AddOp :|getLhs\(|getAxis\(|getMode\(' "$out/ScoreOps.h.inc"
 rg -n 'getInputElementType|verifyInvariants' "$out/ScoreOps.cpp.inc"
 "$out/score-opt" check.mlir -split-input-file -verify-diagnostics
@@ -974,7 +970,7 @@ if (auto exec = dyn_cast<NPUExecutionInterface>(op)) {
 }
 ```
 
-这是接口设计示意，不是本例注册的方言。要看能实际生成的接口，可继续读[配套的成本接口实验](https://github.com/hqu-little-boy/blog/tree/main/examples/splat-combine/iface)。如果周期数随布局和缓存状态变化，把它交给带目标上下文的成本模型，比在每条操作上固定一个数字更可靠。
+这是接口设计示意，不是本例注册的方言。如果周期数随布局和缓存状态变化，把它交给带目标上下文的成本模型，比在每条操作上固定一个数字更可靠。
 
 最后再读一次开头的 `%c`。想问“它多大”，查 `operand.getType()`；想问“谁产生它”，沿 `getDefiningOp()`；想问“是不是每个位置都是 2.0”，进入 `getValue()` 的属性表示，检查 `isSplat()` 后再取值。到了要把 2.0 传给标量加法的那一刻，才需要物化。把这几个问题分开，就能解释为什么原来的 `getResult()` 没有写错 API，却拿错了要传给下一条指令的东西。
 
