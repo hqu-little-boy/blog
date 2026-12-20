@@ -21,6 +21,7 @@ import {
 import { transformerFileName } from "./src/utils/transformers/fileName";
 import { remarkDiagrams } from "./src/utils/plugins/remark-diagrams";
 import { remarkMathEnhancer } from "./src/utils/plugins/remark-math-enhancer";
+import { compilerLanguages, remarkCodeLanguages } from "./src/utils/shiki";
 import config from "./astro-paper.config";
 
 export default defineConfig({
@@ -45,12 +46,14 @@ export default defineConfig({
         remarkMath,
         remarkMathEnhancer,
         remarkDiagrams,
+        remarkCodeLanguages,
         remarkToc,
         [remarkCollapse, { test: "Table of contents" }],
       ],
       rehypePlugins: [[rehypeKatex, { strict: false }], rehypeCallouts],
     }),
     shikiConfig: {
+      langs: compilerLanguages,
       themes: { light: "github-light", dark: "github-dark" },
       defaultColor: false,
       wrap: false,

@@ -31,7 +31,10 @@ export const transformerFileName = ({
       file = metaMap.get("file");
     }
 
-    const lang = this.options.lang;
+    const lang =
+      raw
+        ?.findLast(item => item.startsWith("fence-lang="))
+        ?.slice("fence-lang=".length) || this.options.lang;
     const isSpecialLang =
       lang &&
       lang !== "text" &&
