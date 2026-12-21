@@ -25,6 +25,143 @@ for (auto [oldValue, newValue] : llvm::zip_equal(oldValues, newValues))
 
 完整实验以 LLVM/MLIR 23.1 和 C++20 为基线；标了 C++23、C++26 的片段单独看。源码细节以本机 23.1.8 头文件为准，在线主线可能变化。文中的 MLIR 片段默认使用 `mlir` 命名空间，省略外围函数的地方会说明输入。
 
+## 速查表：遍历、转换与消费 Range
+
+Range 是一段可以遍历的元素序列。按需求跳转：**[遍历：顺序与配对](#range-traverse)** · **[转换：筛选、映射与分组](#range-adapt)** · **[消费：判断、查找、收集与修改](#range-consume)**。
+
+从左列找需求，或用浏览器搜索完整函数名。标准库列默认 **C++20**，「23」「26」分别表示需要 C++23、C++26 的库支持。两列按用途对照，不保证能直接替换；「—」表示没有列出直接对应的通用接口。`r`、`a`、`b` 是范围，`p` 是返回真假的判断函数，`f` 是处理函数，`n` 是数量，`v` 是值，`out` 是写入位置，`c` 是可修改容器。
+
+<a id="range-traverse"></a>
+
+### ① 遍历 Range：按什么顺序访问数据？
+
+| 我要做什么 | LLVM | C++ 标准库 | 关键区别或前提 |
+|---|---|---|---|
+| 同时取下标和元素 | `llvm::enumerate(r)` | `std::views::enumerate(r)`〔23〕 | 从 0 开始；下标类型不同 |
+| 同步遍历多列 | `llvm::zip(a, b)` | `std::views::zip(a, b)`〔23〕 | 最短列结束就停 |
+| 建立等长的一一映射 | `llvm::zip_equal(a, b)` | 先验证等长，再用 `std::views::zip(a, b)`〔23〕 | 断言不能替代输入检查 |
+| 按第一列长度遍历 | `llvm::zip_first(a, b)` | 先验证其余列不短于首列，再用 `std::views::zip(a, b)`〔23〕 | 首列不得更长 |
+| 保留所有列的尾项 | `llvm::zip_longest(a, b)` | — | 缺项用空的 `std::optional` 表示 |
+| 同时给多列编号 | `llvm::enumerate(a, b)` | `std::views::enumerate(std::views::zip(a, b))`〔23〕 | LLVM 要求等长；标准组合截短且结果嵌套 |
+| 倒着读，不改变原排列 | `llvm::reverse(r)` | `std::views::reverse(r)` | 不要误用原地反转算法 |
+| 首尾串联多段 | `llvm::concat<T>(a, b)` | `std::views::concat(a, b)`〔26〕 | 先读完 a，再读 b |
+| 包装起止位置 | `llvm::make_range(first, last)` | `std::ranges::subrange(first, last)` | 不复制元素；标准库允许不同类型的终点 |
+| 生成左闭右开整数序列 | `llvm::seq(lo, hi)` | `std::views::iota(lo, hi)` | 不含 hi |
+| 生成包含右端点的整数序列 | `llvm::seq_inclusive(lo, hi)` | `std::views::iota(lo, hi + 1)` | 标准写法须保证加一不溢出 |
+| 重复同一个值 n 次 | — | `std::views::repeat(v, n)`〔23〕 | 省略 n 可生成无限序列 |
+| 每隔 n 项取一个 | — | `std::views::stride(r, n)`〔23〕 | 从首项起，n 必须为正 |
+| 枚举所有坐标组合 | — | `std::views::cartesian_product(a, b)`〔23〕 | 相当于嵌套循环，右列变化最快 |
+| 遍历时删除当前链表节点 | `llvm::make_early_inc_range(r)` | — | 下一位置和结束边界必须仍有效 |
+
+<a id="range-adapt"></a>
+
+### ② 转换 Range：访问哪些数据，以什么形式访问？
+
+| 我要做什么 | LLVM | C++ 标准库 | 结果或前提 |
+|---|---|---|---|
+| 按需转换每一项 | `llvm::map_range(r, f)` | `std::views::transform(r, f)` | 读取时计算，不缓存完整结果 |
+| 只保留符合条件的项 | `llvm::make_filter_range(r, p)` | `std::views::filter(r, p)` | 不删除原元素 |
+| 同步取多列并转换 | `llvm::map_range(llvm::zip(a, b), f)` | `std::views::zip_transform(f, a, b)`〔23〕 | 左侧 f 接收一组，右侧 f 分别接收各列元素 |
+| 跳过前 n 项 | `llvm::drop_begin(r, n)` | `std::views::drop(r, n)` | LLVM 要求长度足够 |
+| 跳过后 n 项 | `llvm::drop_end(r, n)` | `std::views::reverse(std::views::drop(std::views::reverse(r), n))` | 需要双向访问；LLVM 要求长度足够 |
+| 取前 n 项 | `llvm::ArrayRef<T>::take_front(n)` | `std::views::take(r, n)` | 左侧为指定类型的成员函数 |
+| 取后 n 项 | `llvm::ArrayRef<T>::take_back(n)` | `std::views::reverse(std::views::take(std::views::reverse(r), n))` | 标准组合需要双向访问 |
+| 取连续满足条件的前缀 | `llvm::ArrayRef<T>::take_while(p)` | `std::views::take_while(r, p)` | 遇到首个反例就停 |
+| 跳过连续满足条件的前缀 | `llvm::ArrayRef<T>::drop_while(p)` | `std::views::drop_while(r, p)` | 首个反例及之后的项全部保留 |
+| 从位置 i 起取 n 项 | `llvm::ArrayRef<T>::slice(i, n)` | `std::views::take(std::views::drop(r, i), n)` | 左侧区间必须合法 |
+| 每 n 项分一块 | — | `std::views::chunk(r, n)`〔23〕 | 保留不足 n 项的尾块 |
+| 按相邻关系分组 | — | `std::views::chunk_by(r, p)`〔23〕 | 相邻两项不满足 p 时切段 |
+| 取长度为 n 的滑动窗口 | — | `std::views::slide(r, n)`〔23〕 | 只保留完整窗口 |
+| 取相邻两项 | `llvm::zip(r, llvm::drop_begin(r))` | `std::views::pairwise(r)`〔23〕 | 左侧先排除空范围 |
+| 取相邻 N 项组成元组 | — | `std::views::adjacent<N>(r)`〔23〕 | N 在编译时确定 |
+| 展平一层嵌套范围 | — | `std::views::join(r)` | 依次读取各内层范围 |
+| 按分隔符切段 | — | `std::views::split(r, v)` | 返回各段，不包含分隔符 |
+| 统一起点和终点的类型 | — | `std::views::common(r)` | 便于对接部分旧式迭代器算法 |
+
+<a id="range-consume"></a>
+
+### ③ 消费 Range：最终需要获得什么结果？
+
+#### 判断与计数：要一个布尔值还是一个数量？
+
+| 我要做什么 | LLVM | C++ 标准库 | 结果或前提 |
+|---|---|---|---|
+| 判断是否为空 | `llvm::ArrayRef<T>::empty()` 等容器成员 | `std::ranges::empty(r)` | LLVM 23 不要假定存在通用 `llvm::empty` |
+| 取得长度 | `llvm::range_size(r)` | `std::ranges::size(r)` | 标准接口要求能高效取得长度 |
+| 计算遍历距离 | `llvm::range_size(r)` | `std::ranges::distance(r)` | 可能遍历整个范围，单遍输入可能被消耗 |
+| 是否恰好一项 | `llvm::hasSingleElement(r)` | `std::ranges::size(r) == 1` | 右侧适用于能直接取得长度的范围 |
+| 是否全部满足 | `llvm::all_of(r, p)` | `std::ranges::all_of(r, p)` | 空范围为真 |
+| 是否至少一项满足 | `llvm::any_of(r, p)` | `std::ranges::any_of(r, p)` | 空范围为假 |
+| 是否没有一项满足 | `llvm::none_of(r, p)` | `std::ranges::none_of(r, p)` | 空范围为真 |
+| 单个序列内部是否全相等 | `llvm::all_equal(r)` | `std::ranges::adjacent_find(r, std::ranges::not_equal_to{}) == std::ranges::end(r)` | 空序列和单项均为真；右侧假设 r 是左值 |
+| 两个序列是否逐项相等 | `llvm::equal(a, b)` | `std::ranges::equal(a, b)` | 长度也要相等 |
+| 是否包含指定值 | `llvm::is_contained(r, v)` | `std::ranges::contains(r, v)`〔23〕 | 只返回真假，不返回位置 |
+| 指定值出现几次 | `llvm::count(r, v)` | `std::ranges::count(r, v)` | 统计所有相等项 |
+| 有多少项满足条件 | `llvm::count_if(r, p)` | `std::ranges::count_if(r, p)` | 统计所有匹配项 |
+| 是否已排序 | `llvm::is_sorted(r)` | `std::ranges::is_sorted(r)` | 不改动输入 |
+| 从初值开始累积 | `llvm::accumulate(r, init, f)` | `std::ranges::fold_left(r, init, f)`〔23〕 | 从左向右合并为一个结果 |
+
+#### 查找：要一个位置还是一段区间？
+
+| 我要找什么 | LLVM | C++ 标准库 | 结果或前提 |
+|---|---|---|---|
+| 第一个等于 v 的元素 | `llvm::find(r, v)` | `std::ranges::find(r, v)` | 没找到时返回末尾位置 |
+| 第一个满足条件的元素 | `llvm::find_if(r, p)` | `std::ranges::find_if(r, p)` | 解引用前先检查末尾 |
+| 第一个不满足条件的元素 | `llvm::find_if_not(r, p)` | `std::ranges::find_if_not(r, p)` | 适合定位首个非法输入 |
+| 第一对相邻重复项 | `llvm::adjacent_find(r)` | `std::ranges::adjacent_find(r)` | 返回这一对的前一项位置 |
+| 最小元素的位置 | `llvm::min_element(r)` | `std::ranges::min_element(r)` | 空范围返回末尾 |
+| 最大元素的位置 | `llvm::max_element(r)` | `std::ranges::max_element(r)` | 空范围返回末尾 |
+| 首个不小于 v 的位置 | `llvm::lower_bound(r, v)` | `std::ranges::lower_bound(r, v)` | 按默认升序理解，输入须按比较条件分区 |
+| 首个大于 v 的位置 | `llvm::upper_bound(r, v)` | `std::ranges::upper_bound(r, v)` | 与上一行配合定位所有等值项 |
+| 已分区序列的真假分界 | `llvm::partition_point(r, p)` | `std::ranges::partition_point(r, p)` | 满足条件的项必须都在前面 |
+
+#### 收集、写入与输出：要保存结果，还是直接处理？
+
+| 我要做什么 | LLVM | C++ 标准库 | 结果或前提 |
+|---|---|---|---|
+| 收集为动态数组 | `llvm::to_vector(r)` | `std::ranges::to<std::vector>(r)`〔23〕 | 左侧得到 `llvm::SmallVector` |
+| 指定目标元素类型 | `llvm::to_vector_of<T>(r)` | `std::ranges::to<std::vector<T>>(r)`〔23〕 | 收集时转换为 T |
+| 映射后立即保存 | `llvm::map_to_vector(r, f)` | `std::ranges::to<std::vector>(std::views::transform(r, f))`〔23〕 | 结果可反复访问，无须重新映射 |
+| 逐项执行动作 | `llvm::for_each(r, f)` | `std::ranges::for_each(r, f)` | 不收集每次调用的返回值 |
+| 复制到指定位置 | `llvm::copy(r, out)` | `std::ranges::copy(r, out)` | 追加到容器可用 `std::back_inserter(c)` |
+| 只复制满足条件的项 | `llvm::copy_if(r, out, p)` | `std::ranges::copy_if(r, out, p)` | 不删除原元素 |
+| 转换后写到指定位置 | `llvm::transform(r, out, f)` | `std::ranges::transform(r, out, f)` | 立即执行，不是视图 |
+| 追加一整个范围 | `llvm::append_range(c, r)` | `std::vector<T>::append_range(r)`〔23〕 | 标准库列以支持该成员的容器为例 |
+| 追加多个独立值 | `llvm::append_values(c, x, y)` | 多次调用 `std::vector<T>::push_back` | 按参数顺序追加 |
+| 自定义分隔符打印 | `llvm::interleave(r, os, sep)` | `std::views::join_with(r, sep)`〔23〕后再输出 | 右侧仅适合可拼接的嵌套范围，不负责格式化 |
+| 逗号分隔打印 | `llvm::interleaveComma(r, os)` | — | `os` 是输出流，不会多出尾逗号 |
+
+#### 修改原数据：哪些操作会改变排列或长度？
+
+| 我要做什么 | LLVM | C++ 标准库 | 结果或前提 |
+|---|---|---|---|
+| 原地排序 | `llvm::sort(r)` | `std::ranges::sort(r)` | 不保证等价项的相对顺序 |
+| 稳定排序 | `llvm::stable_sort(r)` | `std::ranges::stable_sort(r)` | 等价项保持原相对顺序 |
+| 原地反转 | — | `std::ranges::reverse(r)` | 与只倒着读的 `llvm::reverse(r)` 不同 |
+| 把满足条件的项移到前面 | `llvm::partition(r, p)` | `std::ranges::partition(r, p)` | 不保证组内顺序，返回类型不同 |
+| 压缩相邻重复项 | `llvm::unique(r)` | `std::ranges::unique(r)` | 左侧返回新逻辑终点，右侧返回待擦除尾段 |
+| 逻辑移除符合条件的项 | `llvm::remove_if(r, p)` | `std::ranges::remove_if(r, p)` | 和上一行一样，不会缩短容器 |
+| 实际删除所有指定值 | `llvm::erase(c, v)` | `std::erase(c, v)` | 针对支持的容器，长度会变化 |
+| 实际删除符合条件的项 | `llvm::erase_if(c, p)` | `std::erase_if(c, p)` | 谓词为真就删除，与过滤视图的保留条件相反 |
+
+### 把三层串起来：如何保留原下标？
+
+例如，给一组整数编号，只保留偶数，最后收集它们在原序列中的下标：
+
+```cpp
+llvm::SmallVector<int> values{3, 8, 5, 6};
+auto rows = llvm::enumerate(values);               // 遍历：(0,3) (1,8) (2,5) (3,6)
+auto evens = llvm::make_filter_range(rows, [](auto row) {
+  return row.value() % 2 == 0;
+});                                                // 转换：保留 (1,8) (3,6)
+auto indices = llvm::map_range(evens, [](auto row) {
+  return row.index();
+});                                                // 转换：只取下标 1、3
+auto result = llvm::to_vector(indices);            // 消费：保存为 [1, 3]
+```
+
+这里要**先编号，再过滤**。如果先过滤得到 `8, 6`，再用 `enumerate` 编号，拿到的就是过滤后的下标 `0, 1`，而不是原下标 `1, 3`。
+
 ## 1. 先把一行循环拆开
 
 STL 是 C++ 标准模板库的常用简称。传统算法通常接收两个**迭代器**，即可以移动、可以用 `*` 访问当前位置的对象。`begin` 指向第一项，`end` 表示最后一项之后的边界，不能对它解引用。两者相等就没有元素可读。
