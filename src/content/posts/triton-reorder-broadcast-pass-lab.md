@@ -70,7 +70,7 @@ tt.return %r : tensor<4x8xf32>
 
 ```graphviz
 digraph G {
-  node [shape=box,style=rounded];
+  node [shape=box,style=rounded,margin="0.26,0.12"];
   subgraph cluster_old {
     label="原始：先复制";
     a [label="a · 4×1"]; b [label="broadcast · 4×8"]; c [label="2 · 4×8"]; d [label="addf · 4×8"];
@@ -252,7 +252,7 @@ auto c = arith::ConstantOp::create(rewriter, loc, resized);
 
 ```graphviz
 digraph Uses {
-  node [shape=box,style=rounded];
+  node [shape=box,style=rounded,margin="0.26,0.12"];
   subgraph cluster_before {
     label="重写前：共享一个定义";
     c [label="常量 4×8"]; x [label="广播 4×8"]; b [label="b 4×8"];
@@ -465,10 +465,10 @@ auto newTy = RankedTensorType::get(referenceTy.getShape(),
 
 ```graphviz
 digraph Clone {
-  node [shape=box,style=rounded];
+  node [shape=box,style=rounded,margin="0.26,0.12"];
   a [label="referenceTy\n4×1 · f32"]; b [label="operandTy\n4×8 · i1"];
   c [label="newTy\n4×1 · i1"];
-  a -> c [label="形状、编码"]; b -> c [label="元素类型"];
+  a -> c [label="  形状、编码  "]; b -> c [label="  元素类型  "];
 }
 ```
 
@@ -768,6 +768,8 @@ cmake --build build --target ttir-opt -j2
 build/ttir-opt --help | grep lab-reorder-broadcast
 build/ttir-opt --verify-each --lab-reorder-broadcast row.mlir
 ```
+
+注意 SDK 的具体提交。用另一个同为 LLVM 24 的 `18f9e623` 构建这份实验源码时，`mlir-tblgen` 在生成 `Ops.cpp.inc` 和 `Ops.h.inc` 时报告 `strict properties in assembly format requires prop-dict ... missing attribute 'arg_attrs'`。这时连操作类都还没有生成，修改重写规则没有用。先对齐实验使用的 `b010a18d`，换一个空构建目录重新配置，避免沿用旧的 CMake 缓存。
 
 如果提示 `Unknown command line argument '--lab-reorder-broadcast'`，先查自己执行的是不是另一个构建目录的旧二进制。历史实验里 `build/ttir-opt` 只认识 `--lab-splat-add`，实际编译的程序却在 `cmake-build-debug/`。调试日志开关还取决于 LLVM 本身的构建配置，单把实验工程设为 Debug 不一定够。
 
