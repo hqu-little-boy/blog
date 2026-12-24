@@ -156,12 +156,15 @@ MLIR 还提供了 Matcher，也就是把一小段期望的操作结构写成 C++
 
 ```cpp
 #include "mlir/IR/Matchers.h"
+using mlir::matchers::m_Val;
 
 // 写在 matchAndRewrite 中
 if (mask != cond &&
     !matchPattern(mask, m_Op<triton::SplatOp>(m_Val(cond))))
   return failure();
 ```
+
+注意本机 `Matchers.h` 中 `m_Op` 在 `mlir` 下，`m_Val` 却在 `mlir::matchers` 下。只写 `using namespace mlir;` 仍会报 `use of undeclared identifier 'm_Val'`。上面的 `using` 也适用于后面的嵌套示例。
 
 从内往外读：`m_Val(cond)` 要求指定的 SSA 身份；`m_Op<triton::SplatOp>(...)` 要求外层是 splat，唯一输入满足里面的条件；`matchPattern(mask, ...)` 从 `%m` 开始检查。它替我们写了访问定义的代码，并没有绕过定义关系。
 
